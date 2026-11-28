@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Patch, Delete, Body, Param, Query,
+  Controller, Get, Post, Put, Patch, Delete, Body, Param, Query,
   ParseUUIDPipe, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { MenuService } from './menu.service.js';
@@ -12,6 +12,7 @@ import {
   UpdateCategoryDto,
   CreateMenuItemDto,
   UpdateMenuItemDto,
+  SetComboComponentsDto,
   UploadMenuPhotoDto,
   StockUpdateDto,
   CreateModifierGroupDto,
@@ -30,6 +31,15 @@ import {
 @Controller('console/menu')
 export class ConsoleMenuController {
   constructor(private readonly menuService: MenuService) {}
+
+  @Get()
+  @Require(Permission.MENU_READ)
+  getConsoleMenu(
+    @CurrentUser() user: StaffJwtPayload,
+    @Query() query: MenuQueryDto,
+  ) {
+    return this.menuService.getConsoleMenu(user.org, query);
+  }
 
   // ─── Categories ─────────────────────────────────────────────────────────────
 
@@ -100,6 +110,16 @@ export class ConsoleMenuController {
     @Body() dto: UpdateMenuItemDto,
   ) {
     return this.menuService.updateItem(user.org, id, dto, user.sub);
+  }
+
+  @Put('items/:id/combo-components')
+  @Require(Permission.MENU_WRITE)
+  setComboComponents(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetComboComponentsDto,
+  ) {
+    return this.menuService.setComboComponents(user.org, id, dto, user.sub);
   }
 
   /**
