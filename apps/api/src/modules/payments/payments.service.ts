@@ -33,6 +33,7 @@ import {
   type CustomerAccessScope,
 } from '../../common/utils/ownership.utils.js';
 import { KitchenSchedulerService } from '../orders/kitchen-scheduler.service.js';
+import { syncOrderPreferencesToDinerProfileInTx } from '../orders/profile-preferences.helper.js';
 
 @Injectable()
 export class PaymentsService {
@@ -206,8 +207,13 @@ export class PaymentsService {
       );
     }
 
-    const { rows: ordRows } = await db.query<{ outlet_id: string }>(
-      `SELECT outlet_id FROM orders WHERE id = $1 AND org_id = $2`,
+    const { rows: ordRows } = await db.query<{
+      outlet_id: string;
+      customer_id?: string | null;
+      diner_profile_id?: string | null;
+      save_preferences_to_profile?: boolean | null;
+    }>(
+      `SELECT outlet_id, customer_id, diner_profile_id, save_preferences_to_profile FROM orders WHERE id = $1 AND org_id = $2`,
       [orderId, orgId],
     );
     const outletId = ordRows[0]?.outlet_id;
@@ -270,6 +276,9 @@ export class PaymentsService {
 
     // Gapless GST invoice generation on staff payment confirmation
     await this.generateGstInvoiceInTx(db, orgId, orderId, paymentId);
+
+    // Optionally merge preference selections into verified customer diner profile
+    await syncOrderPreferencesToDinerProfileInTx(db, orgId, orderId, ordRows[0]);
 
     this.logger.log(`Staff-confirmed cash payment: id=${paymentId} staff=${actorId}`);
     return { id: paymentId, status: 'PAID', method: 'CASH_APPROVED' };
@@ -552,8 +561,11 @@ export class PaymentsService {
           outlet_id: string;
           status: string;
           payment_status: string;
+          customer_id?: string | null;
+          diner_profile_id?: string | null;
+          save_preferences_to_profile?: boolean | null;
         }>(
-          `SELECT id, org_id, outlet_id, status, payment_status
+          `SELECT id, org_id, outlet_id, status, payment_status, customer_id, diner_profile_id, save_preferences_to_profile
            FROM orders
            WHERE id = $1 AND org_id = $2
            FOR UPDATE`,
@@ -623,6 +635,13 @@ export class PaymentsService {
             lockedPayment.org_id,
             lockedPayment.order_id,
             lockedPayment.id,
+          );
+
+          await syncOrderPreferencesToDinerProfileInTx(
+            db,
+            lockedPayment.org_id,
+            lockedPayment.order_id,
+            order,
           );
         }
       }
@@ -942,9 +961,14 @@ export class PaymentsService {
               [payment.status, row.id, row.org_id],
             );
             if (payment.status === 'PAID') {
-              await db.query(
+              const { rows: updOrderRows } = await db.query<{
+                customer_id?: string | null;
+                diner_profile_id?: string | null;
+                save_preferences_to_profile?: boolean | null;
+              }>(
                 `UPDATE orders SET status = 'CONFIRMED', payment_status = 'PAID', paid_at = now(), payment_method = 'UPI', updated_at = now()
-                 WHERE id = $1 AND org_id = $2 AND status NOT IN ('CANCELLED', 'SERVED', 'BILLED')`,
+                 WHERE id = $1 AND org_id = $2 AND status NOT IN ('CANCELLED', 'SERVED', 'BILLED')
+                 RETURNING customer_id, diner_profile_id, save_preferences_to_profile`,
                 [row.order_id, row.org_id],
               );
               await this.kitchenScheduler.scheduleOrderItemsInTx(db, row.org_id, row.order_id);
@@ -953,6 +977,7 @@ export class PaymentsService {
                  VALUES ($1, 'order', $2, 'ORDER_PAID', $3)`,
                 [row.org_id, row.order_id, JSON.stringify({ order_id: row.order_id, payment_id: row.id })],
               );
+              await syncOrderPreferencesToDinerProfileInTx(db, row.org_id, row.order_id, updOrderRows?.[0]);
             }
           });
           this.logger.log(`Reconciled: payment=${row.id} → ${payment.status}`);
@@ -984,8 +1009,12 @@ export class PaymentsService {
         `UPDATE payments SET status = 'PAID', settled_at = now(), updated_at = now() WHERE id = $1 AND org_id = $2`,
         [paymentId, org_id],
       );
-      await db.query(
-        `UPDATE orders SET status = 'CONFIRMED', payment_status = 'PAID', paid_at = now(), payment_method = 'UPI', updated_at = now() WHERE id = $1 AND org_id = $2`,
+      const { rows: simOrderRows } = await db.query<{
+        customer_id?: string | null;
+        diner_profile_id?: string | null;
+        save_preferences_to_profile?: boolean | null;
+      }>(
+        `UPDATE orders SET status = 'CONFIRMED', payment_status = 'PAID', paid_at = now(), payment_method = 'UPI', updated_at = now() WHERE id = $1 AND org_id = $2 RETURNING customer_id, diner_profile_id, save_preferences_to_profile`,
         [order_id, org_id],
       );
       await this.kitchenScheduler.scheduleOrderItemsInTx(db, org_id, order_id);
@@ -1000,6 +1029,7 @@ export class PaymentsService {
         [org_id, order_id, JSON.stringify({ payment_id: paymentId, simulated: true })],
       );
       await this.generateGstInvoiceInTx(db, org_id, order_id, paymentId);
+      await syncOrderPreferencesToDinerProfileInTx(db, org_id, order_id, simOrderRows?.[0]);
       return { success: true, paymentId, status: 'PAID' };
     });
   }
@@ -1070,8 +1100,11 @@ export class PaymentsService {
               outlet_id: string;
               status: string;
               payment_status: string;
+              customer_id?: string | null;
+              diner_profile_id?: string | null;
+              save_preferences_to_profile?: boolean | null;
             }>(
-              `SELECT id, org_id, outlet_id, status, payment_status
+              `SELECT id, org_id, outlet_id, status, payment_status, customer_id, diner_profile_id, save_preferences_to_profile
                FROM orders
                WHERE id = $1 AND org_id = $2
                FOR UPDATE`,
@@ -1127,6 +1160,7 @@ export class PaymentsService {
               [payment.org_id, payment.order_id, JSON.stringify({ order_id: payment.order_id, payment_id: payment.id })],
             );
             await this.generateGstInvoiceInTx(db, payment.org_id, payment.order_id, payment.id);
+            await syncOrderPreferencesToDinerProfileInTx(db, payment.org_id, payment.order_id, order);
             return { success: true, paymentId: payment.id, status: 'PAID', settled: true };
           });
         }
