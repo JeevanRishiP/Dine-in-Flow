@@ -9,6 +9,7 @@ import { Permission } from '@dineflow/contracts';
 // Controllers
 import { HealthController } from '../health/health.controller.js';
 import { CustomerAuthController } from '../../modules/auth/customer-auth.controller.js';
+import { CustomerProfilesController } from '../../modules/auth/customer-profiles.controller.js';
 import { StaffAuthController } from '../../modules/auth/staff-auth.controller.js';
 import { ConsoleStaffController } from '../../modules/auth/staff-management.controller.js';
 import { ConsoleOrgController } from '../../modules/auth/console-org.controller.js';
@@ -44,6 +45,7 @@ describe('Full Security & Authz Matrix Audit (Phase 11 — ARCH §22, §26, AGEN
   const ALL_CONTROLLERS = [
     HealthController,
     CustomerAuthController,
+    CustomerProfilesController,
     StaffAuthController,
     ConsoleStaffController,
     ConsoleOrgController,
