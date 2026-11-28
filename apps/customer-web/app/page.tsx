@@ -1,13 +1,26 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { PREFERENCE_TAXONOMY, PreferenceKey } from '@dineflow/contracts';
 import { useOrderStore, computeCouponDiscountPaise } from '../store/useOrderStore';
-import type { AvailableCoupon } from '../types';
+import type {
+  AvailableCoupon,
+  ModifierOption,
+  ModifierGroup,
+  MenuItem,
+  DinerPreferences,
+  DinerProfile,
+  ComboOffer,
+  CartLineItem,
+  TableOrderRecord,
+  FlattenedPlateItem,
+} from '../types';
 import { SquareItemCard, FALLBACK_DISH_IMG } from '../components/menu/SquareItemCard';
 import { resolveDishImageUrl } from '../components/menu/menu-image.utils';
 import { DineInCheckoutModal, DineInBillBreakdown } from '../components/checkout/DineInCheckoutModal';
 import { CartDrawer } from '../components/cart/CartDrawer';
 import { ItemCustomizerModal } from '../components/modals/ItemCustomizerModal';
+import { buildPlaceOrderRequestBody } from '../components/modals/customizer-utils';
 import { MenuGrid } from '../components/menu/MenuGrid';
 import { DEFAULT_CATEGORIES } from '../components/menu/menu-constants';
 import { OrdersHistoryView } from '../components/orders/OrdersHistoryView';
@@ -17,6 +30,7 @@ import {
   flattenPlates,
   filterPlatesByTab,
   deduplicateOrders,
+  isDessertOrPostMealItem,
 } from '../components/orders/orders-utils';
 import { BookingFlowModal } from '../components/booking/BookingFlowModal';
 import { CustomerAuthModal } from '../components/modals/CustomerAuthModal';
@@ -46,852 +60,6 @@ import {
   matchHotelTable,
   type OutletTableInfo,
 } from './lib/guest-session';
-
-// ============================================================================
-// Types & Data Models
-// ============================================================================
-
-export interface ModifierOption {
-  id: string;
-  name: string;
-  pricePaise: number;
-  groupId?: string;
-  groupName?: string;
-}
-
-export interface ModifierGroup {
-  id: string;
-  name: string;
-  selectionType: 'SINGLE' | 'MULTIPLE';
-  minSelections: number;
-  maxSelections: number;
-  isRequired: boolean;
-  modifiers: ModifierOption[];
-}
-
-export interface MenuItem {
-  id: string;
-  name: string;
-  description: string;
-  category: 'Combos' | 'Starters' | 'Main Course' | 'Biryani & Rice' | 'Breads' | 'Desserts' | 'Beverages';
-  pricePaise: number;
-  halfPricePaise?: number;
-  dietaryTag: 'VEG' | 'NON_VEG';
-  spiceLevel: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
-  cuisine: 'NORTH_INDIAN' | 'SOUTH_INDIAN' | 'OTHER';
-  isHealthy: boolean;
-  isAvailable: boolean;
-  rating: number;
-  ordersCount: number;
-  prepTimeMinutes: number;
-  imageUrl: string;
-  modifiers?: ModifierOption[];
-  modifierGroups?: ModifierGroup[];
-}
-
-export interface DinerPreferences {
-  // Food & Savory
-  spicePreference?: 'MILD' | 'MEDIUM' | 'HOT' | 'EXTRA_SPICY' | 'NONE';
-  onionGarlicPreference?: 'WITH_ONION_GARLIC' | 'NO_ONION_GARLIC';
-  cookingOilPreference?: 'REGULAR_OIL' | 'LESS_OIL_BUTTER';
-  crispinessPreference?: 'REGULAR' | 'EXTRA_CRISPY';
-  biryaniRaitaPreference?: 'REGULAR' | 'EXTRA_RAITA_SALAN';
-  biryaniOnionPreference?: 'REGULAR' | 'EXTRA_FRIED_ONIONS';
-
-  // Hot & Cold Beverages
-  milkPreference?: 'REGULAR_MILK' | 'OAT_MILK' | 'ALMOND_MILK' | 'NO_MILK';
-  sugarPreference?: 'REGULAR_SUGAR' | 'LESS_SUGAR' | 'SUGAR_FREE' | 'JAGGERY' | 'EXTRA_SWEET';
-  hotBeverageTemp?: 'REGULAR_HOT' | 'EXTRA_HOT';
-  coldBeverageIce?: 'REGULAR_ICE' | 'LESS_ICE' | 'NO_ICE';
-  beverageStrength?: 'STRONG_KADAK' | 'MEDIUM_STRENGTH' | 'LIGHT_MILD';
-
-  // Desserts
-  dessertSweetness?: 'REGULAR_SWEET' | 'MILD_SWEET' | 'EXTRA_SWEET';
-  dessertTemp?: 'SERVED_WARM' | 'SERVED_CHILLED' | 'ROOM_TEMP';
-  nutAllergyPreference?: 'REGULAR_NUTS' | 'EXTRA_NUTS' | 'NO_NUTS_ALLERGY';
-}
-
-export interface DinerProfile {
-  id: string;
-  name: string;
-  relationshipTag?: 'ME' | 'PARTNER' | 'DAD' | 'MOM' | 'CHILD' | 'FRIEND' | 'GUEST';
-  spicePreference: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
-  dietaryPreference?: 'ANY' | 'VEG' | 'NON_VEG' | 'JAIN' | 'VEGAN';
-  kitchenInstructions: string[];
-  notes?: string;
-  preferences?: DinerPreferences;
-}
-
-export interface ComboComponentConfig {
-  id: string;
-  name: string;
-  categoryType: 'MAIN' | 'BREAD' | 'BEVERAGE' | 'DESSERT' | 'STARTER' | 'RICE';
-  includedQty: number;
-  extraPlatePricePaise: number;
-  defaultPortion?: 'FULL' | 'HALF';
-  allowPortionSwitch?: boolean;
-  fullPricePaise?: number;
-  halfPricePaise?: number;
-  options?: string[];
-  spiceChoice?: boolean;
-  modifierId?: string;
-}
-
-export interface ComboDishPlate {
-  plateId: string;
-  plateNumber: number;
-  customName: string;
-  isExtraPlate: boolean;
-  pricePaise: number;
-  portion: 'FULL' | 'HALF';
-  spice: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
-  notes: string;
-  selectedModifiers: ModifierOption[];
-}
-
-export interface ComboOffer {
-  id: string;
-  name: string;
-  tag: string;
-  badge: string;
-  comboPricePaise: number;
-  originalPricePaise: number;
-  savingsPaise: number;
-  discountPercent: number;
-  vegType: 'VEG' | 'NON_VEG';
-  prepTimeMinutes: number;
-  rating: number;
-  imageUrl: string;
-  description: string;
-  components: ComboComponentConfig[];
-}
-
-export interface CartLineItem {
-  cartLineId: string;
-  item: MenuItem;
-  plateLabel?: string; // e.g. "Plate 1", "Plate 2" for per-plate customisation
-  portion?: 'FULL' | 'HALF';
-  quantity: number;
-  spiceLevel?: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
-  notes?: string;
-  selectedModifiers: ModifierOption[];
-  targetTableId?: string;
-  targetTableNumber?: string;
-}
-
-interface TableOrderRecord {
-  id: string;
-  table_number: string;
-  status: 'PENDING' | 'PREPARING' | 'CONFIRMED' | 'READY' | 'SERVED' | 'BILLED' | 'CANCELLED';
-  subtotal_paise: number;
-  tax_paise: number;
-  total_paise: number;
-  created_at: string;
-  payment_status?: 'PAID' | 'PENDING' | 'FAILED' | 'AUTHORIZED' | 'REFUNDED' | null;
-  payment_method?: string | null;
-  payment_settled_at?: string | null;
-  order_type?: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
-  scheduled_for?: string | null;
-  guest_count?: number | null;
-  paid_at?: string | null;
-  main_course_served_at?: string | null;
-  serve_later_prompt_sent_at?: string | null;
-  items: Array<{
-    id: string;
-    name_snapshot: string;
-    unit_price_paise: number;
-    quantity: number;
-    line_total_paise: number;
-    notes?: string;
-    status?: string;
-    created_at?: string;
-    target_table_id?: string | null;
-    target_table_number?: string | null;
-    course_sequence?: number;
-    prep_time_minutes?: number;
-    target_fire_at?: string | null;
-    hold_status?: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED';
-    is_combo_item?: boolean;
-    combo_name?: string | null;
-    modifiers?: Array<{
-      modifier_id?: string;
-      name: string;
-      price_paise: number;
-    }>;
-  }>;
-}
-
-interface FlattenedPlateItem {
-  plateKey: string;
-  orderId: string;
-  orderNumber: string;
-  tableId?: string | null;
-  tableNumber: string;
-  orderCreatedAt: string;
-  itemCreatedAt: string;
-  orderStatus: string;
-  isPaid: boolean;
-  paymentMethod: string | null;
-  paymentSettledAt: string | null;
-  itemId: string;
-  itemName: string;
-  plateName: string;
-  portion: 'FULL' | 'HALF';
-  plateIndex: number;
-  totalPlatesForLine: number;
-  basePricePaise: number;
-  modifiers: Array<{ modifier_id?: string; name: string; price_paise: number }>;
-  modifiersTotalPaise: number;
-  plateTotalPaise: number;
-  spiceLevel: string | null;
-  kitchenNote: string | null;
-  rawNotes?: string;
-  isOnHold?: boolean;
-  itemStatus?: string;
-  courseSequence?: number;
-  prepTimeMinutes?: number;
-  targetFireAt?: string | null;
-  holdStatus?: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED';
-  isScheduledWait?: boolean;
-  isComboItem?: boolean;
-  comboName?: string | null;
-  orderType?: string;
-  scheduledFor?: string | null;
-}
-
-function formatOrderDateTime(iso?: string | null): string {
-  if (!iso) return '';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
-  return dt.toLocaleString(undefined, {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function isDessertOrPostMealItem(name?: string, notes?: string | null): boolean {
-  const str = `${name || ''} ${notes || ''}`.toLowerCase();
-  return (
-    str.includes('ice cream') ||
-    str.includes('kulfi') ||
-    str.includes('gulab jamun') ||
-    str.includes('halwa') ||
-    str.includes('dessert') ||
-    str.includes('sweet') ||
-    str.includes('rasgulla') ||
-    str.includes('filter coffee') ||
-    str.includes('masala chai') ||
-    str.includes('coffee') ||
-    str.includes('tea') ||
-    str.includes('warm gulab jamun')
-  );
-}
-
-function parseOrderItemNotes(notes?: string, itemName?: string) {
-  let plateName: string | null = null;
-  let portion: 'FULL' | 'HALF' = 'FULL';
-  let spiceLevel: string | null = null;
-  let kitchenNote: string | null = null;
-
-  const raw = (notes || '').trim();
-
-  // Detect portion
-  if (
-    /\[HALF\s*PLATE\]/i.test(raw) ||
-    /\[HALF\]/i.test(raw) ||
-    /\(Half\)/i.test(raw) ||
-    (itemName && /\(Half\)/i.test(itemName))
-  ) {
-    portion = 'HALF';
-  }
-
-  // Detect custom plate name in brackets, e.g. [Rahul's Plate] or [Priya] or [Plate 1]
-  const bracketMatches = Array.from(raw.matchAll(/\[([^\]]+)\]/g));
-  for (const m of bracketMatches) {
-    const rawContent = m[1];
-    if (!rawContent) continue;
-    const content = rawContent.trim();
-    if (!/^(HALF\s*PLATE|HALF|FULL|FULL\s*PLATE)$/i.test(content)) {
-      plateName = content;
-      break;
-    }
-  }
-
-  // Detect spice level
-  const spiceMatch = raw.match(/Spice:\s*([A-Za-z]+)/i);
-  if (spiceMatch && spiceMatch[1]) {
-    spiceLevel = spiceMatch[1].toUpperCase();
-  }
-
-  // Clean note to the kitchen (taste preferences, cooking instructions)
-  let cleaned = raw
-    .replace(/\[[^\]]+\]/g, '')
-    .replace(/Spice:\s*[A-Za-z]+/gi, '')
-    .replace(/Add-ons:\s*[^·]+/gi, '')
-    .replace(/[·]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  cleaned = cleaned.replace(/^[,.\s]+|[,.\s]+$/g, '');
-
-  if (cleaned.length > 0) {
-    kitchenNote = cleaned;
-  }
-
-  return { plateName, portion, spiceLevel, kitchenNote };
-}
-
-// No fake front-end diner profiles: diner profiles are strictly fetched from and saved to the real database.
-const DEFAULT_SAVED_PROFILES: DinerProfile[] = [];
-
-// Helper to intelligently apply a profile's saved preferences contextually to a dish or plate
-// Relevant preferences are applied (e.g. Biryani spice & fried onions for biryani; Oat Milk & Sugar-Free for coffee)
-function applyProfileToContext(
-  profile: DinerProfile,
-  context: {
-    category: string;
-    itemName: string;
-    availableModifierGroups?: ModifierGroup[];
-  }
-): {
-  appliedName: string;
-  spiceLevel: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
-  selectedModifiers: ModifierOption[];
-  chefNotes: string;
-  toastMessage: string;
-} {
-  const p = profile.preferences || {};
-  const cat = context.category || '';
-  const itemLower = (context.itemName || '').toLowerCase();
-
-  const isBeverage =
-    cat === 'Beverages' ||
-    itemLower.includes('coffee') ||
-    itemLower.includes('tea') ||
-    itemLower.includes('lassi') ||
-    itemLower.includes('soda') ||
-    itemLower.includes('chaas') ||
-    itemLower.includes('shake');
-  const isHotDrink = itemLower.includes('coffee') || itemLower.includes('tea') || itemLower.includes('kadak');
-  const isColdDrink = itemLower.includes('lassi') || itemLower.includes('soda') || itemLower.includes('chaas') || itemLower.includes('cold');
-  const isDessert =
-    cat === 'Desserts' ||
-    itemLower.includes('jamun') ||
-    itemLower.includes('rabri') ||
-    itemLower.includes('rasmalai') ||
-    itemLower.includes('kulfi') ||
-    itemLower.includes('halwa');
-  const isBiryani =
-    cat === 'Biryani & Rice' ||
-    itemLower.includes('biryani') ||
-    itemLower.includes('pulao') ||
-    itemLower.includes('rice');
-  const isStarter = cat === 'Starters' || itemLower.includes('tikka') || itemLower.includes('kebab') || itemLower.includes('fry');
-  const isBread = cat === 'Breads' || itemLower.includes('naan') || itemLower.includes('roti') || itemLower.includes('paratha');
-
-  const appliedName = profile.name.toLowerCase().includes('plate') ? profile.name : `${profile.name}'s Plate`;
-  const selectedMods: ModifierOption[] = [];
-  const notesList: string[] = [];
-  let spiceLevel: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE' = 'MEDIUM';
-  let toastMessage = `Applied ${profile.name}'s preferences 👨‍🍳`;
-
-  if (isBeverage) {
-    // ☕ BEVERAGE CONTEXT: strictly beverage preferences, zero food spice
-    spiceLevel = 'NONE';
-    const groups = context.availableModifierGroups || [];
-
-    // 1. Sugar Preference
-    const sugarGrp = groups.find((g) => g.name.toLowerCase().includes('sugar') || g.id.includes('sugar'));
-    if (sugarGrp && sugarGrp.modifiers.length > 0) {
-      let targetMod: ModifierOption | undefined;
-      if (p.sugarPreference === 'SUGAR_FREE') {
-        targetMod = sugarGrp.modifiers.find((m) => m.name.toLowerCase().includes('free') || m.name.toLowerCase().includes('no sugar'));
-      } else if (p.sugarPreference === 'LESS_SUGAR') {
-        targetMod = sugarGrp.modifiers.find((m) => m.name.toLowerCase().includes('less'));
-      } else if (p.sugarPreference === 'JAGGERY') {
-        targetMod = sugarGrp.modifiers.find((m) => m.name.toLowerCase().includes('jaggery') || m.name.toLowerCase().includes('gud'));
-      } else {
-        targetMod = sugarGrp.modifiers.find((m) => m.name.toLowerCase().includes('regular'));
-      }
-      if (targetMod) selectedMods.push(targetMod);
-    }
-
-    // 2. Serving Temp (Hot drinks)
-    if (isHotDrink) {
-      const tempGrp = groups.find((g) => g.name.toLowerCase().includes('temp') || g.id.includes('temp'));
-      if (tempGrp && tempGrp.modifiers.length > 0) {
-        const targetTemp =
-          p.hotBeverageTemp === 'EXTRA_HOT'
-            ? tempGrp.modifiers.find((m) => m.name.toLowerCase().includes('extra hot'))
-            : tempGrp.modifiers.find((m) => m.name.toLowerCase().includes('regular hot'));
-        if (targetTemp) selectedMods.push(targetTemp);
-      }
-    }
-
-    // 3. Milk & Decoction Strength
-    const strengthGrp = groups.find(
-      (g) => g.name.toLowerCase().includes('strength') || g.name.toLowerCase().includes('milk') || g.id.includes('strength')
-    );
-    if (strengthGrp && strengthGrp.modifiers.length > 0) {
-      if (p.milkPreference === 'OAT_MILK') {
-        const oat = strengthGrp.modifiers.find((m) => m.name.toLowerCase().includes('oat'));
-        if (oat) selectedMods.push(oat);
-      } else if (p.milkPreference === 'ALMOND_MILK') {
-        const almond = strengthGrp.modifiers.find((m) => m.name.toLowerCase().includes('almond'));
-        if (almond) selectedMods.push(almond);
-      } else if (p.beverageStrength === 'STRONG_KADAK') {
-        const strong = strengthGrp.modifiers.find((m) => m.name.toLowerCase().includes('strong') || m.name.toLowerCase().includes('kadak'));
-        if (strong) selectedMods.push(strong);
-      } else if (p.beverageStrength === 'LIGHT_MILD') {
-        const light = strengthGrp.modifiers.find((m) => m.name.toLowerCase().includes('light') || m.name.toLowerCase().includes('mild'));
-        if (light) selectedMods.push(light);
-      }
-    }
-
-    // Beverage Notes
-    if (p.sugarPreference === 'SUGAR_FREE') notesList.push('Sugar-Free');
-    else if (p.sugarPreference === 'LESS_SUGAR') notesList.push('Less Sugar');
-    else if (p.sugarPreference === 'JAGGERY') notesList.push('Jaggery (Gud)');
-    if (isHotDrink && p.hotBeverageTemp === 'EXTRA_HOT') notesList.push('Extra Hot');
-    if (p.milkPreference === 'OAT_MILK') notesList.push('Oat Milk');
-    if (p.beverageStrength === 'STRONG_KADAK') notesList.push('Strong / Kadak');
-    if (isColdDrink && p.coldBeverageIce === 'NO_ICE') notesList.push('No Ice');
-    else if (isColdDrink && p.coldBeverageIce === 'LESS_ICE') notesList.push('Less Ice');
-
-    toastMessage = `Applied ${profile.name}'s beverage preferences (${notesList.join(', ') || 'Custom'}) ☕`;
-
-  } else if (isDessert) {
-    // 🍨 DESSERT CONTEXT: sweetness, temperature, nuts allergy
-    spiceLevel = 'NONE';
-    const groups = context.availableModifierGroups || [];
-
-    const nutMod = groups
-      .flatMap((g) => g.modifiers)
-      .find((m) => {
-        const mn = m.name.toLowerCase();
-        if (p.nutAllergyPreference === 'NO_NUTS_ALLERGY') return mn.includes('without nuts') || mn.includes('allergy');
-        if (p.nutAllergyPreference === 'EXTRA_NUTS') return mn.includes('extra') && (mn.includes('nut') || mn.includes('pistachio'));
-        return false;
-      });
-    if (nutMod) selectedMods.push(nutMod);
-
-    const tempMod = groups
-      .flatMap((g) => g.modifiers)
-      .find((m) => {
-        const mn = m.name.toLowerCase();
-        if (p.dessertTemp === 'SERVED_WARM') return mn.includes('warm');
-        if (p.dessertTemp === 'SERVED_CHILLED') return mn.includes('chilled');
-        return false;
-      });
-    if (tempMod) selectedMods.push(tempMod);
-
-    if (p.nutAllergyPreference === 'NO_NUTS_ALLERGY') notesList.push('No Nuts (Nut Allergy)');
-    if (p.dessertTemp === 'SERVED_WARM') notesList.push('Served Warm');
-    else if (p.dessertTemp === 'SERVED_CHILLED') notesList.push('Served Chilled');
-    if (p.dessertSweetness === 'MILD_SWEET') notesList.push('Mild Sweetness');
-
-    toastMessage = `Applied ${profile.name}'s dessert preferences (${notesList.join(', ') || 'Standard'}) 🍨`;
-
-  } else if (isBiryani) {
-    // 🍛 BIRYANI CONTEXT: spice, fried onions, raita, jain/oil notes
-    spiceLevel = (profile.spicePreference as any) === 'EXTRA_SPICY' ? 'HOT' : profile.spicePreference || 'MEDIUM';
-    if (p.onionGarlicPreference === 'NO_ONION_GARLIC') notesList.push('No Onion / Garlic (Jain)');
-    if (p.cookingOilPreference === 'LESS_OIL_BUTTER') notesList.push('Less Butter / Oil');
-    if (p.biryaniOnionPreference === 'EXTRA_FRIED_ONIONS') notesList.push('Extra Fried Onions (Birista)');
-    if (p.biryaniRaitaPreference === 'EXTRA_RAITA_SALAN') notesList.push('Extra Raita & Salan');
-    if (profile.spicePreference === 'MILD') notesList.push('Mild / Less Spicy');
-    else if (profile.spicePreference === 'HOT' || (profile.spicePreference as any) === 'EXTRA_SPICY') notesList.push('Extra Dum Spicy');
-
-    toastMessage = `Applied ${profile.name}'s biryani preferences (${profile.spicePreference} spice) 🍛`;
-
-  } else if (isStarter) {
-    // 🍢 STARTER CONTEXT: spice, crispiness, less oil
-    spiceLevel = (profile.spicePreference as any) === 'EXTRA_SPICY' ? 'HOT' : profile.spicePreference || 'MEDIUM';
-    if (p.crispinessPreference === 'EXTRA_CRISPY') notesList.push('Extra Crispy / Charred');
-    if (p.onionGarlicPreference === 'NO_ONION_GARLIC') notesList.push('No Onion / Garlic');
-    if (p.cookingOilPreference === 'LESS_OIL_BUTTER') notesList.push('Less Oil');
-    if (profile.spicePreference === 'MILD') notesList.push('Mild');
-    else if (profile.spicePreference === 'HOT') notesList.push('Extra Spicy');
-
-    toastMessage = `Applied ${profile.name}'s starter preferences (${profile.spicePreference} spice) 🍢`;
-
-  } else if (isBread) {
-    // 🫓 BREAD CONTEXT: butter, crispiness
-    spiceLevel = 'NONE';
-    if (p.cookingOilPreference === 'LESS_OIL_BUTTER') notesList.push('Without Butter (Dry)');
-    if (p.crispinessPreference === 'EXTRA_CRISPY') notesList.push('Crisp Tandoor Bake');
-
-    toastMessage = `Applied ${profile.name}'s bread preferences 🫓`;
-
-  } else {
-    // 🥘 CURRIES / MAIN COURSE: spice, oil, onion/garlic
-    spiceLevel = (profile.spicePreference as any) === 'EXTRA_SPICY' ? 'HOT' : profile.spicePreference || 'MEDIUM';
-    if (p.onionGarlicPreference === 'NO_ONION_GARLIC') notesList.push('No Onion / Garlic');
-    if (p.cookingOilPreference === 'LESS_OIL_BUTTER') notesList.push('Less Butter / Oil');
-    if (profile.spicePreference === 'MILD') notesList.push('Mild Gravy');
-    else if (profile.spicePreference === 'HOT') notesList.push('Spicy Gravy');
-
-    toastMessage = `Applied ${profile.name}'s curry preferences (${profile.spicePreference} spice) 🥘`;
-  }
-
-  return {
-    appliedName,
-    spiceLevel,
-    selectedModifiers: selectedMods,
-    chefNotes: notesList.join(', '),
-    toastMessage,
-  };
-}
-
-// Helper to compute portion upgrade or downgrade pricing for combo plates
-// Strictly implements Rules 4 & 5 (10% combo discount on upgrade, no combo discount on downgrade)
-const getComboPlatePortionDelta = (
-  comp: ComboComponentConfig,
-  portion: 'FULL' | 'HALF',
-): {
-  portionDeltaPaise: number;
-  diffForFullPlatePaise: number;
-  isUpgrade: boolean;
-  isDowngrade: boolean;
-  label: string;
-  fullButtonText: string;
-  halfButtonText: string;
-} => {
-  if (!comp.allowPortionSwitch || !comp.fullPricePaise || !comp.halfPricePaise) {
-    return {
-      portionDeltaPaise: 0,
-      diffForFullPlatePaise: 0,
-      isUpgrade: false,
-      isDowngrade: false,
-      label: portion === 'HALF' ? 'Half Plate' : 'Full Plate',
-      fullButtonText: 'Full Plate',
-      halfButtonText: 'Half Plate',
-    };
-  }
-
-  const F = comp.fullPricePaise;
-  const H = comp.halfPricePaise;
-  const F_combo = Math.round(F * 0.9);
-  const H_combo = Math.round(H * 0.9);
-  const def = comp.defaultPortion || 'FULL';
-
-  if (def === 'HALF') {
-    // Default is Half Plate (Rule 4)
-    // Switch to Full Plate with 10% discount on full plate: upgradeDiff = F_combo - H_combo
-    const upgradeDiffPaise = Math.max(0, F_combo - H_combo);
-    if (portion === 'FULL') {
-      return {
-        portionDeltaPaise: upgradeDiffPaise,
-        diffForFullPlatePaise: upgradeDiffPaise,
-        isUpgrade: true,
-        isDowngrade: false,
-        label: 'Full Plate (Upgraded +10% OFF)',
-        fullButtonText: `✓ Full Plate (+₹${(upgradeDiffPaise / 100).toFixed(0)})`,
-        halfButtonText: 'Half Plate (Included)',
-      };
-    } else {
-      return {
-        portionDeltaPaise: 0,
-        diffForFullPlatePaise: upgradeDiffPaise,
-        isUpgrade: false,
-        isDowngrade: false,
-        label: 'Half Plate (Included)',
-        fullButtonText: `Full Plate (+₹${(upgradeDiffPaise / 100).toFixed(0)})`,
-        halfButtonText: '✓ Half Plate (Included)',
-      };
-    }
-  } else {
-    // Default is Full Plate (Rule 5)
-    // If downgrade to Half: no combo discount for that item (actual price is H).
-    // Difference amount = F_combo - H (e.g. ₹88)
-    const diffPaise = Math.max(0, F_combo - H);
-    const downgradeCreditPaise = H - F_combo;
-
-    if (portion === 'HALF') {
-      // In place of full plate, show difference amount with plus symbol (+₹diff) without full price:
-      return {
-        portionDeltaPaise: downgradeCreditPaise,
-        diffForFullPlatePaise: diffPaise,
-        isUpgrade: false,
-        isDowngrade: true,
-        label: 'Half Plate (A-la-carte)',
-        fullButtonText: `Full Plate (+₹${(diffPaise / 100).toFixed(0)})`,
-        halfButtonText: `✓ Half Plate (₹${(H / 100).toFixed(0)})`,
-      };
-    } else {
-      return {
-        portionDeltaPaise: 0,
-        diffForFullPlatePaise: diffPaise,
-        isUpgrade: false,
-        isDowngrade: false,
-        label: 'Full Plate (Included)',
-        fullButtonText: '✓ Full Plate (Included in Feast)',
-        halfButtonText: diffPaise > 0 ? `Half Plate (-₹${(diffPaise / 100).toFixed(0)})` : 'Half Plate',
-      };
-    }
-  }
-};
-
-// Category-intelligent kitchen instruction & preparation presets
-const CATEGORY_COOK_NOTE_CHIPS: Record<string, string[]> = {
-  Beverages: [
-    '☕ Strong',
-    '🧊 Less Ice',
-    '🚫 No Sugar',
-    '🍯 Less Sugar',
-    '🥛 Oat Milk',
-    '🧂 Salted',
-    '🔥 Extra Hot',
-  ],
-  Desserts: [
-    '🍯 Less Sweet',
-    '🍨 Served Warm',
-    '❄️ Served Chilled',
-    '🚫 No Nuts (Allergy)',
-    '🥛 Extra Rabri',
-  ],
-  Breads: [
-    '🧈 Butter Brushed',
-    '🚫 No Butter (Dry)',
-    '🔥 Crispy & Well Done',
-    '🧄 Extra Garlic',
-  ],
-  'Biryani & Rice': [
-    '🌶️ Extra Spicy',
-    '🍃 Mild / Less Spicy',
-    '🧅 Extra Fried Onions',
-    '🥣 Extra Raita',
-    '🔥 Extra Dum Heat',
-  ],
-  Starters: [
-    '🌶️ Extra Spicy',
-    '🍃 Mild / Less Spicy',
-    '🧅 No Onion / Garlic',
-    '🔥 Crispy & Well Done',
-    '🥗 Less Oil',
-    '🧂 Less Salt',
-    '🍋 Extra Lemon',
-  ],
-  'Main Course': [
-    '🌶️ Extra Spicy',
-    '🍃 Mild / Less Spicy',
-    '🧅 No Onion / Garlic',
-    '🥗 Less Oil / Butter',
-    '🧂 Less Salt',
-    '🧈 Extra Butter',
-  ],
-};
-
-const DISH_RECOMMENDED_ADDONS: Record<string, ModifierOption[]> = {
-  RICE: [
-    { id: '3a000000-0000-4000-8000-000000000104', name: 'Golden Fried Barista Onions', pricePaise: 2500 },
-    { id: '3a000000-0000-4000-8000-000000000105', name: 'Extra Desi Ghee Dollop', pricePaise: 3000 },
-    { id: '3a000000-0000-4000-8000-000000000106', name: 'Boiled Egg (1 pc)', pricePaise: 2000 },
-    { id: '3a000000-0000-4000-8000-000000000103', name: 'Extra Mirchi Ka Salan', pricePaise: 3500 },
-    { id: 'f7762b6a-0000-0000-0000-000000000045', name: 'Extra Burani Garlic Raita', pricePaise: 3000 },
-    { id: '3a000000-0000-4000-8000-000000000107', name: 'Extra Gravy Cup', pricePaise: 3500 },
-  ],
-  MAIN: [
-    { id: 'f7762b6a-0000-0000-0000-000000000039', name: 'Extra Butter Dollop', pricePaise: 2500 },
-    { id: 'f7762b6a-0000-0000-0000-000000000041', name: 'Extra Fresh Malai / Cream', pricePaise: 2000 },
-    { id: 'f7762b6a-0000-0000-0000-000000000038', name: 'Less Butter / Less Oil', pricePaise: 0 },
-    { id: 'f7762b6a-0000-0000-0000-000000000040', name: 'No Ginger Juliennes', pricePaise: 0 },
-    { id: '3a000000-0000-4000-8000-000000000107', name: 'Extra Gravy Cup', pricePaise: 3500 },
-  ],
-  STARTER: [
-    { id: 'f7762b6a-0000-0000-0000-000000000034', name: 'Extra Mint Chutney', pricePaise: 2000 },
-    { id: 'f7762b6a-0000-0000-0000-000000000030', name: 'Well Done & Extra Crispy', pricePaise: 0 },
-    { id: 'f7762b6a-0000-0000-0000-000000000031', name: 'Less Oil', pricePaise: 0 },
-    { id: 'f7762b6a-0000-0000-0000-000000000032', name: 'No Onion / No Garlic', pricePaise: 0 },
-  ],
-};
-
-const COOK_NOTE_CHIPS = CATEGORY_COOK_NOTE_CHIPS['Starters']!;
-
-// Mutually exclusive cook note chips clusters: selecting one clears conflicting options
-const MUTUALLY_EXCLUSIVE_CHIP_CLUSTERS: string[][] = [
-  // Sugar options
-  ['🚫 No Sugar', '🍯 Less Sugar', '🍯 Less Sweet'],
-  // Temperature options
-  ['🔥 Extra Hot', '🧊 Less Ice', '🍨 Served Warm', '❄️ Served Chilled'],
-  // Spice options
-  ['🌶️ Extra Spicy', '🍃 Mild / Less Spicy', '🍃 Mild Spice'],
-  // Butter / Oil options
-  ['🧈 Extra Butter', '🧈 Butter Brushed', '🥗 Less Oil / Butter', '🥗 Less Oil', '🚫 No Butter (Dry)', '🍃 Plain / No Butter'],
-  // Dum heat
-  ['🔥 Extra Dum Heat'],
-];
-
-function toggleChipInNotes(curNotes: string, chip: string): string {
-  const cur = (curNotes || '').trim();
-  if (cur.includes(chip)) {
-    return cur.replace(chip, '').replace(/\s+/g, ' ').trim();
-  }
-  const cluster = MUTUALLY_EXCLUSIVE_CHIP_CLUSTERS.find((c) => c.includes(chip));
-  let cleaned = cur;
-  if (cluster) {
-    cluster.forEach((conflicting) => {
-      if (conflicting !== chip && cleaned.includes(conflicting)) {
-        cleaned = cleaned.replace(conflicting, '').replace(/\s+/g, ' ').trim();
-      }
-    });
-  }
-  return cleaned ? `${cleaned} ${chip}` : chip;
-}
-
-// Helper to guarantee single-select vs multi-select grouping for any menu item
-function resolveItemModifierGroups(item: MenuItem): ModifierGroup[] {
-  if (item.modifierGroups && item.modifierGroups.length > 0) {
-    return item.modifierGroups;
-  }
-  if (!item.modifiers || item.modifiers.length === 0) {
-    return [];
-  }
-
-  // Safety Heuristic: cluster flat modifiers into Single-select vs Multi-select groups if not grouped yet
-  const sugarKeywords = ['sugar', 'jaggery', 'gud', 'sweet'];
-  const tempKeywords = ['hot', 'warm', 'cold', 'chill', 'ice', 'temperature'];
-  const strengthKeywords = ['kadak', 'strength', 'strong', 'light', 'mild brew', 'decoction'];
-  const spiceKeywords = ['low spice', 'medium spice', 'spicy / teekha', 'teekha'];
-
-  const sugarMods: ModifierOption[] = [];
-  const tempMods: ModifierOption[] = [];
-  const strengthMods: ModifierOption[] = [];
-  const spiceMods: ModifierOption[] = [];
-  const otherMods: ModifierOption[] = [];
-
-  for (const m of item.modifiers) {
-    const n = m.name.toLowerCase();
-    if (sugarKeywords.some((k) => n.includes(k))) {
-      sugarMods.push({ ...m, groupId: 'grp-sugar', groupName: 'Sugar Preference' });
-    } else if (tempKeywords.some((k) => n.includes(k))) {
-      tempMods.push({ ...m, groupId: 'grp-temp', groupName: 'Serving Temperature' });
-    } else if (strengthKeywords.some((k) => n.includes(k)) && !n.includes('milk')) {
-      strengthMods.push({ ...m, groupId: 'grp-strength', groupName: 'Milk & Decoction Strength' });
-    } else if (spiceKeywords.some((k) => n.includes(k))) {
-      spiceMods.push({ ...m, groupId: 'grp-spice', groupName: 'Spice Level' });
-    } else {
-      otherMods.push(m);
-    }
-  }
-
-  const groups: ModifierGroup[] = [];
-
-  if (strengthMods.length > 0) {
-    groups.push({
-      id: 'grp-strength',
-      name: 'Milk & Decoction Strength',
-      selectionType: 'SINGLE',
-      minSelections: 1,
-      maxSelections: 1,
-      isRequired: true,
-      modifiers: strengthMods,
-    });
-  }
-
-  if (tempMods.length > 0) {
-    groups.push({
-      id: 'grp-temp',
-      name: 'Serving Temperature',
-      selectionType: 'SINGLE',
-      minSelections: 1,
-      maxSelections: 1,
-      isRequired: true,
-      modifiers: tempMods,
-    });
-  }
-
-  if (sugarMods.length > 0) {
-    groups.push({
-      id: 'grp-sugar',
-      name: 'Sugar Preference',
-      selectionType: 'SINGLE',
-      minSelections: 1,
-      maxSelections: 1,
-      isRequired: true,
-      modifiers: sugarMods,
-    });
-  }
-
-  if (spiceMods.length > 0) {
-    groups.push({
-      id: 'grp-spice',
-      name: 'Spice Level',
-      selectionType: 'SINGLE',
-      minSelections: 1,
-      maxSelections: 1,
-      isRequired: true,
-      modifiers: spiceMods,
-    });
-  }
-
-  if (otherMods.length > 0) {
-    groups.push({
-      id: `grp-addons-${item.id}`,
-      name: item.modifiers.some((m) => m.pricePaise > 0) ? 'Recommended Add-ons & Extras' : 'Customization Options',
-      selectionType: 'MULTIPLE',
-      minSelections: 0,
-      maxSelections: otherMods.length,
-      isRequired: false,
-      modifiers: otherMods.map((m) => ({ ...m, groupId: `grp-addons-${item.id}` })),
-    });
-  }
-
-  return groups;
-}
-
-const isSpiceApplicable = (item: MenuItem) => {
-  if (item.category === 'Combos' || item.category === 'Desserts' || item.category === 'Beverages' || item.category === 'Breads') {
-    return false;
-  }
-  return item.spiceLevel !== 'NONE';
-};
-
-const getCustomisationTitle = (category: string) => {
-  if (category === 'Beverages') return 'Beverage Preferences:';
-  if (category === 'Desserts') return 'Serving & Sweetness Preferences:';
-  if (category === 'Breads') return 'Bread Preparation:';
-  return 'Chef Instructions:';
-};
-
-const getNotePlaceholder = (category: string) => {
-  if (category === 'Beverages') return 'Specific note (e.g. no sugar, less ice, oat milk)...';
-  if (category === 'Desserts') return 'Specific note (e.g. serve warm, no pistachios)...';
-  if (category === 'Breads') return 'Specific note (e.g. well toasted, cut into halves)...';
-  return 'Specific note for kitchen (e.g. less salt, well done)...';
-};
-
-const isPortionApplicable = (item: MenuItem): boolean => {
-  // Not applicable for combos, drinks, desserts, or breads
-  if (item.category === 'Combos' || item.category === 'Desserts' || item.category === 'Beverages' || item.category === 'Breads') {
-    return false;
-  }
-  const nameLower = item.name.toLowerCase();
-  // Simple plain basmati accompaniment is single-bowl
-  if (nameLower.includes('steamed basmati rice') || nameLower.includes('plain rice')) {
-    return false;
-  }
-  return (
-    item.category === 'Biryani & Rice' ||
-    item.category === 'Main Course' ||
-    item.category === 'Starters'
-  );
-};
-
-const getPortionPricing = (item: MenuItem) => {
-  const fullPaise = item.pricePaise;
-  // Standard restaurant portion economics: Half plate is ~62% of full price rounded to nearest ₹10 (1000 paise)
-  const halfPaise = item.halfPricePaise || Math.round((fullPaise * 0.62) / 1000) * 1000;
-  const upgradeDiffPaise = Math.max(1000, fullPaise - halfPaise);
-  return {
-    fullPaise,
-    halfPaise,
-    upgradeDiffPaise,
-  };
-};
 
 interface HeroSlideItem {
   tag: string;
@@ -1005,23 +173,36 @@ export default function CustomerDineInPage() {
   // Dynamically derived combo offers from database menu items
   const combos: ComboOffer[] = useMemo(() => {
     return menuItems
-      .filter((m) => m.category === 'Combos')
-      .map((m) => ({
-        id: m.id,
-        name: m.name,
-        tag: m.dietaryTag === 'VEG' ? '🌿 PURE VEG SPECIAL' : '⚡ CHEF FEAST',
-        badge: 'SPECIAL VALUE',
-        comboPricePaise: m.pricePaise,
-        originalPricePaise: Math.round(m.pricePaise * 1.1),
-        savingsPaise: Math.round(m.pricePaise * 0.1),
-        discountPercent: 10,
-        vegType: m.dietaryTag === 'VEG' ? 'VEG' : 'NON_VEG',
-        prepTimeMinutes: m.prepTimeMinutes || 15,
-        rating: m.rating || 4.8,
-        imageUrl: m.imageUrl,
-        description: m.description,
-        components: [],
-      }));
+      .filter((m) => m.isCombo || (m.comboComponents && m.comboComponents.length > 0) || m.category === 'Combos')
+      .map((m) => {
+        const bps = m.comboDiscountBps ?? 1000;
+        const constituentSumPaise = (m.comboComponents || []).reduce(
+          (acc, comp) => acc + comp.menuItem.pricePaise * comp.defaultQuantity,
+          0,
+        );
+        const origPaise =
+          constituentSumPaise > m.pricePaise
+            ? constituentSumPaise
+            : Math.round((m.pricePaise * 10_000) / Math.max(1, 10_000 - bps));
+        const savings = Math.max(0, origPaise - m.pricePaise);
+        const pct = Math.round(bps / 100);
+        return {
+          id: m.id,
+          name: m.name,
+          tag: m.dietaryTag === 'VEG' ? '🌿 PURE VEG COMBO' : '🍱 CHEF COMBO',
+          badge: pct > 0 ? `SAVE ${pct}%` : 'COMBO BUNDLE',
+          comboPricePaise: m.pricePaise,
+          originalPricePaise: origPaise,
+          savingsPaise: savings,
+          discountPercent: pct,
+          vegType: m.dietaryTag === 'VEG' ? 'VEG' : 'NON_VEG',
+          prepTimeMinutes: m.prepTimeMinutes || 15,
+          rating: m.rating || 4.8,
+          imageUrl: m.imageUrl,
+          description: m.description,
+          components: [],
+        };
+      });
   }, [menuItems]);
 
   // Dynamically derived promotional offers from database coupons
@@ -1123,20 +304,13 @@ export default function CustomerDineInPage() {
     currentName: string;
   } | null>(null);
   const [plateNameInput, setPlateNameInput] = useState('');
-  const [showNewProfileForm, setShowNewProfileForm] = useState(false);
-  const [newProfileSpice, setNewProfileSpice] = useState<'MILD' | 'MEDIUM' | 'HOT'>('MEDIUM');
-  const [newProfileNotes, setNewProfileNotes] = useState('');
 
   // ── Item & Combo Customization State ──
   const activeCustomizingItem = useOrderStore((s) => s.customizingItem);
   const setActiveCustomizingItem = useOrderStore((s) => s.setCustomizingItem);
-  const [activeComboOffer, setActiveComboOffer] = useState<ComboOffer | null>(null);
-  const [comboDishPlates, setComboDishPlates] = useState<Record<string, ComboDishPlate[]>>({});
-  const [activeDishPlateId, setActiveDishPlateId] = useState<Record<string, string>>({});
-  const [comboDrinkChoices, setComboDrinkChoices] = useState<Record<string, string>>({});
-  const [comboBreadType, setComboBreadType] = useState<Record<string, string>>({});
-  const [comboExtraBreadsQty, setComboExtraBreadsQty] = useState(0);
-  const [comboExtraDrinksQty, setComboExtraDrinksQty] = useState(0);
+  const activeProfileId = useOrderStore((s) => s.activeProfileId);
+  const selectActiveProfile = useOrderStore((s) => s.selectActiveProfile);
+  const clearActiveProfile = useOrderStore((s) => s.clearActiveProfile);
 
   // Fly-to-Cart Animation State
   const cartIconRef = useRef<HTMLButtonElement>(null);
@@ -1339,24 +513,11 @@ export default function CustomerDineInPage() {
   } | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
 
-  // Comprehensive Diner Profile Editor State (Accessible anytime from Profile Page & Plate Customizer)
+  // Comprehensive Diner Profile Editor State (Driven strictly by PREFERENCE_TAXONOMY)
   const [editingDinerProfile, setEditingDinerProfile] = useState<DinerProfile | null>(null);
   const [isNewDinerProfile, setIsNewDinerProfile] = useState(false);
   const [editorName, setEditorName] = useState('');
-  const [editorSpice, setEditorSpice] = useState<DinerPreferences['spicePreference']>('MEDIUM');
-  const [editorOnionGarlic, setEditorOnionGarlic] = useState<DinerPreferences['onionGarlicPreference']>('WITH_ONION_GARLIC');
-  const [editorOil, setEditorOil] = useState<DinerPreferences['cookingOilPreference']>('REGULAR_OIL');
-  const [editorCrispy, setEditorCrispy] = useState<DinerPreferences['crispinessPreference']>('REGULAR');
-  const [editorBiryaniRaita, setEditorBiryaniRaita] = useState<DinerPreferences['biryaniRaitaPreference']>('REGULAR');
-  const [editorBiryaniOnion, setEditorBiryaniOnion] = useState<DinerPreferences['biryaniOnionPreference']>('REGULAR');
-  const [editorMilk, setEditorMilk] = useState<DinerPreferences['milkPreference']>('REGULAR_MILK');
-  const [editorSugar, setEditorSugar] = useState<DinerPreferences['sugarPreference']>('REGULAR_SUGAR');
-  const [editorHotTemp, setEditorHotTemp] = useState<DinerPreferences['hotBeverageTemp']>('REGULAR_HOT');
-  const [editorColdIce, setEditorColdIce] = useState<DinerPreferences['coldBeverageIce']>('REGULAR_ICE');
-  const [editorStrength, setEditorStrength] = useState<DinerPreferences['beverageStrength']>('MEDIUM_STRENGTH');
-  const [editorDessertSweet, setEditorDessertSweet] = useState<DinerPreferences['dessertSweetness']>('REGULAR_SWEET');
-  const [editorDessertTemp, setEditorDessertTemp] = useState<DinerPreferences['dessertTemp']>('SERVED_WARM');
-  const [editorNutAllergy, setEditorNutAllergy] = useState<DinerPreferences['nutAllergyPreference']>('REGULAR_NUTS');
+  const [editorPreferences, setEditorPreferences] = useState<Record<string, string | string[]>>({});
   const [editorNotes, setEditorNotes] = useState('');
 
   // Payment Settlement State (sourced from Zustand store)
@@ -1768,40 +929,83 @@ export default function CustomerDineInPage() {
                 }
               }
 
-              const liveModifierGroups: ModifierGroup[] =
-                Array.isArray(it.modifier_groups) && it.modifier_groups.length > 0
-                  ? it.modifier_groups.map((mg: any) => {
-                      const grpName =
-                        typeof mg.name === 'object'
-                          ? mg.name?.en || Object.values(mg.name)[0] || ''
-                          : mg.name || '';
-                      const selType =
-                        mg.selection_type === 'SINGLE' || mg.max === 1 ? 'SINGLE' : 'MULTIPLE';
-                      return {
-                        id: mg.group_id || mg.id,
-                        name: grpName,
-                        selectionType: selType as 'SINGLE' | 'MULTIPLE',
-                        minSelections: mg.min ?? 0,
-                        maxSelections: mg.max ?? (selType === 'SINGLE' ? 1 : 10),
-                        isRequired: !!mg.required,
-                        modifiers: (mg.modifiers || []).map((m: any) => ({
-                          id: m.id,
-                          name:
-                            typeof m.name === 'object'
-                              ? m.name?.en || Object.values(m.name)[0] || ''
-                              : m.name || '',
-                          pricePaise: m.price_paise ?? 0,
-                          groupId: mg.group_id || mg.id,
-                          groupName: grpName,
-                        })),
-                      };
-                    })
-                  : [];
+              const mapModifierGroupsFromApi = (rawGroups: any[]): ModifierGroup[] => {
+                if (!Array.isArray(rawGroups) || rawGroups.length === 0) return [];
+                return rawGroups.map((mg: any) => {
+                  const grpName =
+                    typeof mg.name === 'object'
+                      ? mg.name?.en || Object.values(mg.name)[0] || ''
+                      : mg.name || '';
+                  const selType =
+                    mg.selection_type === 'SINGLE' ||
+                    mg.selectionType === 'SINGLE' ||
+                    mg.max === 1 ||
+                    mg.max_select === 1 ||
+                    mg.maxSelect === 1
+                      ? 'SINGLE'
+                      : 'MULTIPLE';
+                  const rawMods = Array.isArray(mg.modifiers)
+                    ? mg.modifiers
+                    : Array.isArray(mg.options)
+                    ? mg.options
+                    : [];
+                  return {
+                    id: mg.group_id || mg.groupId || mg.id,
+                    name: grpName,
+                    selectionType: selType as 'SINGLE' | 'MULTIPLE',
+                    minSelections: mg.min ?? mg.min_select ?? mg.minSelect ?? 0,
+                    maxSelections: mg.max ?? mg.max_select ?? mg.maxSelect ?? (selType === 'SINGLE' ? 1 : 10),
+                    isRequired: Boolean(mg.required ?? mg.is_required ?? mg.isRequired),
+                    preferenceKey: mg.preference_key ?? mg.preferenceKey ?? null,
+                    modifiers: rawMods.map((m: any) => ({
+                      id: m.id,
+                      name:
+                        typeof m.name === 'object'
+                          ? m.name?.en || Object.values(m.name)[0] || ''
+                          : m.name || '',
+                      pricePaise: m.price_paise ?? m.pricePaise ?? 0,
+                      groupId: mg.group_id || mg.groupId || mg.id,
+                      groupName: grpName,
+                      isDefault: Boolean(m.is_default ?? m.isDefault),
+                      isAvailable: m.is_available !== false && m.isAvailable !== false,
+                      preferenceValue: m.preference_value ?? m.preferenceValue ?? null,
+                    })),
+                  };
+                });
+              };
+
+              const liveModifierGroups: ModifierGroup[] = mapModifierGroupsFromApi(it.modifier_groups || []);
 
               const liveModifiers: ModifierOption[] =
                 liveModifierGroups.length > 0
                   ? liveModifierGroups.flatMap((g) => g.modifiers)
                   : [];
+
+              const rawComboComponents = Array.isArray(it.comboComponents)
+                ? it.comboComponents
+                : [];
+              const liveComboComponents = rawComboComponents.map((cc: any) => ({
+                id: cc.id,
+                comboItemId: cc.comboItemId || it.id,
+                componentItemId: cc.componentItemId,
+                defaultQuantity: Number(cc.defaultQuantity ?? 1),
+                isRemovable: Boolean(cc.isRemovable),
+                allowExtraQuantity: Boolean(cc.allowExtraQuantity),
+                allowSizeChange: Boolean(cc.allowSizeChange),
+                sortOrder: Number(cc.sortOrder ?? 0),
+                menuItem: {
+                  id: cc.menuItem?.id || cc.componentItemId,
+                  name: cc.menuItem?.name || '',
+                  pricePaise: Number(cc.menuItem?.pricePaise ?? 0),
+                  allowHalfPortion: Boolean(cc.menuItem?.allowHalfPortion),
+                  halfPricePaise:
+                    cc.menuItem?.halfPricePaise != null ? Number(cc.menuItem.halfPricePaise) : null,
+                  dietaryType: cc.menuItem?.dietaryType || cc.menuItem?.vegType || 'VEG',
+                  imageUrl: cc.menuItem?.imageUrl ?? null,
+                  isAvailable: cc.menuItem?.isAvailable !== false,
+                  modifierGroups: mapModifierGroupsFromApi(cc.menuItem?.modifierGroups || []),
+                },
+              }));
 
               const rawDbImageUrl =
                 typeof it.image_url === 'string' && it.image_url.trim().length > 0
@@ -1822,7 +1026,10 @@ export default function CustomerDineInPage() {
                 description: typeof desc === 'string' ? desc : '',
                 category: cat,
                 pricePaise: Number(it.price_paise),
-                dietaryTag: it.veg_type === 'VEG' ? 'VEG' : it.veg_type === 'EGG' ? 'EGG' : 'NON_VEG',
+                allowHalfPortion: Boolean(it.allow_half_portion),
+                halfPricePaise:
+                  it.half_price_paise != null ? Number(it.half_price_paise) : undefined,
+                dietaryTag: it.veg_type === 'VEG' ? 'VEG' : 'NON_VEG',
                 spiceLevel: derivedSpice,
                 cuisine: it.cuisine || 'NORTH_INDIAN',
                 isHealthy: Boolean(it.is_healthy),
@@ -1840,6 +1047,9 @@ export default function CustomerDineInPage() {
                     ? Number(it.prep_time_min)
                     : 15,
                 imageUrl: resolvedImage,
+                isCombo: Boolean(it.isCombo ?? it.is_combo) || liveComboComponents.length > 0,
+                comboDiscountBps: Number(it.comboDiscountBps ?? it.combo_discount_bps ?? 1000),
+                comboComponents: liveComboComponents,
                 modifiers: liveModifiers,
                 modifierGroups: liveModifierGroups,
               };
@@ -2173,8 +1383,9 @@ export default function CustomerDineInPage() {
   // Add Item to Cart (Direct or with Customization)
   const handleQuickAdd = (item: MenuItem, e: React.MouseEvent) => {
     e.stopPropagation();
-    // If item has modifiers or requires customization, open accordion
-    if (item.modifiers && item.modifiers.length > 0) {
+    const isComposedCombo =
+      Boolean(item.isCombo) || Boolean(item.comboComponents && item.comboComponents.length > 0);
+    if (isComposedCombo || (item.modifiers && item.modifiers.length > 0)) {
       handleOpenAccordion(item);
       return;
     }
@@ -2219,16 +1430,8 @@ export default function CustomerDineInPage() {
     });
   };
 
-  // Accordion Open / Configure
+  // Customizer Open / Configure (handles both standalone dishes and database-composed Combos)
   const handleOpenAccordion = (item: MenuItem) => {
-    if (item.category === 'Combos' || combos.some((c) => c.id === item.id)) {
-      const combo = combos.find((c) => c.id === item.id);
-      if (combo && combo.components && combo.components.length > 0) {
-        openComboCustomizer(combo);
-        return;
-      }
-    }
-
     setExpandedAccordionItemId(item.id);
     setActiveCustomizingItem(item);
   };
@@ -2270,7 +1473,12 @@ export default function CustomerDineInPage() {
     if (pillEl) {
       pillEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
     }
-    openComboCustomizer(combo);
+    const liveComboItem = menuItems.find(
+      (m) => m.id === combo.id || m.name.toLowerCase() === combo.name.toLowerCase(),
+    );
+    if (liveComboItem) {
+      handleOpenAccordion(liveComboItem);
+    }
     setTimeout(() => {
       const el = document.getElementById(`menu-item-${combo.id}`);
       if (el) {
@@ -2286,305 +1494,25 @@ export default function CustomerDineInPage() {
     }, 120);
   };
 
-  // ── Combo Customization Handlers ──
-  const openComboCustomizer = (combo: ComboOffer) => {
-    const liveComboItem = menuItems.find(
-      (m) => m.id === combo.id || m.name.toLowerCase() === combo.name.toLowerCase(),
-    );
-    const effectiveCombo =
-      liveComboItem?.imageUrl && liveComboItem.imageUrl.trim().length > 0
-        ? { ...combo, imageUrl: liveComboItem.imageUrl }
-        : combo;
-    setActiveComboOffer(effectiveCombo);
-    const initialDishPlates: Record<string, ComboDishPlate[]> = {};
-    const initialActivePlateIds: Record<string, string> = {};
-    const defaultDrinks: Record<string, string> = {};
-    const defaultBreadType: Record<string, string> = {};
-
-    combo.components.forEach((c) => {
-      if (c.categoryType === 'MAIN' || c.categoryType === 'RICE' || c.categoryType === 'STARTER') {
-        const plates: ComboDishPlate[] = [];
-        const count = Math.max(1, c.includedQty || 1);
-        for (let i = 1; i <= count; i++) {
-          const pId = `${c.id}-plate-${i}`;
-          plates.push({
-            plateId: pId,
-            plateNumber: i,
-            customName: `Plate ${i}`,
-            isExtraPlate: false,
-            pricePaise: 0,
-            portion: c.defaultPortion || 'FULL',
-            spice: c.spiceChoice ? 'MEDIUM' : 'NONE',
-            notes: '',
-            selectedModifiers: [],
-          });
-        }
-        initialDishPlates[c.id] = plates;
-        initialActivePlateIds[c.id] = plates[0]!.plateId;
-      }
-
-      if (c.categoryType === 'BEVERAGE' && c.options && c.options.length > 0) {
-        defaultDrinks[c.id] = c.options[0]!;
-      }
-      if (c.categoryType === 'BREAD' && c.options && c.options.length > 0) {
-        defaultBreadType[c.id] = c.options[0]!;
-      }
-    });
-
-    setComboDishPlates(initialDishPlates);
-    setActiveDishPlateId(initialActivePlateIds);
-    setComboDrinkChoices(defaultDrinks);
-    setComboBreadType(defaultBreadType);
-    setComboExtraBreadsQty(0);
-    setComboExtraDrinksQty(0);
-  };
-
-  const handleAddDishPlate = (comp: ComboComponentConfig) => {
-    const curPlates = comboDishPlates[comp.id] || [];
-    const nextNum = curPlates.length + 1;
-    const newPlateId = `${comp.id}-extra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const newPlate: ComboDishPlate = {
-      plateId: newPlateId,
-      plateNumber: nextNum,
-      customName: `Plate ${nextNum}`,
-      isExtraPlate: true,
-      pricePaise: comp.extraPlatePricePaise,
-      portion: comp.defaultPortion || 'FULL',
-      spice: comp.spiceChoice ? 'MEDIUM' : 'NONE',
-      notes: '',
-      selectedModifiers: [],
-    };
-
-    setComboDishPlates((prev) => ({
-      ...prev,
-      [comp.id]: [...(prev[comp.id] || []), newPlate],
-    }));
-    setActiveDishPlateId((prev) => ({
-      ...prev,
-      [comp.id]: newPlateId,
-    }));
-  };
-
-  const handleRemoveDishPlate = (compId: string, plateId: string) => {
-    setComboDishPlates((prev) => {
-      const list = prev[compId] || [];
-      const filtered = list.filter((p) => p.plateId !== plateId);
-      return {
-        ...prev,
-        [compId]: filtered,
-      };
-    });
-    setActiveDishPlateId((prev) => {
-      const list = (comboDishPlates[compId] || []).filter((p) => p.plateId !== plateId);
-      return {
-        ...prev,
-        [compId]: list[0]?.plateId || '',
-      };
-    });
-  };
-
-  const handleUpdateDishPlateName = (compId: string, plateId: string, newName: string) => {
-    setComboDishPlates((prev) => ({
-      ...prev,
-      [compId]: (prev[compId] || []).map((p) =>
-        p.plateId === plateId ? { ...p, customName: newName } : p
-      ),
-    }));
-  };
-
-  const handleUpdateDishPlatePortion = (compId: string, plateId: string, portion: 'FULL' | 'HALF') => {
-    setComboDishPlates((prev) => ({
-      ...prev,
-      [compId]: (prev[compId] || []).map((p) =>
-        p.plateId === plateId ? { ...p, portion } : p
-      ),
-    }));
-  };
-
-  const handleUpdateDishPlateSpice = (compId: string, plateId: string, spice: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE') => {
-    setComboDishPlates((prev) => ({
-      ...prev,
-      [compId]: (prev[compId] || []).map((p) =>
-        p.plateId === plateId ? { ...p, spice } : p
-      ),
-    }));
-  };
-
-  const handleUpdateDishPlateNotes = (compId: string, plateId: string, notes: string) => {
-    setComboDishPlates((prev) => ({
-      ...prev,
-      [compId]: (prev[compId] || []).map((p) =>
-        p.plateId === plateId ? { ...p, notes } : p
-      ),
-    }));
-  };
-
-  const handleToggleDishPlateChip = (compId: string, plateId: string, chip: string) => {
-    setComboDishPlates((prev) => {
-      const list = prev[compId] || [];
-      return {
-        ...prev,
-        [compId]: list.map((p) => {
-          if (p.plateId === plateId) {
-            const updatedNotes = toggleChipInNotes(p.notes, chip);
-            return { ...p, notes: updatedNotes };
-          }
-          return p;
-        }),
-      };
-    });
-  };
-
-  const handleToggleDishPlateModifier = (compId: string, plateId: string, mod: ModifierOption) => {
-    setComboDishPlates((prev) => {
-      const list = prev[compId] || [];
-      return {
-        ...prev,
-        [compId]: list.map((p) => {
-          if (p.plateId === plateId) {
-            const exists = p.selectedModifiers.some((m) => m.id === mod.id);
-            const updatedMods = exists
-              ? p.selectedModifiers.filter((m) => m.id !== mod.id)
-              : [...p.selectedModifiers, mod];
-            return { ...p, selectedModifiers: updatedMods };
-          }
-          return p;
-        }),
-      };
-    });
-  };
-
-  // ── Plate Naming & Diner Profile Handlers ──
-  const handleOpenPlateNamingModal = (target: {
-    type: 'COMBO' | 'ITEM';
-    compId?: string;
-    plateId?: string;
-    plateIndex?: number;
-    currentName: string;
-  }) => {
-    setPlateNamingTarget(target);
-    setPlateNameInput(target.currentName || '');
-    setShowNewProfileForm(false);
-  };
-
-  const handleApplyProfileToPlate = (profile: DinerProfile) => {
-    if (!plateNamingTarget) return;
-
-    if (plateNamingTarget.type === 'COMBO' && plateNamingTarget.compId && plateNamingTarget.plateId) {
-      const comp = activeComboOffer?.components.find((c) => c.id === plateNamingTarget.compId);
-      const catType = comp?.categoryType || 'MAIN';
-      const cat =
-        catType === 'RICE'
-          ? 'Biryani & Rice'
-          : catType === 'BEVERAGE'
-          ? 'Beverages'
-          : catType === 'DESSERT'
-          ? 'Desserts'
-          : catType === 'STARTER'
-          ? 'Starters'
-          : 'Main Course';
-
-      const applied = applyProfileToContext(profile, {
-        category: cat,
-        itemName: comp?.name || '',
-        availableModifierGroups: [],
-      });
-
-      setComboDishPlates((prev) => {
-        const list = prev[plateNamingTarget.compId!] || [];
-        return {
-          ...prev,
-          [plateNamingTarget.compId!]: list.map((p) => {
-            if (p.plateId === plateNamingTarget.plateId) {
-              return {
-                ...p,
-                customName: applied.appliedName,
-                spice: applied.spiceLevel !== 'NONE' ? applied.spiceLevel : p.spice,
-                notes: applied.chefNotes || p.notes,
-                selectedModifiers: applied.selectedModifiers.length > 0 ? applied.selectedModifiers : p.selectedModifiers,
-              };
-            }
-            return p;
-          }),
-        };
-      });
-
-      showToast(applied.toastMessage);
-      setPlateNamingTarget(null);
-      return;
-    }
-
-    if (plateNamingTarget.type === 'ITEM') {
-      showToast(profile ? `Applied ${profile.name}'s preferences 👨‍🍳` : 'Profile applied');
-      setPlateNamingTarget(null);
-      return;
-    }
-  };
-
-  const handleApplyProfileToEntireFeast = (profile: DinerProfile) => {
-    if (!activeComboOffer) return;
-
-    setComboDishPlates((prev) => {
-      const updated = { ...prev };
-      activeComboOffer.components.forEach((comp) => {
-        const catType = comp.categoryType;
-        const cat =
-          catType === 'RICE'
-            ? 'Biryani & Rice'
-            : catType === 'BEVERAGE'
-            ? 'Beverages'
-            : catType === 'DESSERT'
-            ? 'Desserts'
-            : catType === 'STARTER'
-            ? 'Starters'
-            : 'Main Course';
-
-        const applied = applyProfileToContext(profile, {
-          category: cat,
-          itemName: comp.name,
-          availableModifierGroups: [],
-        });
-
-        const list = updated[comp.id] || [];
-        updated[comp.id] = list.map((p, idx) => {
-          if (idx === 0) {
-            return {
-              ...p,
-              customName: applied.appliedName,
-              spice: applied.spiceLevel !== 'NONE' ? applied.spiceLevel : p.spice,
-              notes: applied.chefNotes || p.notes,
-              selectedModifiers: applied.selectedModifiers.length > 0 ? applied.selectedModifiers : p.selectedModifiers,
-            };
-          }
-          return p;
-        });
-      });
-      return updated;
-    });
-
-    showToast(`Applied ${profile.name}'s feast preferences across Biryani, Drinks & Desserts! 👨‍🍳`);
-    setPlateNamingTarget(null);
-  };
-
   // ── Profile Preferences Editor Handlers (Open/Edit/Create/Save/Delete) ──
   const handleStartEditProfile = (profile: DinerProfile) => {
     setEditingDinerProfile(profile);
     setIsNewDinerProfile(false);
     setEditorName(profile.name);
-    setEditorSpice(profile.preferences?.spicePreference || (profile.spicePreference as any) || 'MEDIUM');
-    setEditorOnionGarlic(profile.preferences?.onionGarlicPreference || 'WITH_ONION_GARLIC');
-    setEditorOil(profile.preferences?.cookingOilPreference || 'REGULAR_OIL');
-    setEditorCrispy(profile.preferences?.crispinessPreference || 'REGULAR');
-    setEditorBiryaniRaita(profile.preferences?.biryaniRaitaPreference || 'REGULAR');
-    setEditorBiryaniOnion(profile.preferences?.biryaniOnionPreference || 'REGULAR');
-    setEditorMilk(profile.preferences?.milkPreference || 'REGULAR_MILK');
-    setEditorSugar(profile.preferences?.sugarPreference || 'REGULAR_SUGAR');
-    setEditorHotTemp(profile.preferences?.hotBeverageTemp || 'REGULAR_HOT');
-    setEditorColdIce(profile.preferences?.coldBeverageIce || 'REGULAR_ICE');
-    setEditorStrength(profile.preferences?.beverageStrength || 'MEDIUM_STRENGTH');
-    setEditorDessertSweet(profile.preferences?.dessertSweetness || 'REGULAR_SWEET');
-    setEditorDessertTemp(profile.preferences?.dessertTemp || 'SERVED_WARM');
-    setEditorNutAllergy(profile.preferences?.nutAllergyPreference || 'REGULAR_NUTS');
+    const prefs: Record<string, string | string[]> = {};
+    if (profile.preferences && typeof profile.preferences === 'object') {
+      for (const [k, v] of Object.entries(profile.preferences)) {
+        if (typeof v === 'string' && v.trim()) {
+          prefs[k] = v;
+        } else if (Array.isArray(v) && v.length > 0) {
+          prefs[k] = v.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
+        }
+      }
+    }
+    if (!prefs[PreferenceKey.SPICE_LEVEL] && profile.spicePreference && profile.spicePreference !== 'NONE') {
+      prefs[PreferenceKey.SPICE_LEVEL] = profile.spicePreference;
+    }
+    setEditorPreferences(prefs);
     setEditorNotes(profile.notes || '');
   };
 
@@ -2594,40 +1522,12 @@ export default function CustomerDineInPage() {
       name: initialName || 'New Diner',
       spicePreference: 'MEDIUM',
       kitchenInstructions: [],
-      preferences: {
-        spicePreference: 'MEDIUM',
-        onionGarlicPreference: 'WITH_ONION_GARLIC',
-        cookingOilPreference: 'REGULAR_OIL',
-        crispinessPreference: 'REGULAR',
-        biryaniRaitaPreference: 'REGULAR',
-        biryaniOnionPreference: 'REGULAR',
-        milkPreference: 'REGULAR_MILK',
-        sugarPreference: 'REGULAR_SUGAR',
-        hotBeverageTemp: 'REGULAR_HOT',
-        coldBeverageIce: 'REGULAR_ICE',
-        beverageStrength: 'MEDIUM_STRENGTH',
-        dessertSweetness: 'REGULAR_SWEET',
-        dessertTemp: 'SERVED_WARM',
-        nutAllergyPreference: 'REGULAR_NUTS',
-      },
+      preferences: {},
     };
     setEditingDinerProfile(newTemplate);
     setIsNewDinerProfile(true);
     setEditorName(initialName);
-    setEditorSpice('MEDIUM');
-    setEditorOnionGarlic('WITH_ONION_GARLIC');
-    setEditorOil('REGULAR_OIL');
-    setEditorCrispy('REGULAR');
-    setEditorBiryaniRaita('REGULAR');
-    setEditorBiryaniOnion('REGULAR');
-    setEditorMilk('REGULAR_MILK');
-    setEditorSugar('REGULAR_SUGAR');
-    setEditorHotTemp('REGULAR_HOT');
-    setEditorColdIce('REGULAR_ICE');
-    setEditorStrength('MEDIUM_STRENGTH');
-    setEditorDessertSweet('REGULAR_SWEET');
-    setEditorDessertTemp('SERVED_WARM');
-    setEditorNutAllergy('REGULAR_NUTS');
+    setEditorPreferences({});
     setEditorNotes('');
   };
 
@@ -2636,128 +1536,126 @@ export default function CustomerDineInPage() {
     const trimmedName = editorName.trim() || 'Diner';
 
     const instructions: string[] = [];
-    if (editorSpice === 'MILD') instructions.push('Mild');
-    else if (editorSpice === 'HOT' || editorSpice === 'EXTRA_SPICY') instructions.push('Extra Spicy');
-    if (editorOnionGarlic === 'NO_ONION_GARLIC') instructions.push('No Onion / Garlic');
-    if (editorOil === 'LESS_OIL_BUTTER') instructions.push('Less Oil');
-    if (editorCrispy === 'EXTRA_CRISPY') instructions.push('Extra Crispy');
-    if (editorMilk === 'OAT_MILK') instructions.push('Oat Milk');
-    if (editorSugar === 'SUGAR_FREE') instructions.push('Sugar-Free');
-    else if (editorSugar === 'LESS_SUGAR') instructions.push('Less Sugar');
-    else if (editorSugar === 'JAGGERY') instructions.push('Jaggery (Gud)');
-    if (editorNutAllergy === 'NO_NUTS_ALLERGY') instructions.push('No Nuts');
+    for (const meta of PREFERENCE_TAXONOMY) {
+      const val = editorPreferences[meta.key];
+      if (Array.isArray(val) && val.length > 0) {
+        for (const v of val) {
+          const opt = meta.values.find((o) => o.value === v);
+          instructions.push(opt?.label || v);
+        }
+      } else if (typeof val === 'string' && val) {
+        const opt = meta.values.find((o) => o.value === val);
+        instructions.push(opt?.label || val);
+      }
+    }
+
+    const spiceVal = typeof editorPreferences[PreferenceKey.SPICE_LEVEL] === 'string'
+      ? editorPreferences[PreferenceKey.SPICE_LEVEL]
+      : 'MEDIUM';
+    const normalizedSpice: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE' =
+      spiceVal === 'MILD'
+        ? 'MILD'
+        : spiceVal === 'HOT' || spiceVal === 'EXTRA_HOT'
+        ? 'HOT'
+        : 'MEDIUM';
+    const isJain = editorPreferences[PreferenceKey.NO_ONION_GARLIC] === 'YES';
 
     const updatedProfile: DinerProfile = {
       id: editingDinerProfile.id,
       name: trimmedName,
-      spicePreference: editorSpice === 'EXTRA_SPICY' ? 'HOT' : (editorSpice as any) || 'MEDIUM',
-      dietaryPreference: editorOnionGarlic === 'NO_ONION_GARLIC' ? 'JAIN' : 'ANY',
+      spicePreference: normalizedSpice,
+      dietaryPreference: isJain ? 'JAIN' : 'ANY',
       kitchenInstructions: instructions,
       notes: editorNotes.trim(),
-      preferences: {
-        spicePreference: editorSpice,
-        onionGarlicPreference: editorOnionGarlic,
-        cookingOilPreference: editorOil,
-        crispinessPreference: editorCrispy,
-        biryaniRaitaPreference: editorBiryaniRaita,
-        biryaniOnionPreference: editorBiryaniOnion,
-        milkPreference: editorMilk,
-        sugarPreference: editorSugar,
-        hotBeverageTemp: editorHotTemp,
-        coldBeverageIce: editorColdIce,
-        beverageStrength: editorStrength,
-        dessertSweetness: editorDessertSweet,
-        dessertTemp: editorDessertTemp,
-        nutAllergyPreference: editorNutAllergy,
-      },
+      preferences: { ...editorPreferences },
     };
 
-    // Save strictly to real PostgreSQL database
-    if (isNewDinerProfile) {
-      if (customerToken && customerId) {
-        customerApiFetch(
-          '/api/v1/auth/customer/diner-profiles',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: trimmedName,
-              relationshipTag: 'FRIEND',
-              spicePreference: updatedProfile.spicePreference,
-              dietaryPreference: updatedProfile.dietaryPreference,
-              kitchenInstructions: updatedProfile.kitchenInstructions,
-              notes: updatedProfile.notes,
-              preferences: updatedProfile.preferences,
-            }),
-          },
-          { preferToken: 'customer', tokenOverride: customerToken, orgIdOverride: activeOrgId },
-        )
-          .then((r) => (r.ok ? r.json() : null))
-          .then((saved) => {
-            if (saved) {
-              const realProfile: DinerProfile = {
-                id: saved.id,
-                name: saved.name,
-                spicePreference: saved.spice_preference || saved.spicePreference || 'MEDIUM',
-                dietaryPreference: saved.dietary_preference || saved.dietaryPreference || 'ANY',
-                kitchenInstructions: saved.kitchen_instructions || saved.kitchenInstructions || [],
-                notes: saved.notes || '',
-                preferences: saved.preferences || {},
-              };
-              setDinerProfiles((prev) => [...prev.filter((p) => p.id !== updatedProfile.id), realProfile]);
-            }
-          })
-          .catch(() => {});
-      } else {
-        setDinerProfiles((prev) => [...prev, updatedProfile]);
-      }
-    } else {
-      // Editing existing profile in real database
-      if (customerToken && editingDinerProfile?.id) {
-        customerApiFetch(
-          `/api/v1/auth/customer/diner-profiles/${encodeURIComponent(editingDinerProfile.id)}`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: trimmedName,
-              relationshipTag: 'FRIEND',
-              spicePreference: updatedProfile.spicePreference,
-              dietaryPreference: updatedProfile.dietaryPreference,
-              kitchenInstructions: updatedProfile.kitchenInstructions,
-              notes: updatedProfile.notes,
-              preferences: updatedProfile.preferences,
-            }),
-          },
-          { preferToken: 'customer', tokenOverride: customerToken, orgIdOverride: activeOrgId },
-        )
-          .then((r) => (r.ok ? r.json() : null))
-          .then((saved) => {
-            if (saved) {
-              setDinerProfiles((prev) =>
-                prev.map((p) =>
-                  p.id === saved.id
-                    ? {
-                        id: saved.id,
-                        name: saved.name,
-                        spicePreference: saved.spice_preference || saved.spicePreference || 'MEDIUM',
-                        dietaryPreference: saved.dietary_preference || saved.dietaryPreference || 'ANY',
-                        kitchenInstructions: saved.kitchen_instructions || saved.kitchenInstructions || [],
-                        notes: saved.notes || '',
-                        preferences: saved.preferences || {},
-                      }
-                    : p
-                )
-              );
-            }
-          })
-          .catch(() => {});
-      } else {
-        setDinerProfiles((prev) => prev.map((p) => (p.id === updatedProfile.id ? updatedProfile : p)));
-      }
+    if (!customerToken || !customerId) {
+      showToast('Please sign in to save taste profiles');
+      return;
     }
 
-    showToast(`Saved ${trimmedName}'s preferences in database! 👨‍🍳`);
+    // Save strictly to real PostgreSQL database (authenticated opt-in only)
+    if (isNewDinerProfile) {
+      customerApiFetch(
+        '/api/v1/auth/customer/diner-profiles',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: trimmedName,
+            relationshipTag: 'FRIEND',
+            spicePreference: updatedProfile.spicePreference,
+            dietaryPreference: updatedProfile.dietaryPreference,
+            kitchenInstructions: updatedProfile.kitchenInstructions,
+            notes: updatedProfile.notes,
+            preferences: updatedProfile.preferences,
+          }),
+        },
+        { preferToken: 'customer', tokenOverride: customerToken, orgIdOverride: activeOrgId },
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((saved) => {
+          if (saved) {
+            const realProfile: DinerProfile = {
+              id: saved.id,
+              name: saved.name,
+              spicePreference: saved.spice_preference || saved.spicePreference || 'MEDIUM',
+              dietaryPreference: saved.dietary_preference || saved.dietaryPreference || 'ANY',
+              kitchenInstructions: saved.kitchen_instructions || saved.kitchenInstructions || [],
+              notes: saved.notes || '',
+              preferences: saved.preferences || {},
+            };
+            setDinerProfiles((prev) => [...prev.filter((p) => p.id !== updatedProfile.id), realProfile]);
+            void selectActiveProfile(realProfile.id, realProfile.name);
+          }
+        })
+        .catch(() => {});
+    } else {
+      customerApiFetch(
+        `/api/v1/auth/customer/diner-profiles/${encodeURIComponent(editingDinerProfile.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: trimmedName,
+            relationshipTag: 'FRIEND',
+            spicePreference: updatedProfile.spicePreference,
+            dietaryPreference: updatedProfile.dietaryPreference,
+            kitchenInstructions: updatedProfile.kitchenInstructions,
+            notes: updatedProfile.notes,
+            preferences: updatedProfile.preferences,
+          }),
+        },
+        { preferToken: 'customer', tokenOverride: customerToken, orgIdOverride: activeOrgId },
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((saved) => {
+          if (saved) {
+            setDinerProfiles((prev) =>
+              prev.map((p) =>
+                p.id === saved.id
+                  ? {
+                      id: saved.id,
+                      name: saved.name,
+                      spicePreference: saved.spice_preference || saved.spicePreference || 'MEDIUM',
+                      dietaryPreference: saved.dietary_preference || saved.dietaryPreference || 'ANY',
+                      kitchenInstructions: saved.kitchen_instructions || saved.kitchenInstructions || [],
+                      notes: saved.notes || '',
+                      preferences: saved.preferences || {},
+                    }
+                  : p,
+              ),
+            );
+            if (activeProfileId === saved.id) {
+              void selectActiveProfile(saved.id, saved.name);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    showToast(`Saved ${trimmedName}'s taste profile!`);
     setEditingDinerProfile(null);
   };
 
@@ -2773,234 +1671,15 @@ export default function CustomerDineInPage() {
         { preferToken: 'customer', tokenOverride: customerToken, orgIdOverride: activeOrgId },
       ).catch(() => {});
     }
+    if (activeProfileId === id) {
+      clearActiveProfile();
+    }
     setDinerProfiles((prev) => prev.filter((p) => p.id !== id));
     showToast('Profile removed from database');
   };
 
   const handleSaveCustomPlateName = () => {
-    if (!plateNamingTarget) return;
-    const trimmed = plateNameInput.trim();
-    if (!trimmed) {
-      setPlateNamingTarget(null);
-      return;
-    }
-
-    if (plateNamingTarget.type === 'COMBO' && plateNamingTarget.compId && plateNamingTarget.plateId) {
-      setComboDishPlates((prev) => {
-        const list = prev[plateNamingTarget.compId!] || [];
-        return {
-          ...prev,
-          [plateNamingTarget.compId!]: list.map((p) =>
-            p.plateId === plateNamingTarget.plateId ? { ...p, customName: trimmed } : p
-          ),
-        };
-      });
-    }
-
-    showToast(`Plate named "${trimmed}" 🍽️`);
     setPlateNamingTarget(null);
-  };
-
-  const handleSaveNewProfile = async () => {
-    const trimmed = plateNameInput.trim();
-    if (!trimmed) {
-      showToast('Please enter a name for the diner profile');
-      return;
-    }
-
-    const instructions = newProfileNotes
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    let createdId = `dp-${Date.now()}`;
-    if (customerToken && customerId) {
-      try {
-        const res = await customerApiFetch(
-          '/api/v1/auth/customer/diner-profiles',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: trimmed,
-              relationshipTag: 'FRIEND',
-              spicePreference: newProfileSpice,
-              dietaryPreference: 'ANY',
-              kitchenInstructions: instructions.length > 0 ? instructions : ['Regular Spice', 'Standard Prep'],
-              notes: 'Custom dining profile',
-            }),
-          },
-          { preferToken: 'customer', tokenOverride: customerToken, orgIdOverride: activeOrgId },
-        );
-        if (res.ok) {
-          const saved = await res.json();
-          createdId = saved.id;
-        }
-      } catch {}
-    }
-
-    const newProfile: DinerProfile = {
-      id: createdId,
-      name: trimmed,
-      spicePreference: newProfileSpice,
-      dietaryPreference: 'ANY',
-      kitchenInstructions: instructions.length > 0 ? instructions : ['Regular Spice', 'Standard Prep'],
-      notes: 'Custom dining profile',
-    };
-
-    setDinerProfiles((prev) => [...prev, newProfile]);
-    handleApplyProfileToPlate(newProfile);
-    setShowNewProfileForm(false);
-    setNewProfileNotes('');
-  };
-
-  const handleAddComboToCart = () => {
-    if (!activeComboOffer) return;
-
-    // Find live matching MenuItem from menuItems
-    const matchingItem =
-      menuItems.find((m) => m.id === activeComboOffer.id) || {
-        id: activeComboOffer.id,
-        name: activeComboOffer.name,
-        description: activeComboOffer.description,
-        category: 'Combos' as const,
-        pricePaise: activeComboOffer.comboPricePaise,
-        dietaryTag: activeComboOffer.vegType,
-        spiceLevel: 'MEDIUM' as const,
-        cuisine: 'NORTH_INDIAN' as const,
-        isHealthy: false,
-        isAvailable: true,
-        rating: activeComboOffer.rating,
-        ordersCount: 50,
-        prepTimeMinutes: activeComboOffer.prepTimeMinutes,
-        imageUrl: activeComboOffer.imageUrl,
-      };
-
-    // Calculate additions
-    let extraPlatesAndModifiersSum = 0;
-    const selectedMods: ModifierOption[] = [];
-    const instructions: string[] = [];
-
-    activeComboOffer.components.forEach((c) => {
-      if (c.categoryType === 'MAIN' || c.categoryType === 'RICE' || c.categoryType === 'STARTER') {
-        const plates = comboDishPlates[c.id] || [];
-        const dishSummary: string[] = [];
-
-        plates.forEach((p) => {
-          // Extra plate charge
-          if (p.isExtraPlate && p.pricePaise > 0) {
-            extraPlatesAndModifiersSum += p.pricePaise;
-            selectedMods.push({
-              id: c.modifierId || `mod-extra-${p.plateId}`,
-              name: `Extra Plate: ${c.name} (${p.customName})`,
-              pricePaise: p.pricePaise,
-              groupId: 'dd000000-0000-4000-8000-000000000001',
-            });
-          }
-
-          // Portion upgrade / downgrade adjustment (Rules 4 & 5)
-          const portionDelta = getComboPlatePortionDelta(c, p.portion || 'FULL');
-          if (portionDelta.portionDeltaPaise !== 0) {
-            extraPlatesAndModifiersSum += portionDelta.portionDeltaPaise;
-            selectedMods.push({
-              id: `mod-portion-${p.plateId}`,
-              name: `${portionDelta.isUpgrade ? 'Full Plate Upgrade' : 'Half Plate Portion'}: ${c.name} (${p.customName})`,
-              pricePaise: portionDelta.portionDeltaPaise,
-              groupId: 'dd000000-0000-4000-8000-000000000002',
-            });
-          }
-
-          // Add-on modifiers charges
-          p.selectedModifiers.forEach((m) => {
-            extraPlatesAndModifiersSum += m.pricePaise;
-            selectedMods.push({
-              id: m.id,
-              name: `${m.name} [for ${p.customName}]`,
-              pricePaise: m.pricePaise,
-              groupId: m.groupId || 'dd000000-0000-4000-8000-000000000001',
-            });
-          });
-
-          // Format notes for kitchen
-          const parts: string[] = [];
-          if (c.allowPortionSwitch && p.portion) parts.push(p.portion === 'HALF' ? 'Half Plate' : 'Full Plate');
-          if (p.spice && p.spice !== 'NONE') parts.push(`${p.spice} spice`);
-          if (p.notes.trim()) parts.push(p.notes.trim());
-          if (p.selectedModifiers.length > 0) {
-            parts.push(`Add-ons: ${p.selectedModifiers.map((m) => m.name).join(', ')}`);
-          }
-          const detailsStr = parts.length > 0 ? ` (${parts.join(' · ')})` : '';
-          const extraTag = p.isExtraPlate ? ' [Extra Plate]' : '';
-          dishSummary.push(`[${p.customName}${extraTag}]${detailsStr}`);
-        });
-
-        if (dishSummary.length > 0) {
-          instructions.push(`${c.name}: ${dishSummary.join(' | ')}`);
-        }
-      } else if (c.categoryType === 'BREAD') {
-        const bType = comboBreadType[c.id] || c.name;
-        const totalBreads = c.includedQty + comboExtraBreadsQty;
-        instructions.push(`${totalBreads}x ${bType}`);
-      } else if (c.categoryType === 'BEVERAGE') {
-        const dChoice = comboDrinkChoices[c.id] || c.name;
-        const totalDrinks = c.includedQty + comboExtraDrinksQty;
-        instructions.push(`${totalDrinks}x Drink (${dChoice})`);
-      } else if (c.categoryType === 'DESSERT') {
-        instructions.push(c.name);
-      }
-    });
-
-    const breadComp = activeComboOffer.components.find((c) => c.categoryType === 'BREAD');
-    const extraBreadsSum = comboExtraBreadsQty * (breadComp?.extraPlatePricePaise || 6000);
-    const extraDrinksSum = comboExtraDrinksQty * 7900;
-    const isGarlicNaan = Object.values(comboBreadType).some((b) => b.includes('Garlic'));
-    const breadUpgradeSum = isGarlicNaan ? 2000 : 0;
-
-    if (comboExtraBreadsQty > 0) {
-      selectedMods.push({
-        id: 'dd000000-0000-4000-8000-000000000017',
-        name: `${comboExtraBreadsQty}x Extra Butter Naan`,
-        pricePaise: extraBreadsSum,
-        groupId: 'dd000000-0000-4000-8000-000000000001',
-      });
-    }
-
-    if (comboExtraDrinksQty > 0) {
-      selectedMods.push({
-        id: 'dd000000-0000-4000-8000-000000000018',
-        name: `${comboExtraDrinksQty}x Extra Beverage`,
-        pricePaise: extraDrinksSum,
-        groupId: 'dd000000-0000-4000-8000-000000000001',
-      });
-    }
-
-    if (breadUpgradeSum > 0) {
-      selectedMods.push({
-        id: 'dd000000-0000-4000-8000-000000000020',
-        name: 'Upgrade to Garlic Naan (+₹20)',
-        pricePaise: breadUpgradeSum,
-        groupId: 'dd000000-0000-4000-8000-000000000001',
-      });
-    }
-
-    const fullNotes = instructions.join(' || ');
-
-    const newLine: CartLineItem = {
-      cartLineId: `combo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      item: matchingItem,
-      quantity: 1,
-      portion: 'FULL',
-      spiceLevel: 'NONE',
-      notes: fullNotes,
-      selectedModifiers: selectedMods,
-      plateLabel: activeComboOffer.tag,
-    };
-
-    setCartLines((prev) => [...prev, newLine]);
-    setActiveComboOffer(null);
-    showToast(`Added ${activeComboOffer.name} to order! 🍽️`);
-    setCartPulse(true);
-    setTimeout(() => setCartPulse(false), 800);
   };
 
   // Remove Line from Cart Drawer
@@ -3193,68 +1872,29 @@ export default function CustomerDineInPage() {
     useOrderStore.getState().resetCheckoutState();
 
     try {
-      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      // Map cart lines into backend items payload
-      const itemsPayload = cartLines
-        .map((c) => {
-          let validMenuUuid = c.item.id;
-          if (!uuidPattern.test(validMenuUuid)) {
-            const matchingLiveItem = menuItems.find(
-              (m) => m.name.toLowerCase() === c.item.name.toLowerCase() && uuidPattern.test(m.id)
-            );
-            validMenuUuid = matchingLiveItem ? matchingLiveItem.id : '';
-          }
-          if (!uuidPattern.test(validMenuUuid)) return null;
-
-          const modifierText = c.selectedModifiers && c.selectedModifiers.length > 0
-            ? `Add-ons: ${c.selectedModifiers.map((m) => m.name).join(', ')}`
-            : '';
-          const portionBadge = c.portion === 'HALF' ? '[HALF PLATE]' : '';
-          const noteWithPlate = [
-            c.plateLabel ? `[${c.plateLabel}]` : '',
-            portionBadge,
-            c.spiceLevel && c.spiceLevel !== 'NONE' ? `Spice: ${c.spiceLevel}` : '',
-            modifierText,
-            c.notes ? c.notes : '',
-          ].filter(Boolean).join(' · ');
-
-          const validModifiers = (c.selectedModifiers || [])
-            .filter((m) => uuidPattern.test(m.id))
-            .map((m) => ({ modifier_id: m.id }));
-
-          return {
-            menu_item_id: validMenuUuid,
-            quantity: c.quantity,
-            portion: c.portion || 'FULL',
-            modifiers: validModifiers,
-            notes: noteWithPlate || undefined,
-            ...(c.targetTableId && uuidPattern.test(c.targetTableId)
-              ? { target_table_id: c.targetTableId }
-              : {}),
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
-
-      if (itemsPayload.length === 0) {
-        showToast('Menu items are still syncing from restaurant catalog. Please try again.');
-        setIsPlacingOrder(false);
-        return;
-      }
-
       const storeOrderType = useOrderStore.getState().orderType;
       const storeScheduledFor = useOrderStore.getState().scheduledFor;
       const storeGuestCount = useOrderStore.getState().guestCount;
       const storeReservationId = useOrderStore.getState().reservationId;
+      const isCustomerAuthenticated = Boolean(loadCustomerAuth()?.accessToken);
 
-      const orderBody = {
-        session_id: currentSessionId,
-        idempotency_key: crypto.randomUUID(),
-        items: itemsPayload,
-        order_type: storeOrderType || 'DINE_IN',
-        scheduled_for: storeScheduledFor || null,
-        guest_count: storeGuestCount || tablePax || null,
-        reservation_id: storeReservationId || null,
-      };
+      const orderBody = buildPlaceOrderRequestBody({
+        sessionId: currentSessionId,
+        idempotencyKey: crypto.randomUUID(),
+        cartLines,
+        menuItems,
+        isCustomerAuthenticated,
+        orderType: storeOrderType || 'DINE_IN',
+        scheduledFor: storeScheduledFor || null,
+        guestCount: storeGuestCount || tablePax || null,
+        reservationId: storeReservationId || null,
+      });
+
+      if (orderBody.items.length === 0) {
+        showToast('Menu items are still syncing from restaurant catalog. Please try again.');
+        setIsPlacingOrder(false);
+        return;
+      }
 
       const res = await customerApiFetch(
         '/api/v1/customer/orders',
@@ -4752,656 +3392,7 @@ export default function CustomerDineInPage() {
       )}
 
 
-      {/* ── Interactive Combo Customizer Drawer / Modal ── */}
-      {activeComboOffer && (
-        <div className="side-drawer-wrap customizer-drawer-wrap" onClick={() => setActiveComboOffer(null)}>
-          <div
-            className="side-drawer-panel combo-drawer-panel customizer-drawer-panel"
-            onClick={(e) => e.stopPropagation()}
-            style={{ maxWidth: '560px', width: '100%', padding: 0 }}
-          >
-            {/* Mobile grab handle */}
-            <div className="bottom-sheet-drag-handle" />
-
-            {/* Banner */}
-            <div className="combo-drawer-banner">
-              <img
-                src={activeComboOffer.imageUrl}
-                alt={activeComboOffer.name}
-                className="combo-drawer-banner-img"
-              />
-              <div className="combo-drawer-banner-gradient">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-                  <span className="combo-card-badge" style={{ position: 'static' }}>{activeComboOffer.badge}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleWishlist(activeComboOffer.id, e);
-                      }}
-                      style={{
-                        background: 'rgba(0,0,0,0.6)',
-                        color: wishlist.has(activeComboOffer.id) ? '#f43f5e' : '#fff',
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        borderRadius: '50%',
-                        width: '32px',
-                        height: '32px',
-                        fontSize: '1rem',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                      title={wishlist.has(activeComboOffer.id) ? 'In favorites' : 'Add to favorites'}
-                    >
-                      {wishlist.has(activeComboOffer.id) ? '❤️' : '🤍'}
-                    </button>
-                    <button
-                      onClick={() => setActiveComboOffer(null)}
-                      style={{
-                        background: 'rgba(0,0,0,0.6)',
-                        color: '#fff',
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        borderRadius: '50%',
-                        width: '32px',
-                        height: '32px',
-                        fontSize: '1rem',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                      title="Close"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                  <span style={{ fontSize: '0.75rem' }}>{activeComboOffer.vegType === 'VEG' ? '🟢' : '🔴'}</span>
-                  <span className="combo-card-pax-tag" style={{ position: 'static' }}>{activeComboOffer.tag}</span>
-                  <span style={{ fontSize: '0.75rem', color: '#fbbf24', fontWeight: 700 }}>★ {activeComboOffer.rating}</span>
-                  <span style={{ fontSize: '0.75rem', color: '#cbd5e1' }}>⏱️ {activeComboOffer.prepTimeMinutes} mins</span>
-                </div>
-                <h2 className="combo-drawer-title">{activeComboOffer.name}</h2>
-              </div>
-            </div>
-
-            {/* Body */}
-            <div className="drawer-body customizer-drawer-body" style={{ padding: '16px 20px', overflowY: 'auto' }}>
-              <p style={{ fontSize: '0.8rem', color: '#94a3b8', lineHeight: 1.4, marginBottom: '16px' }}>
-                {activeComboOffer.description}
-              </p>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                {activeComboOffer.components.map((comp) => {
-                  const isCustomizableDish =
-                    comp.categoryType === 'MAIN' ||
-                    comp.categoryType === 'RICE' ||
-                    comp.categoryType === 'STARTER';
-
-                  if (isCustomizableDish) {
-                    const dishPlates = comboDishPlates[comp.id] || [];
-                    const activePlateId = activeDishPlateId[comp.id] || dishPlates[0]?.plateId;
-                    const activePlate = dishPlates.find((p) => p.plateId === activePlateId) || dishPlates[0];
-
-                    return (
-                      <div key={comp.id} className="combo-builder-dish-card">
-                        {/* Dish Header */}
-                        <div className="combo-dish-header">
-                          <div className="combo-dish-name">
-                            <span>{comp.categoryType === 'RICE' ? '🍚' : comp.categoryType === 'STARTER' ? '🍢' : '🍲'}</span>
-                            <span>{comp.name}</span>
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <span className="combo-dish-badge-included">Included ×{comp.includedQty}</span>
-                            <span style={{ fontSize: '0.68rem', color: '#94a3b8' }}>
-                              Extra +₹{(comp.extraPlatePricePaise / 100).toFixed(0)}
-                            </span>
-                          </div>
-                        </div>
-
-                        {/* Horizontal Selectable Plate List */}
-                        <div style={{ marginBottom: '6px' }}>
-                          <div style={{ fontSize: '0.7rem', color: '#94a3b8', marginBottom: '4px', display: 'flex', justifyContent: 'space-between' }}>
-                            <span>Select plate to customise (tap tab to switch):</span>
-                            <span style={{ color: '#fbbf24', fontWeight: 600 }}>
-                              {dishPlates.length} {dishPlates.length === 1 ? 'Plate' : 'Plates'}
-                            </span>
-                          </div>
-
-                          <div className="combo-plate-tabs-scroll">
-                            {dishPlates.map((plate) => {
-                              const isSelected = plate.plateId === activePlate?.plateId;
-                              const modsCostPaise = plate.selectedModifiers.reduce((acc, m) => acc + m.pricePaise, 0);
-                              const totalExtraForPlate = (plate.isExtraPlate ? plate.pricePaise : 0) + modsCostPaise;
-
-                              return (
-                                <button
-                                  key={plate.plateId}
-                                  type="button"
-                                  className={`combo-plate-tab ${isSelected ? 'active' : ''}`}
-                                  onClick={() =>
-                                    setActiveDishPlateId((prev) => ({
-                                      ...prev,
-                                      [comp.id]: plate.plateId,
-                                    }))
-                                  }
-                                >
-                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                    {plate.isExtraPlate ? '➕' : '🍽️'} {plate.customName}
-                                  </span>
-                                  {totalExtraForPlate > 0 && (
-                                    <span className="combo-plate-tab-badge">
-                                      +₹{(totalExtraForPlate / 100).toFixed(0)}
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
-
-                            {/* + Add Plate Button at end of horizontal list */}
-                            <button
-                              type="button"
-                              className="combo-add-plate-tab-btn"
-                              onClick={() => handleAddDishPlate(comp)}
-                              title={`Add another plate of ${comp.name} (+₹${(comp.extraPlatePricePaise / 100).toFixed(0)})`}
-                            >
-                              <span>＋</span>
-                              <span>Add Plate (+₹{(comp.extraPlatePricePaise / 100).toFixed(0)})</span>
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Full Customisation Panel for Currently Selected Plate */}
-                        {activePlate && (
-                          <div className="combo-plate-panel">
-                            {/* Plate Header with subtle Pencil Icon & Assign Profile trigger */}
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                <span style={{ fontSize: '0.84rem', fontWeight: 800, color: '#fbbf24' }}>
-                                  🍽️ {activePlate.customName}
-                                </span>
-                                {activePlate.isExtraPlate && (
-                                  <span style={{ fontSize: '0.66rem', padding: '1px 6px', borderRadius: '4px', background: 'rgba(245, 158, 11, 0.2)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.4)' }}>
-                                    EXTRA (+₹{(activePlate.pricePaise / 100).toFixed(0)})
-                                  </span>
-                                )}
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleOpenPlateNamingModal({
-                                      type: 'COMBO',
-                                      compId: comp.id,
-                                      plateId: activePlate.plateId,
-                                      currentName: activePlate.customName,
-                                    })
-                                  }
-                                  className="plate-assign-trigger-btn"
-                                  title="Change diner profile or rename plate"
-                                >
-                                  ✏️ {activePlate.customName && !activePlate.customName.startsWith('Plate') ? activePlate.customName : 'Assign Profile'}
-                                </button>
-                                {activePlate.isExtraPlate && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveDishPlate(comp.id, activePlate.plateId)}
-                                    style={{
-                                      background: 'transparent',
-                                      border: 'none',
-                                      color: '#ef4444',
-                                      fontSize: '0.74rem',
-                                      fontWeight: 700,
-                                      cursor: 'pointer',
-                                    }}
-                                  >
-                                    ✕ Remove
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* Portion Size Selector for Combo Component Plate (Rules 4 & 5) */}
-                            {comp.allowPortionSwitch && comp.fullPricePaise && comp.halfPricePaise && (
-                              <div style={{ marginBottom: '12px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                                  <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600 }}>
-                                    Portion Size for {activePlate.customName}:
-                                  </span>
-                                  {activePlate.portion === (comp.defaultPortion || 'FULL') && (
-                                    <span style={{ fontSize: '0.68rem', color: '#fbbf24', fontWeight: 600 }}>
-                                      ★ Combo Standard Serving
-                                    </span>
-                                  )}
-                                </div>
-                                {(() => {
-                                  const deltaInfo = getComboPlatePortionDelta(comp, activePlate.portion);
-                                  const isDefFull = (comp.defaultPortion || 'FULL') === 'FULL';
-                                  const isDefHalf = comp.defaultPortion === 'HALF';
-
-                                  return (
-                                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                                      {/* Half Plate Option */}
-                                      <button
-                                        type="button"
-                                        onClick={() => handleUpdateDishPlatePortion(comp.id, activePlate.plateId, 'HALF')}
-                                        style={{
-                                          padding: '8px 10px',
-                                          borderRadius: '8px',
-                                          border: activePlate.portion === 'HALF' ? '1.5px solid #f59e0b' : '1px solid rgba(255,255,255,0.1)',
-                                          background: activePlate.portion === 'HALF' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(255,255,255,0.03)',
-                                          cursor: 'pointer',
-                                          display: 'flex',
-                                          flexDirection: 'column',
-                                          alignItems: 'center',
-                                          gap: '2px',
-                                          transition: 'all 0.15s ease',
-                                        }}
-                                      >
-                                        <span style={{ fontSize: '0.80rem', fontWeight: 700, color: activePlate.portion === 'HALF' ? '#fbbf24' : '#fff' }}>
-                                          {activePlate.portion === 'HALF' ? '✓ ' : '○ '}Half Plate
-                                        </span>
-                                        <span style={{ fontSize: '0.72rem', color: activePlate.portion === 'HALF' ? '#fbbf24' : '#94a3b8' }}>
-                                          {isDefHalf
-                                            ? 'Included in Feast'
-                                            : `₹${(comp.halfPricePaise / 100).toFixed(0)} (A-la-carte)`}
-                                        </span>
-                                      </button>
-
-                                      {/* Full Plate Option */}
-                                      <button
-                                        type="button"
-                                        onClick={() => handleUpdateDishPlatePortion(comp.id, activePlate.plateId, 'FULL')}
-                                        style={{
-                                          padding: '8px 10px',
-                                          borderRadius: '8px',
-                                          border: activePlate.portion === 'FULL' ? '1.5px solid #f59e0b' : '1px solid rgba(255,255,255,0.1)',
-                                          background: activePlate.portion === 'FULL' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(255,255,255,0.03)',
-                                          cursor: 'pointer',
-                                          display: 'flex',
-                                          flexDirection: 'column',
-                                          alignItems: 'center',
-                                          gap: '2px',
-                                          transition: 'all 0.15s ease',
-                                        }}
-                                      >
-                                        <span style={{ fontSize: '0.80rem', fontWeight: 700, color: activePlate.portion === 'FULL' ? '#fbbf24' : '#fff' }}>
-                                          {activePlate.portion === 'FULL' ? '✓ ' : '○ '}
-                                          {activePlate.portion === 'HALF'
-                                            ? `Full Plate (+₹${(deltaInfo.diffForFullPlatePaise / 100).toFixed(0)})`
-                                            : 'Full Plate'}
-                                        </span>
-                                        <span style={{ fontSize: '0.72rem', color: activePlate.portion === 'FULL' ? '#fbbf24' : '#94a3b8' }}>
-                                          {activePlate.portion === 'FULL'
-                                            ? (isDefFull ? 'Included in Feast' : `+₹${(deltaInfo.portionDeltaPaise / 100).toFixed(0)} (10% Off)`)
-                                            : 'Upgrade'}
-                                        </span>
-                                      </button>
-                                    </div>
-                                  );
-                                })()}
-                              </div>
-                            )}
-
-                            {/* Spice Level Preference */}
-                            {comp.spiceChoice !== false && (
-                              <div style={{ marginBottom: '12px' }}>
-                                <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginBottom: '5px' }}>
-                                  Spice Preference for {activePlate.customName}:
-                                </div>
-                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' }}>
-                                  {(['MILD', 'MEDIUM', 'HOT'] as const).map((sp) => (
-                                    <button
-                                      key={sp}
-                                      type="button"
-                                      className={`combo-option-pill ${activePlate.spice === sp ? 'active' : ''}`}
-                                      style={{ textAlign: 'center', padding: '7px 4px' }}
-                                      onClick={() =>
-                                        handleUpdateDishPlateSpice(comp.id, activePlate.plateId, sp)
-                                      }
-                                    >
-                                      {sp === 'MILD' ? '🍃 Mild' : sp === 'MEDIUM' ? '🌶️ Medium' : '🔥 Extra Spicy'}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-
-                            {/* Chef Preparation Chips */}
-                            <div style={{ marginBottom: '12px' }}>
-                              <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginBottom: '5px' }}>
-                                Chef Instructions for {activePlate.customName}:
-                              </div>
-                              <div className="combo-pill-options-wrap">
-                                {(comp.categoryType === 'RICE'
-                                  ? CATEGORY_COOK_NOTE_CHIPS['Biryani & Rice']!
-                                  : comp.categoryType === 'STARTER'
-                                  ? CATEGORY_COOK_NOTE_CHIPS['Starters']!
-                                  : CATEGORY_COOK_NOTE_CHIPS['Main Course']!
-                                ).map((chip) => {
-                                  const isSelected = activePlate.notes.includes(chip);
-                                  return (
-                                    <button
-                                      key={chip}
-                                      type="button"
-                                      className={`combo-option-pill ${isSelected ? 'active' : ''}`}
-                                      onClick={() =>
-                                        handleToggleDishPlateChip(comp.id, activePlate.plateId, chip)
-                                      }
-                                    >
-                                      {chip}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-
-                            {/* Kitchen Note Input */}
-                            <div style={{ marginBottom: '12px' }}>
-                              <input
-                                type="text"
-                                placeholder={`Specific note for ${activePlate.customName} (e.g. less salt, well done)...`}
-                                value={activePlate.notes}
-                                onChange={(e) =>
-                                  handleUpdateDishPlateNotes(comp.id, activePlate.plateId, e.target.value)
-                                }
-                                className="accordion-note-input"
-                                style={{ width: '100%', fontSize: '0.76rem', padding: '6px 10px' }}
-                              />
-                            </div>
-
-                            {/* Full Recommended Add-ons & Modifiers with Prices */}
-                            {(() => {
-                              const availableAddons =
-                                DISH_RECOMMENDED_ADDONS[comp.categoryType] || DISH_RECOMMENDED_ADDONS['MAIN'] || [];
-
-                              if (availableAddons.length === 0) return null;
-
-                              return (
-                                <div>
-                                  <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginBottom: '6px', display: 'flex', justifyContent: 'space-between' }}>
-                                    <span>Recommended Add-ons for {activePlate.customName}:</span>
-                                    <span style={{ color: '#64748b' }}>Added per plate</span>
-                                  </div>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                                    {availableAddons.map((addon) => {
-                                      const isChecked = activePlate.selectedModifiers.some((m) => m.id === addon.id);
-
-                                      return (
-                                        <div
-                                          key={addon.id}
-                                          className={`combo-addon-item-card ${isChecked ? 'selected' : ''}`}
-                                          onClick={() =>
-                                            handleToggleDishPlateModifier(comp.id, activePlate.plateId, addon)
-                                          }
-                                        >
-                                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                            <div className="combo-addon-checkbox">
-                                              {isChecked && '✓'}
-                                            </div>
-                                            <span style={{ fontSize: '0.78rem', color: isChecked ? '#fff' : '#cbd5e1', fontWeight: isChecked ? 600 : 400 }}>
-                                              {addon.name}
-                                            </span>
-                                          </div>
-                                          <span className={`combo-addon-price-tag ${addon.pricePaise === 0 ? 'free' : ''}`}>
-                                            {addon.pricePaise > 0 ? `+₹${(addon.pricePaise / 100).toFixed(0)}` : 'Free'}
-                                          </span>
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              );
-                            })()}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }
-
-                  {/* 2. Breads Component */}
-                  if (comp.categoryType === 'BREAD') {
-                    return (
-                      <div key={comp.id} className="combo-builder-dish-card">
-                        <div className="combo-dish-header">
-                          <div className="combo-dish-name">
-                            <span>🍞</span>
-                            <span>{comp.name}</span>
-                          </div>
-                          <span className="combo-dish-badge-included">Included ×{comp.includedQty}</span>
-                        </div>
-
-                        {comp.options && comp.options.length > 0 && (
-                          <div style={{ marginBottom: '10px' }}>
-                            <div style={{ fontSize: '0.7rem', color: '#94a3b8', marginBottom: '4px' }}>Choice of Bread:</div>
-                            <div className="combo-pill-options-wrap">
-                              {comp.options.map((opt) => (
-                                <button
-                                  key={opt}
-                                  type="button"
-                                  className={`combo-option-pill ${(comboBreadType[comp.id] || comp.options![0]) === opt ? 'active' : ''}`}
-                                  onClick={() => setComboBreadType((prev) => ({ ...prev, [comp.id]: opt }))}
-                                >
-                                  {opt}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(255,255,255,0.02)', padding: '8px 12px', borderRadius: '8px' }}>
-                          <div>
-                            <div style={{ fontSize: '0.78rem', color: '#fff', fontWeight: 700 }}>Total Breads: {comp.includedQty + comboExtraBreadsQty} pcs</div>
-                            <div style={{ fontSize: '0.68rem', color: '#94a3b8' }}>
-                              ({comp.includedQty} included in feast{comboExtraBreadsQty > 0 ? ` + ${comboExtraBreadsQty} extra @ ₹${(comp.extraPlatePricePaise / 100).toFixed(0)}/pc` : ''})
-                            </div>
-                          </div>
-                          <div className="combo-stepper-control">
-                            <button
-                              type="button"
-                              className="combo-stepper-btn"
-                              disabled={comboExtraBreadsQty <= 0}
-                              onClick={() => setComboExtraBreadsQty((prev) => Math.max(0, prev - 1))}
-                            >
-                              −
-                            </button>
-                            <span style={{ fontSize: '0.85rem', fontWeight: 800, color: '#fbbf24', minWidth: '16px', textAlign: 'center' }}>
-                              {comp.includedQty + comboExtraBreadsQty}
-                            </span>
-                            <button
-                              type="button"
-                              className="combo-stepper-btn"
-                              onClick={() => setComboExtraBreadsQty((prev) => prev + 1)}
-                            >
-                              +
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  {/* 3. Beverage Component */}
-                  if (comp.categoryType === 'BEVERAGE') {
-                    return (
-                      <div key={comp.id} className="combo-builder-dish-card">
-                        <div className="combo-dish-header">
-                          <div className="combo-dish-name">
-                            <span>🥤</span>
-                            <span>{comp.name}</span>
-                          </div>
-                          <span className="combo-dish-badge-included">Included ×{comp.includedQty}</span>
-                        </div>
-
-                        {comp.options && comp.options.length > 0 && (
-                          <div style={{ marginBottom: '10px' }}>
-                            <div style={{ fontSize: '0.7rem', color: '#94a3b8', marginBottom: '4px' }}>Select Beverage:</div>
-                            <div className="combo-pill-options-wrap">
-                              {comp.options.map((opt) => (
-                                <button
-                                  key={opt}
-                                  type="button"
-                                  className={`combo-option-pill ${(comboDrinkChoices[comp.id] || comp.options![0]) === opt ? 'active' : ''}`}
-                                  onClick={() => setComboDrinkChoices((prev) => ({ ...prev, [comp.id]: opt }))}
-                                >
-                                  {opt}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(255,255,255,0.02)', padding: '8px 12px', borderRadius: '8px' }}>
-                          <div>
-                            <div style={{ fontSize: '0.78rem', color: '#fff', fontWeight: 700 }}>Total Drinks: {comp.includedQty + comboExtraDrinksQty} glasses</div>
-                            <div style={{ fontSize: '0.68rem', color: '#94a3b8' }}>
-                              ({comp.includedQty} included{comboExtraDrinksQty > 0 ? ` + ${comboExtraDrinksQty} extra @ ₹79/glass` : ''})
-                            </div>
-                          </div>
-                          <div className="combo-stepper-control">
-                            <button
-                              type="button"
-                              className="combo-stepper-btn"
-                              disabled={comboExtraDrinksQty <= 0}
-                              onClick={() => setComboExtraDrinksQty((prev) => Math.max(0, prev - 1))}
-                            >
-                              −
-                            </button>
-                            <span style={{ fontSize: '0.85rem', fontWeight: 800, color: '#fbbf24', minWidth: '16px', textAlign: 'center' }}>
-                              {comp.includedQty + comboExtraDrinksQty}
-                            </span>
-                            <button
-                              type="button"
-                              className="combo-stepper-btn"
-                              onClick={() => setComboExtraDrinksQty((prev) => prev + 1)}
-                            >
-                              +
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  {/* 4. Dessert Component */}
-                  return (
-                    <div key={comp.id} className="combo-builder-dish-card">
-                      <div className="combo-dish-header">
-                        <div className="combo-dish-name">
-                          <span>🍨</span>
-                          <span>{comp.name}</span>
-                        </div>
-                        <span className="combo-dish-badge-included">Included ×{comp.includedQty}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(255,255,255,0.02)', padding: '8px 12px', borderRadius: '8px' }}>
-                        <span style={{ fontSize: '0.78rem', color: '#e2e8f0' }}>Freshly prepared artisanal dessert</span>
-                        <span style={{ fontSize: '0.72rem', color: '#34d399', fontWeight: 700 }}>Included ✓</span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Sticky Bottom Footer */}
-            <div
-              className="drawer-footer customizer-drawer-footer"
-              style={{
-                borderTop: '1px solid rgba(255,255,255,0.1)',
-                background: '#111624',
-                padding: '14px 20px',
-              }}
-            >
-              {(() => {
-                let extraPlatesAndModifiersSum = 0;
-                activeComboOffer.components.forEach((c) => {
-                  const plates = comboDishPlates[c.id] || [];
-                  plates.forEach((p) => {
-                    if (p.isExtraPlate && p.pricePaise > 0) extraPlatesAndModifiersSum += p.pricePaise;
-                    const portionDelta = getComboPlatePortionDelta(c, p.portion || 'FULL');
-                    extraPlatesAndModifiersSum += portionDelta.portionDeltaPaise;
-                    p.selectedModifiers.forEach((m) => {
-                      extraPlatesAndModifiersSum += m.pricePaise;
-                    });
-                  });
-                });
-
-                const breadComp = activeComboOffer.components.find((c) => c.categoryType === 'BREAD');
-                const extraBreadsSum = comboExtraBreadsQty * (breadComp?.extraPlatePricePaise || 6000);
-                const extraDrinksSum = comboExtraDrinksQty * 7900;
-                const isGarlicNaan = Object.values(comboBreadType).some((b) => b.includes('Garlic'));
-                const breadUpgradeSum = isGarlicNaan ? 2000 : 0;
-
-                const totalComboPaise =
-                  activeComboOffer.comboPricePaise +
-                  extraPlatesAndModifiersSum +
-                  extraBreadsSum +
-                  extraDrinksSum +
-                  breadUpgradeSum;
-                const totalOriginalPaise =
-                  activeComboOffer.originalPricePaise +
-                  extraPlatesAndModifiersSum +
-                  extraBreadsSum +
-                  extraDrinksSum +
-                  breadUpgradeSum;
-                const currentSavingsPaise = totalOriginalPaise - totalComboPaise;
-
-                return (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div>
-                        <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Total Bundle Price:</div>
-                        <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                          <span style={{ fontSize: '1.25rem', fontWeight: 800, color: '#fbbf24' }}>
-                            ₹{(totalComboPaise / 100).toFixed(0)}
-                          </span>
-                          <span style={{ fontSize: '0.8rem', color: '#64748b', textDecoration: 'line-through' }}>
-                            ₹{(totalOriginalPaise / 100).toFixed(0)}
-                          </span>
-                        </div>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <span
-                          style={{
-                            fontSize: '0.72rem',
-                            fontWeight: 800,
-                            padding: '3px 8px',
-                            borderRadius: '4px',
-                            background: 'rgba(16, 185, 129, 0.2)',
-                            color: '#34d399',
-                            border: '1px solid rgba(16, 185, 129, 0.3)',
-                          }}
-                        >
-                          SAVE ₹{(currentSavingsPaise / 100).toFixed(0)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      className="hero-action-btn"
-                      style={{
-                        width: '100%',
-                        padding: '12px',
-                        fontSize: '0.95rem',
-                        fontWeight: 800,
-                        background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-                        color: '#000',
-                        boxShadow: '0 4px 18px rgba(245, 158, 11, 0.35)',
-                      }}
-                      onClick={handleAddComboToCart}
-                    >
-                      Add Combo to Order · ₹{(totalComboPaise / 100).toFixed(0)}
-                    </button>
-                  </div>
-                );
-              })()}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Legacy standalone combo modal removed: Composed Combos render inside ItemCustomizerModal -> ComboCustomizerBox */}
 
 
       {/* Available Coupons Modal Sheet (Drawer over Cart / Checkout) */}
@@ -6181,7 +4172,17 @@ export default function CustomerDineInPage() {
                       </div>
                     ) : (
                       dinerProfiles.map((p) => {
-                        const prefs = p.preferences;
+                        const prefs = p.preferences || {};
+                        const isActiveProfile = activeProfileId === p.id;
+                        const activeLabels = PREFERENCE_TAXONOMY.flatMap((meta) => {
+                          const raw = prefs[meta.key];
+                          if (!raw) return [];
+                          if (Array.isArray(raw)) {
+                            return raw.map((v) => meta.values.find((opt) => opt.value === v)?.label || v);
+                          }
+                          const lbl = meta.values.find((opt) => opt.value === raw)?.label || raw;
+                          return [lbl];
+                        });
                         return (
                           <div key={p.id} className="profile-diner-card">
                             <div className="profile-diner-card-header">
@@ -6189,8 +4190,37 @@ export default function CustomerDineInPage() {
                                 <span style={{ fontSize: '0.88rem', fontWeight: 800, color: '#fff' }}>
                                   {p.name}
                                 </span>
+                                {isActiveProfile && (
+                                  <span style={{ fontSize: '0.66rem', color: '#38bdf8', fontWeight: 800 }}>
+                                    ● ACTIVE AUTO-FILL
+                                  </span>
+                                )}
                               </div>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isActiveProfile) {
+                                      clearActiveProfile();
+                                      showToast('Cleared active taste profile');
+                                    } else {
+                                      void selectActiveProfile(p.id, p.name);
+                                      showToast(`Active taste profile set to ${p.name}`);
+                                    }
+                                  }}
+                                  style={{
+                                    background: isActiveProfile ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255,255,255,0.06)',
+                                    border: isActiveProfile ? '1px solid rgba(56, 189, 248, 0.5)' : '1px solid rgba(255,255,255,0.12)',
+                                    borderRadius: '6px',
+                                    color: isActiveProfile ? '#38bdf8' : '#cbd5e1',
+                                    fontSize: '0.68rem',
+                                    padding: '3px 8px',
+                                    cursor: 'pointer',
+                                    fontWeight: 700,
+                                  }}
+                                >
+                                  {isActiveProfile ? '✓ Active' : 'Use Auto-Fill'}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => handleStartEditProfile(p)}
@@ -6225,24 +4255,19 @@ export default function CustomerDineInPage() {
                               </div>
                             </div>
 
-                            {/* Categorized Preferences Summary Chips */}
+                            {/* Canonical Taxonomy Preferences Summary Chips */}
                             <div className="profile-diner-tags">
-                              <span className="profile-pref-chip gold">
-                                🍛 {p.spicePreference === 'MILD' ? 'Mild Spice' : p.spicePreference === 'HOT' ? 'Extra Spicy' : 'Medium Spice'}
-                                {prefs?.onionGarlicPreference === 'NO_ONION_GARLIC' ? ' · Jain Prep' : ''}
-                                {prefs?.cookingOilPreference === 'LESS_OIL_BUTTER' ? ' · Less Oil' : ''}
-                              </span>
-
-                              <span className="profile-pref-chip cyan">
-                                ☕ {prefs?.milkPreference === 'OAT_MILK' ? 'Oat Milk' : prefs?.milkPreference === 'ALMOND_MILK' ? 'Almond Milk' : prefs?.milkPreference === 'NO_MILK' ? 'Black / No Milk' : 'Dairy Milk'}
-                                {prefs?.sugarPreference === 'SUGAR_FREE' ? ' · Sugar-Free' : prefs?.sugarPreference === 'LESS_SUGAR' ? ' · Less Sugar' : prefs?.sugarPreference === 'JAGGERY' ? ' · Jaggery' : ''}
-                                {prefs?.hotBeverageTemp === 'EXTRA_HOT' ? ' · Extra Hot' : ''}
-                              </span>
-
-                              <span className="profile-pref-chip emerald">
-                                🍨 {prefs?.dessertSweetness === 'MILD_SWEET' ? 'Mild Sweet' : 'Regular Sweet'}
-                                {prefs?.nutAllergyPreference === 'NO_NUTS_ALLERGY' ? ' · No Nuts' : ''}
-                              </span>
+                              {activeLabels.length > 0 ? (
+                                activeLabels.slice(0, 6).map((lbl, idx) => (
+                                  <span key={idx} className="profile-pref-chip gold">
+                                    {lbl}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="profile-pref-chip cyan">
+                                  No preferences pinned yet — tap Edit to customize
+                                </span>
+                              )}
                             </div>
                           </div>
                         );
@@ -6302,6 +4327,7 @@ export default function CustomerDineInPage() {
                     setCustomerProfile(null);
                     setEditDisplayName('');
                     setDinerProfiles([]);
+                    clearActiveProfile();
                     setSessionOrders([]);
                     void logoutCustomerRemote(activeOrgId || undefined);
                     localStorage.removeItem('dineflow_diner_profiles');
@@ -6715,43 +4741,23 @@ export default function CustomerDineInPage() {
 
                 <div className="saved-profiles-grid">
                   {dinerProfiles.map((prof) => {
-                    const prefs = prof.preferences;
-                    const isComboTarget = plateNamingTarget.type === 'COMBO';
-
-                    // Determine active dish context
-                    let contextSummary = '';
-                    if (isComboTarget && plateNamingTarget.compId) {
-                      const activeComp = activeComboOffer?.components.find((c) => c.id === plateNamingTarget.compId);
-                      if (activeComp?.categoryType === 'BEVERAGE') {
-                        const milkLabel = prefs?.milkPreference === 'OAT_MILK' ? 'Oat Milk' : prefs?.milkPreference === 'ALMOND_MILK' ? 'Almond Milk' : prefs?.milkPreference === 'NO_MILK' ? 'Black / No Milk' : 'Dairy Milk';
-                        const sugarLabel = prefs?.sugarPreference === 'SUGAR_FREE' ? 'Sugar-Free' : prefs?.sugarPreference === 'LESS_SUGAR' ? 'Less Sugar' : prefs?.sugarPreference === 'JAGGERY' ? 'Jaggery' : 'Regular Sugar';
-                        contextSummary = `☕ ${milkLabel} · ${sugarLabel}`;
-                      } else if (activeComp?.categoryType === 'DESSERT') {
-                        contextSummary = `🍨 ${prefs?.dessertSweetness === 'MILD_SWEET' ? 'Mild Sweet' : 'Regular Sweet'}${prefs?.nutAllergyPreference === 'NO_NUTS_ALLERGY' ? ' · No Nuts' : ''}`;
-                      } else {
-                        contextSummary = `🍛 ${prof.spicePreference === 'MILD' ? 'Mild Spice' : prof.spicePreference === 'HOT' ? 'Extra Spicy' : 'Medium Spice'}${prefs?.onionGarlicPreference === 'NO_ONION_GARLIC' ? ' · No Onion/Garlic' : ''}`;
-                      }
-                    } else {
-                      const currentItem =
-                        activeCustomizingItem ||
-                        menuItems.find((m) => m.id === expandedAccordionItemId) ||
-                        menuItems.find((m) => m.id === expandedAccordionItemId);
-                      if (currentItem?.category === 'Beverages') {
-                        const milkLabel = prefs?.milkPreference === 'OAT_MILK' ? 'Oat Milk' : prefs?.milkPreference === 'ALMOND_MILK' ? 'Almond Milk' : prefs?.milkPreference === 'NO_MILK' ? 'Black / No Milk' : 'Dairy Milk';
-                        const sugarLabel = prefs?.sugarPreference === 'SUGAR_FREE' ? 'Sugar-Free' : prefs?.sugarPreference === 'LESS_SUGAR' ? 'Less Sugar' : prefs?.sugarPreference === 'JAGGERY' ? 'Jaggery' : 'Regular Sugar';
-                        contextSummary = `☕ ${milkLabel} · ${sugarLabel}`;
-                      } else if (currentItem?.category === 'Desserts') {
-                        contextSummary = `🍨 ${prefs?.dessertSweetness === 'MILD_SWEET' ? 'Mild Sweet' : 'Regular Sweet'}${prefs?.nutAllergyPreference === 'NO_NUTS_ALLERGY' ? ' · No Nuts' : ''}`;
-                      } else {
-                        contextSummary = `🍛 ${prof.spicePreference === 'MILD' ? 'Mild' : prof.spicePreference === 'HOT' ? 'Extra Spicy' : 'Medium'}${prefs?.onionGarlicPreference === 'NO_ONION_GARLIC' ? ' · Jain' : ''}`;
-                      }
-                    }
+                    const prefs = prof.preferences || {};
+                    const summaryParts = PREFERENCE_TAXONOMY.slice(0, 4).flatMap((meta) => {
+                      const val = prefs[meta.key];
+                      if (!val || Array.isArray(val)) return [];
+                      const lbl = meta.values.find((opt) => opt.value === val)?.label || val;
+                      return [lbl];
+                    });
 
                     return (
                       <div
                         key={prof.id}
                         className="saved-profile-card"
-                        onClick={() => handleApplyProfileToPlate(prof)}
+                        onClick={() => {
+                          void selectActiveProfile(prof.id, prof.name);
+                          setPlateNamingTarget(null);
+                          showToast(`Activated taste profile: ${prof.name}`);
+                        }}
                       >
                         <div className="saved-profile-meta">
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -6780,37 +4786,8 @@ export default function CustomerDineInPage() {
                         </div>
 
                         <div className="saved-profile-taste-summary" style={{ color: '#fbbf24' }}>
-                          {contextSummary}
+                          {summaryParts.length > 0 ? summaryParts.join(' · ') : 'Tap to activate'}
                         </div>
-
-                        {isComboTarget && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleApplyProfileToEntireFeast(prof);
-                            }}
-                            style={{
-                              marginTop: '6px',
-                              width: '100%',
-                              padding: '4px 6px',
-                              borderRadius: '5px',
-                              background: 'rgba(245, 158, 11, 0.12)',
-                              border: '1px solid rgba(245, 158, 11, 0.3)',
-                              color: '#fbbf24',
-                              fontSize: '0.65rem',
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              gap: '4px',
-                            }}
-                          >
-                            <span>✨</span>
-                            <span>Apply to Entire Combo Feast</span>
-                          </button>
-                        )}
                       </div>
                     );
                   })}
@@ -6902,303 +4879,66 @@ export default function CustomerDineInPage() {
                 />
               </div>
 
-              {/* 1. Biryani, Curries & Starters (Food) */}
-              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '12px', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.06)' }}>
-                <div className="pref-section-title">
-                  <span>🍛</span>
-                  <span>Food, Biryani & Curries</span>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                      Spice Level (Biryani / Curries / Starters):
-                    </label>
-                    <div className="pref-pill-group">
-                      {[
-                        { id: 'NONE', label: '🚫 Non-Spicy' },
-                        { id: 'MILD', label: '🍃 Mild' },
-                        { id: 'MEDIUM', label: '🌶️ Medium' },
-                        { id: 'HOT', label: '🔥 Hot' },
-                        { id: 'EXTRA_SPICY', label: '💥 Extra Spicy' },
-                      ].map((sp) => (
-                        <button
-                          key={sp.id}
-                          type="button"
-                          className={`pref-pill-btn ${editorSpice === sp.id ? 'active' : ''}`}
-                          onClick={() => setEditorSpice(sp.id as any)}
-                        >
-                          {sp.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                      Onion & Garlic (Dietary / Jain Prep):
-                    </label>
-                    <div className="pref-pill-group">
-                      {[
-                        { id: 'WITH_ONION_GARLIC', label: '🧅 Standard (With Onion & Garlic)' },
-                        { id: 'NO_ONION_GARLIC', label: '🍃 Jain Style (No Onion / No Garlic)' },
-                      ].map((og) => (
-                        <button
-                          key={og.id}
-                          type="button"
-                          className={`pref-pill-btn ${editorOnionGarlic === og.id ? 'active' : ''}`}
-                          onClick={() => setEditorOnionGarlic(og.id as any)}
-                        >
-                          {og.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                        Cooking Oil & Butter:
+              {/* All 16 Canonical PREFERENCE_TAXONOMY Controls from @dineflow/contracts */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {PREFERENCE_TAXONOMY.map((meta) => {
+                  const isMulti = meta.key === PreferenceKey.ALLERGEN_AVOID;
+                  const curVal = editorPreferences[meta.key];
+                  return (
+                    <div
+                      key={meta.key}
+                      style={{
+                        background: 'rgba(255,255,255,0.02)',
+                        padding: '10px 12px',
+                        borderRadius: '10px',
+                        border: '1px solid rgba(255,255,255,0.06)',
+                      }}
+                    >
+                      <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 700, color: '#cbd5e1', marginBottom: '6px' }}>
+                        {meta.label}
+                        {isMulti ? ' (Select all to avoid)' : ''}
                       </label>
                       <div className="pref-pill-group">
-                        {[
-                          { id: 'REGULAR_OIL', label: '🧈 Standard Butter/Ghee' },
-                          { id: 'LESS_OIL_BUTTER', label: '🥗 Less Oil & Butter' },
-                        ].map((oil) => (
-                          <button
-                            key={oil.id}
-                            type="button"
-                            className={`pref-pill-btn ${editorOil === oil.id ? 'active' : ''}`}
-                            onClick={() => setEditorOil(oil.id as any)}
-                          >
-                            {oil.label}
-                          </button>
-                        ))}
+                        {meta.values.map((opt) => {
+                          const isSelected = isMulti
+                            ? Array.isArray(curVal) && curVal.includes(opt.value)
+                            : curVal === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className={`pref-pill-btn ${isSelected ? 'active' : ''}`}
+                              onClick={() => {
+                                setEditorPreferences((prev) => {
+                                  const next = { ...prev };
+                                  if (isMulti) {
+                                    const arr = Array.isArray(next[meta.key]) ? [...(next[meta.key] as string[])] : [];
+                                    if (arr.includes(opt.value)) {
+                                      const filtered = arr.filter((v) => v !== opt.value);
+                                      if (filtered.length === 0) delete next[meta.key];
+                                      else next[meta.key] = filtered;
+                                    } else {
+                                      next[meta.key] = [...arr, opt.value];
+                                    }
+                                  } else {
+                                    if (next[meta.key] === opt.value) {
+                                      delete next[meta.key];
+                                    } else {
+                                      next[meta.key] = opt.value;
+                                    }
+                                  }
+                                  return next;
+                                });
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                        Starter Crispiness:
-                      </label>
-                      <div className="pref-pill-group">
-                        {[
-                          { id: 'REGULAR', label: 'Standard Tender' },
-                          { id: 'EXTRA_CRISPY', label: '🔥 Extra Crispy' },
-                        ].map((cr) => (
-                          <button
-                            key={cr.id}
-                            type="button"
-                            className={`pref-pill-btn ${editorCrispy === cr.id ? 'active' : ''}`}
-                            onClick={() => setEditorCrispy(cr.id as any)}
-                          >
-                            {cr.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* 2. Hot & Cold Beverages (Drinks) */}
-              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '12px', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.06)' }}>
-                <div className="pref-section-title">
-                  <span>☕</span>
-                  <span>Hot & Cold Beverages (Coffee, Tea, Lassi)</span>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                      Milk Choice (Entire Restaurant):
-                    </label>
-                    <div className="pref-pill-group">
-                      {[
-                        { id: 'REGULAR_MILK', label: '🥛 Regular Dairy Milk' },
-                        { id: 'OAT_MILK', label: '🌾 Oat Milk (+₹30)' },
-                        { id: 'ALMOND_MILK', label: '🌰 Almond Milk (+₹35)' },
-                        { id: 'NO_MILK', label: '☕ Black / No Milk' },
-                      ].map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className={`pref-pill-btn ${editorMilk === m.id ? 'active' : ''}`}
-                          onClick={() => setEditorMilk(m.id as any)}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                      Sugar & Sweetness Preference:
-                    </label>
-                    <div className="pref-pill-group">
-                      {[
-                        { id: 'REGULAR_SUGAR', label: 'Regular Sugar' },
-                        { id: 'SUGAR_FREE', label: '🚫 Sugar-Free' },
-                        { id: 'LESS_SUGAR', label: '🍯 Less Sugar' },
-                        { id: 'JAGGERY', label: '🍯 Jaggery (Gud)' },
-                        { id: 'EXTRA_SWEET', label: 'Extra Sweet' },
-                      ].map((s) => (
-                        <button
-                          key={s.id}
-                          type="button"
-                          className={`pref-pill-btn ${editorSugar === s.id ? 'active' : ''}`}
-                          onClick={() => setEditorSugar(s.id as any)}
-                        >
-                          {s.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                        Hot Temp:
-                      </label>
-                      <div className="pref-pill-group">
-                        {[
-                          { id: 'REGULAR_HOT', label: '☕ Regular Hot' },
-                          { id: 'EXTRA_HOT', label: '🔥 Extra Hot' },
-                        ].map((ht) => (
-                          <button
-                            key={ht.id}
-                            type="button"
-                            className={`pref-pill-btn ${editorHotTemp === ht.id ? 'active' : ''}`}
-                            onClick={() => setEditorHotTemp(ht.id as any)}
-                          >
-                            {ht.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                        Cold Drink Ice:
-                      </label>
-                      <div className="pref-pill-group">
-                        {[
-                          { id: 'REGULAR_ICE', label: '🧊 Regular Ice' },
-                          { id: 'LESS_ICE', label: 'Less Ice' },
-                          { id: 'NO_ICE', label: '🚫 No Ice' },
-                        ].map((ci) => (
-                          <button
-                            key={ci.id}
-                            type="button"
-                            className={`pref-pill-btn ${editorColdIce === ci.id ? 'active' : ''}`}
-                            onClick={() => setEditorColdIce(ci.id as any)}
-                          >
-                            {ci.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                      Coffee / Chai Strength:
-                    </label>
-                    <div className="pref-pill-group">
-                      {[
-                        { id: 'MEDIUM_STRENGTH', label: 'Standard Strength' },
-                        { id: 'STRONG_KADAK', label: '☕ Strong / Kadak' },
-                        { id: 'LIGHT_MILD', label: 'Light / Mild' },
-                      ].map((str) => (
-                        <button
-                          key={str.id}
-                          type="button"
-                          className={`pref-pill-btn ${editorStrength === str.id ? 'active' : ''}`}
-                          onClick={() => setEditorStrength(str.id as any)}
-                        >
-                          {str.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* 3. Desserts & Sweets */}
-              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '12px', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.06)' }}>
-                <div className="pref-section-title">
-                  <span>🍨</span>
-                  <span>Desserts & Sweets (Gulab Jamun, Rasmalai)</span>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                        Dessert Sweetness:
-                      </label>
-                      <div className="pref-pill-group">
-                        {[
-                          { id: 'REGULAR_SWEET', label: 'Regular Sweet' },
-                          { id: 'MILD_SWEET', label: 'Mild Sweet' },
-                          { id: 'EXTRA_SWEET', label: 'Extra Sweet' },
-                        ].map((ds) => (
-                          <button
-                            key={ds.id}
-                            type="button"
-                            className={`pref-pill-btn ${editorDessertSweet === ds.id ? 'active' : ''}`}
-                            onClick={() => setEditorDessertSweet(ds.id as any)}
-                          >
-                            {ds.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                        Dessert Temp:
-                      </label>
-                      <div className="pref-pill-group">
-                        {[
-                          { id: 'SERVED_WARM', label: '♨️ Served Warm' },
-                          { id: 'SERVED_CHILLED', label: '❄️ Chilled' },
-                          { id: 'ROOM_TEMP', label: 'Room Temp' },
-                        ].map((dt) => (
-                          <button
-                            key={dt.id}
-                            type="button"
-                            className={`pref-pill-btn ${editorDessertTemp === dt.id ? 'active' : ''}`}
-                            onClick={() => setEditorDessertTemp(dt.id as any)}
-                          >
-                            {dt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.70rem', color: '#94a3b8', marginBottom: '4px' }}>
-                      Nut Allergies:
-                    </label>
-                    <div className="pref-pill-group">
-                      {[
-                        { id: 'REGULAR_NUTS', label: 'Regular (Garnished with Almonds & Pistachios)' },
-                        { id: 'NO_NUTS_ALLERGY', label: '🚫 Without Nuts (Nut Allergy Safe)' },
-                      ].map((na) => (
-                        <button
-                          key={na.id}
-                          type="button"
-                          className={`pref-pill-btn ${editorNutAllergy === na.id ? 'active' : ''}`}
-                          onClick={() => setEditorNutAllergy(na.id as any)}
-                        >
-                          {na.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
+                  );
+                })}
               </div>
 
               {/* Special Instructions Note */}
@@ -7324,6 +5064,7 @@ export default function CustomerDineInPage() {
         onClose={() => setIsOrdersHistoryOpen(false)}
         sessionOrders={sessionOrders}
         flattenedPlates={flattenedPlates}
+        menuItems={menuItems}
         selectedTable={selectedTable}
         onRefreshOrders={async () => {
           if (activeSessionId) {
