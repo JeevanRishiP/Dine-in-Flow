@@ -10,6 +10,7 @@ import { ConsoleStaffController } from './staff-management.controller.js';
 import { ConsoleOrgController } from './console-org.controller.js';
 import { CustomerOtpService, REDIS_CLIENT } from './customer-otp.service.js';
 import { CustomerAuthController } from './customer-auth.controller.js';
+import { CustomerProfilesController } from './customer-profiles.controller.js';
 import { WhatsAppOtpProvider } from './whatsapp-otp.provider.js';
 import { MESSAGING_PROVIDER } from './messaging.provider.js';
 
@@ -39,7 +40,7 @@ import { MESSAGING_PROVIDER } from './messaging.provider.js';
       },
     },
   ],
-  controllers: [StaffAuthController, ConsoleStaffController, ConsoleOrgController, CustomerAuthController],
+  controllers: [StaffAuthController, ConsoleStaffController, ConsoleOrgController, CustomerAuthController, CustomerProfilesController],
   exports: [TokenService],
 })
 export class AuthModule {}
