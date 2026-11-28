@@ -15,6 +15,42 @@
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
+export interface ComboComponentConfigInput {
+  component_item_id: string;
+  name: string;
+  full_price_paise: number;
+  allow_half_portion: boolean;
+  half_price_paise: number | null;
+  default_quantity: number;
+  is_removable: boolean;
+  allow_extra_quantity: boolean;
+  allow_size_change: boolean;
+}
+
+export interface ComboPlateSelectionInput {
+  portion: 'FULL' | 'HALF';
+  modifiers: Array<{ modifier_id: string; name: string; price_paise: number }>;
+  notes?: string | null;
+  diner_profile_id?: string | null;
+  diner_label?: string | null;
+}
+
+export interface ComboComponentSelectionInput {
+  component_item_id: string;
+  quantity: number;
+  plates: ComboPlateSelectionInput[];
+}
+
+export interface ComboPricingBreakdown {
+  unit_price_paise: number;
+  base_combo_price_paise: number;
+  size_adjustment_paise: number;
+  removed_adjustment_paise: number;
+  extra_items_paise: number;
+  component_modifiers_paise: number;
+  combo_modifiers_paise: number;
+}
+
 export interface PriceLineInput {
   menu_item_id: string;
   name_snapshot: string;
@@ -26,6 +62,7 @@ export interface PriceLineInput {
     price_paise: number;
   }>;
   notes?: string | null;
+  combo_fingerprint_parts?: Array<{ id: string; q: number; u: number }>;
 }
 
 export interface TaxConfig {
@@ -55,6 +92,7 @@ export interface QuoteLine {
   line_total_paise: number;
   modifiers: Array<{ modifier_id: string; name: string; price_paise: number }>;
   notes?: string | null;
+  combo_fingerprint_parts?: Array<{ id: string; q: number; u: number }>;
 }
 
 export interface TaxLine {
@@ -150,6 +188,7 @@ export function computePriceFingerprint(lines: QuoteLine[]): string {
     u: l.unit_price_paise,
     q: l.quantity,
     m: l.modifiers.map((m) => ({ id: m.modifier_id, p: m.price_paise })),
+    ...(l.combo_fingerprint_parts ? { c: l.combo_fingerprint_parts } : {}),
   }));
   // Simple 64-bit–style FNV hash stringified for portability (no crypto overhead needed)
   const str = JSON.stringify(canonical);
@@ -159,6 +198,172 @@ export function computePriceFingerprint(lines: QuoteLine[]): string {
     h = Math.imul(h ^ str.charCodeAt(i), 16777619) >>> 0;
   }
   return h.toString(16).padStart(8, '0');
+}
+
+// ─── Composed Combo Pricing (Integer Paise) ──────────────────────────────────
+
+/**
+ * Computes the server-side unit price (in integer paise) of a composed combo
+ * when the customer modifies component sizes, adds customizations, adds extra
+ * quantities, or removes removable items.
+ *
+ * Preserves existing DineFlow combo rules:
+ *  - Base combo bundle price already reflects `comboDiscountBps` (default 1000 = 10% off).
+ *  - Downgrading an included plate from FULL -> HALF removes the combo discount on
+ *    that plate (so its contribution becomes a-la-carte half price `H`, delta = `H - F_combo`).
+ *  - Removing a removable included unit deducts its combo-discounted value `F_combo`.
+ *  - Adding extra units beyond `default_quantity` charges full a-la-carte (`F` or `H`).
+ *  - Component modifiers & top-level combo modifiers are added at full integer `price_paise`.
+ */
+export function computeComboUnitPricePaise(opts: {
+  baseComboPricePaise: number;
+  comboDiscountBps: number;
+  components: ComboComponentConfigInput[];
+  selections: ComboComponentSelectionInput[];
+  comboModifiersPaise?: number;
+}): ComboPricingBreakdown {
+  const {
+    baseComboPricePaise,
+    comboDiscountBps,
+    components,
+    selections,
+    comboModifiersPaise = 0,
+  } = opts;
+
+  if (!Number.isInteger(baseComboPricePaise) || baseComboPricePaise <= 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Combo base price must be a positive integer (paise).');
+  }
+  if (!Number.isInteger(comboDiscountBps) || comboDiscountBps < 0 || comboDiscountBps > 10_000) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Invalid combo discount bps.');
+  }
+  if (!Number.isInteger(comboModifiersPaise) || comboModifiersPaise < 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Invalid combo modifiers total.');
+  }
+
+  const configMap = new Map(components.map((c) => [c.component_item_id, c]));
+  const selectionMap = new Map<string, ComboComponentSelectionInput>();
+  for (const sel of selections) {
+    if (!configMap.has(sel.component_item_id)) {
+      throw new PricingValidationError(
+        'VALIDATION_ERROR',
+        `Component item ${sel.component_item_id} does not belong to this combo.`,
+      );
+    }
+    if (selectionMap.has(sel.component_item_id)) {
+      throw new PricingValidationError(
+        'VALIDATION_ERROR',
+        `Duplicate selection for component item ${sel.component_item_id}.`,
+      );
+    }
+    if (!Number.isInteger(sel.quantity) || sel.quantity < 0 || sel.quantity > MAX_QTY_PER_LINE) {
+      throw new PricingValidationError(
+        'VALIDATION_ERROR',
+        `Invalid component quantity ${sel.quantity} for ${sel.component_item_id}.`,
+      );
+    }
+    selectionMap.set(sel.component_item_id, sel);
+  }
+
+  let sizeAdjustmentPaise = 0;
+  let removedAdjustmentPaise = 0;
+  let extraItemsPaise = 0;
+  let componentModifiersPaise = 0;
+  let totalSelectedUnits = 0;
+
+  for (const comp of components) {
+    const sel = selectionMap.get(comp.component_item_id);
+    const chosenQty = sel ? sel.quantity : comp.default_quantity;
+    totalSelectedUnits += chosenQty;
+
+    if (chosenQty < comp.default_quantity && !comp.is_removable) {
+      throw new PricingValidationError(
+        'VALIDATION_ERROR',
+        `'${comp.name}' cannot be removed from this combo.`,
+      );
+    }
+    if (chosenQty > comp.default_quantity && !comp.allow_extra_quantity) {
+      throw new PricingValidationError(
+        'VALIDATION_ERROR',
+        `Extra quantity is not allowed for '${comp.name}' in this combo.`,
+      );
+    }
+
+    const F = comp.full_price_paise;
+    const F_combo = bankersRound((F * (10_000 - comboDiscountBps)) / 10_000);
+    const H = comp.half_price_paise ?? Math.round((F * 0.62) / 1000) * 1000;
+
+    if (chosenQty < comp.default_quantity) {
+      const removedUnits = comp.default_quantity - chosenQty;
+      removedAdjustmentPaise -= removedUnits * F_combo;
+    }
+
+    const plates: ComboPlateSelectionInput[] = sel
+      ? sel.plates
+      : Array.from({ length: chosenQty }, () => ({ portion: 'FULL' as const, modifiers: [] }));
+
+    if (sel && plates.length !== chosenQty) {
+      throw new PricingValidationError(
+        'VALIDATION_ERROR',
+        `Plate details count (${plates.length}) must match quantity (${chosenQty}) for '${comp.name}'.`,
+      );
+    }
+
+    for (let idx = 0; idx < chosenQty; idx++) {
+      const plate = plates[idx]!;
+      if (plate.portion === 'HALF') {
+        if (!comp.allow_size_change || !comp.allow_half_portion) {
+          throw new PricingValidationError(
+            'VALIDATION_ERROR',
+            `Size change to half plate is not allowed for '${comp.name}'.`,
+          );
+        }
+      }
+
+      const isIncludedUnit = idx < comp.default_quantity;
+      if (isIncludedUnit) {
+        if (plate.portion === 'HALF') {
+          // Rule 5: No combo discount on downgraded plate (actual contribution = H instead of F_combo)
+          sizeAdjustmentPaise += H - F_combo;
+        }
+      } else {
+        // Extra items beyond includedQty are charged at full a-la-carte price
+        extraItemsPaise += plate.portion === 'HALF' ? H : F;
+      }
+
+      for (const mod of plate.modifiers) {
+        if (!Number.isInteger(mod.price_paise) || mod.price_paise < 0) {
+          throw new PricingValidationError('VALIDATION_ERROR', `Invalid modifier price for '${mod.name}'.`);
+        }
+        componentModifiersPaise += mod.price_paise;
+      }
+    }
+  }
+
+  if (components.length > 0 && totalSelectedUnits <= 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Combo must contain at least one selected item.');
+  }
+
+  const unitPricePaise =
+    baseComboPricePaise +
+    sizeAdjustmentPaise +
+    removedAdjustmentPaise +
+    extraItemsPaise +
+    componentModifiersPaise +
+    comboModifiersPaise;
+
+  if (unitPricePaise <= 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Computed combo price must remain positive.');
+  }
+
+  return {
+    unit_price_paise: unitPricePaise,
+    base_combo_price_paise: baseComboPricePaise,
+    size_adjustment_paise: sizeAdjustmentPaise,
+    removed_adjustment_paise: removedAdjustmentPaise,
+    extra_items_paise: extraItemsPaise,
+    component_modifiers_paise: componentModifiersPaise,
+    combo_modifiers_paise: comboModifiersPaise,
+  };
 }
 
 // ─── Main engine ──────────────────────────────────────────────────────────────
@@ -208,6 +413,7 @@ export function computeQuote(opts: ComputeQuoteOptions): OrderQuote {
     line_total_paise: l.unit_price_paise * l.quantity,
     modifiers: l.modifiers,
     notes: l.notes,
+    ...(l.combo_fingerprint_parts ? { combo_fingerprint_parts: l.combo_fingerprint_parts } : {}),
   }));
 
   // ── 3. Subtotal ─────────────────────────────────────────────────────────────
