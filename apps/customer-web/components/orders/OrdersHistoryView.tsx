@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useMemo } from 'react';
-import type { TableOrderRecord, FlattenedPlateItem } from '../../types';
+import type { TableOrderRecord, FlattenedPlateItem, MenuItem } from '../../types';
 import { useOrderStore } from '../../store/useOrderStore';
 import {
   formatOrderDateTime,
@@ -24,6 +24,7 @@ export interface OrdersHistoryViewProps {
   onClose?: () => void;
   sessionOrders?: TableOrderRecord[];
   flattenedPlates?: FlattenedPlateItem[];
+  menuItems?: MenuItem[];
   selectedTable?: string;
   onRefreshOrders?: () => Promise<void> | void;
   onCallWaiter?: (reason: string) => Promise<void> | void;
@@ -47,6 +48,7 @@ export function OrdersHistoryView({
   onClose: propOnClose,
   sessionOrders = [],
   flattenedPlates: propFlattenedPlates,
+  menuItems = [],
   selectedTable: propSelectedTable,
   onRefreshOrders,
   onCallWaiter,
@@ -1387,6 +1389,70 @@ export function OrdersHistoryView({
                             </div>
 
                             {/* Modifiers */}
+                            {plate.comboSelections && plate.comboSelections.length > 0 && (
+                              <div
+                                style={{
+                                  marginTop: '6px',
+                                  marginBottom: '4px',
+                                  padding: '8px',
+                                  borderRadius: '6px',
+                                  background: 'rgba(245, 158, 11, 0.08)',
+                                  border: '1px solid rgba(245, 158, 11, 0.22)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '4px',
+                                }}
+                              >
+                                <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#fbbf24' }}>
+                                  🍱 Combo Box Components
+                                </div>
+                                {plate.comboSelections.map((comp) => {
+                                  const liveCompDish = menuItems.find((m) => m.id === comp.componentItemId);
+                                  const compName = liveCompDish?.name || comp.componentName || 'Combo Item';
+                                  const modNameById = new Map<string, string>();
+                                  for (const grp of liveCompDish?.modifierGroups || []) {
+                                    for (const mod of grp.modifiers || []) {
+                                      modNameById.set(mod.id, mod.name);
+                                    }
+                                  }
+                                  return (
+                                    <div key={comp.componentItemId} style={{ fontSize: '0.75rem', color: '#e2e8f0' }}>
+                                      <span
+                                        style={{
+                                          fontWeight: 700,
+                                          textDecoration: comp.quantity === 0 ? 'line-through' : 'none',
+                                          color: comp.quantity === 0 ? '#94a3b8' : '#f8fafc',
+                                        }}
+                                      >
+                                        {comp.quantity}× {compName}
+                                      </span>
+                                      {comp.quantity === 0 && (
+                                        <span style={{ color: '#f87171', marginLeft: '6px', fontSize: '0.68rem' }}>
+                                          (Removed)
+                                        </span>
+                                      )}
+                                      {comp.quantity > 0 &&
+                                        comp.plates.map((pl, idx) => {
+                                          const resolvedMods = pl.modifierNames
+                                            .map((mid) => modNameById.get(mid) || '')
+                                            .filter(Boolean)
+                                            .join(', ');
+                                          const detail = [pl.portion === 'HALF' ? 'Half' : '', resolvedMods, pl.notes]
+                                            .filter(Boolean)
+                                            .join(' · ');
+                                          if (!detail) return null;
+                                          return (
+                                            <div key={idx} style={{ color: '#93c5fd', fontSize: '0.7rem', paddingLeft: '10px' }}>
+                                              {comp.quantity > 1 ? `#${idx + 1}: ` : ''}{detail}
+                                            </div>
+                                          );
+                                        })}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
                             {plate.modifiers.length > 0 ? (
                               plate.modifiers.map((mod, mIdx) => (
                                 <div

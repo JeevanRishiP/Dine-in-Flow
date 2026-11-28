@@ -317,6 +317,21 @@ export function flattenPlates(
           isScheduledWait,
           isComboItem: Boolean(it.is_combo_item),
           comboName: it.combo_name || null,
+          dinerProfileId: it.diner_profile_id || null,
+          ...(Array.isArray(it.combo_selections) && it.combo_selections.length > 0
+            ? {
+                comboSelections: it.combo_selections.map((comp) => ({
+                  componentItemId: comp.component_item_id,
+                  componentName: comp.component_item_id,
+                  quantity: comp.quantity,
+                  plates: (comp.plates || []).map((pl) => ({
+                    portion: pl.portion || 'FULL',
+                    modifierNames: pl.modifier_ids || [],
+                    notes: pl.notes || null,
+                  })),
+                })),
+              }
+            : {}),
           orderType: ord.order_type || 'DINE_IN',
           scheduledFor: ord.scheduled_for || null,
         });
