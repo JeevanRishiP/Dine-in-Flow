@@ -420,6 +420,50 @@ export function DineInCheckoutModal({
         ) : (
           /* ── View 3: Payment Method Selection & Bill Summary ── */
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {cartLines.length > 0 && (
+              <div
+                style={{
+                  background: 'rgba(255,255,255,0.03)',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  borderRadius: '10px',
+                  padding: '10px 12px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                  maxHeight: '160px',
+                  overflowY: 'auto',
+                }}
+              >
+                {cartLines.map((line) => (
+                  <div key={line.cartLineId} style={{ fontSize: '0.76rem', color: '#e2e8f0' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+                      <span>
+                        {line.quantity}× {line.item.name}
+                        {line.portion === 'HALF' ? ' (Half)' : ''}
+                      </span>
+                      <span style={{ color: '#fbbf24' }}>
+                        ₹{(
+                          ((line.comboSelections && typeof line.computedUnitPricePaise === 'number'
+                            ? line.computedUnitPricePaise
+                            : line.item.pricePaise +
+                              line.selectedModifiers.reduce((acc, m) => acc + m.pricePaise, 0)) *
+                            line.quantity) /
+                          100
+                        ).toFixed(0)}
+                      </span>
+                    </div>
+                    {line.comboSelections && line.comboSelections.length > 0 && (
+                      <div style={{ fontSize: '0.68rem', color: '#94a3b8', paddingLeft: '8px', marginTop: '2px' }}>
+                        {line.comboSelections
+                          .map((c) => (c.quantity === 0 ? `Removed ${c.componentName}` : `${c.quantity}× ${c.componentName}`))
+                          .join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Integrated Bill Breakdown */}
             <DineInBillBreakdown style={{ marginBottom: '8px' }} />
 
