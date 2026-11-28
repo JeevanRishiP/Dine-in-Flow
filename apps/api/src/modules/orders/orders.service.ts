@@ -18,10 +18,13 @@ import {
 } from './order-state-machine.js';
 import {
   computeQuote,
+  computeComboUnitPricePaise,
   DEFAULT_GST_CONFIG,
   NOOP_DISCOUNT,
   PricingValidationError,
   type PriceLineInput,
+  type ComboComponentConfigInput,
+  type ComboComponentSelectionInput,
 } from './pricing.engine.js';
 import type {
   QuoteOrderSchema,
@@ -59,7 +62,13 @@ type ReassignItemTableInput = z.infer<typeof ReassignItemTableSchema>;
  * Reference: ARCH §8, AGENTS §2 rule 1+2+6+8
  */
 const ORDER_ITEM_SELECT_FIELDS =
-  'oi.id, oi.menu_item_id, oi.name_snapshot, oi.unit_price_paise, oi.quantity, oi.line_total_paise, oi.modifiers, oi.notes, oi.status, oi.target_table_id, tt.table_number AS target_table_number, oi.course_sequence, oi.prep_time_minutes, oi.target_fire_at, oi.hold_status, oi.claimed_by_staff_id, oi.claimed_at, oi.is_combo_item, oi.combo_name, oi.diner_id, oi.diner_label, oi.created_at, oi.updated_at';
+  'oi.id, oi.menu_item_id, oi.name_snapshot, oi.unit_price_paise, oi.quantity, oi.line_total_paise, oi.modifiers, oi.notes, oi.status, oi.target_table_id, tt.table_number AS target_table_number, oi.course_sequence, oi.prep_time_minutes, oi.target_fire_at, oi.hold_status, oi.claimed_by_staff_id, oi.claimed_at, oi.is_combo_item, oi.combo_name, oi.diner_id, oi.diner_label, oi.diner_profile_id, oi.combo_selections, oi.created_at, oi.updated_at';
+
+interface BuiltPriceLineInput extends PriceLineInput {
+  is_combo_item?: boolean;
+  combo_name?: string | null;
+  normalized_combo_selections?: unknown[] | null;
+}
 
 @Injectable()
 export class OrdersService {
@@ -447,31 +456,94 @@ export class OrdersService {
         }
       }
 
-      const { rows: orderRows } = await db.query<{ id: string }>(
-        `INSERT INTO orders (org_id, outlet_id, table_id, session_id, customer_id, temp_customer_id, idempotency_key,
-                             status, payment_status, order_type, scheduled_for, guest_count, reservation_id,
-                             order_number, display_id, diner_id, diner_label,
-                             subtotal_paise, tax_paise, discount_paise, total_paise, notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 0, $20, $21)
-         RETURNING id`,
-        [
-          targetOrgId, session.outlet_id, session.table_id, session.id, customerId, tempCustomerId,
-          dto.idempotency_key,
-          initialStatus,
-          initialPaymentStatus,
-          orderType,
-          scheduledFor,
-          guestCount,
-          reservationId,
-          orderNumber,
-          displayId,
-          dinerId,
-          dinerLabel,
-          quote.subtotal_paise, quote.tax_paise,
-          quote.total_paise,
-          dto.notes ?? null,
-        ],
+      const authenticatedCustomerId = actorType === 'CUSTOMER' ? (scope?.customerId ?? null) : null;
+      const requestedProfileIds = [
+        ...new Set(
+          [
+            dto.diner_profile_id ?? null,
+            ...dto.items.map((i) => i.diner_profile_id ?? null),
+          ].filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      const verifiedProfileIds =
+        authenticatedCustomerId && requestedProfileIds.length > 0
+          ? await this._resolveVerifiedDinerProfileIds(
+              db,
+              targetOrgId,
+              authenticatedCustomerId,
+              requestedProfileIds,
+            )
+          : new Set<string>();
+
+      const verifiedOrderProfileId =
+        dto.diner_profile_id && verifiedProfileIds.has(dto.diner_profile_id)
+          ? dto.diner_profile_id
+          : null;
+      const verifiedLineProfileIds = dto.items.map((it) =>
+        it.diner_profile_id && verifiedProfileIds.has(it.diner_profile_id)
+          ? it.diner_profile_id
+          : verifiedOrderProfileId,
       );
+      const wantsSavePreferences =
+        dto.save_preferences_to_profile === true || dto.savePreferencesToProfile === true;
+      const savePreferencesToProfile =
+        wantsSavePreferences &&
+        (verifiedOrderProfileId !== null || verifiedLineProfileIds.some(Boolean));
+
+      const { rows: orderRows } =
+        verifiedOrderProfileId !== null || savePreferencesToProfile
+          ? await db.query<{ id: string }>(
+              `INSERT INTO orders (org_id, outlet_id, table_id, session_id, customer_id, temp_customer_id, idempotency_key,
+                                   status, payment_status, order_type, scheduled_for, guest_count, reservation_id,
+                                   order_number, display_id, diner_id, diner_label, diner_profile_id, save_preferences_to_profile,
+                                   subtotal_paise, tax_paise, discount_paise, total_paise, notes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 0, $22, $23)
+               RETURNING id`,
+              [
+                targetOrgId, session.outlet_id, session.table_id, session.id, customerId, tempCustomerId,
+                dto.idempotency_key,
+                initialStatus,
+                initialPaymentStatus,
+                orderType,
+                scheduledFor,
+                guestCount,
+                reservationId,
+                orderNumber,
+                displayId,
+                dinerId,
+                dinerLabel,
+                verifiedOrderProfileId,
+                savePreferencesToProfile,
+                quote.subtotal_paise, quote.tax_paise,
+                quote.total_paise,
+                dto.notes ?? null,
+              ],
+            )
+          : await db.query<{ id: string }>(
+              `INSERT INTO orders (org_id, outlet_id, table_id, session_id, customer_id, temp_customer_id, idempotency_key,
+                                   status, payment_status, order_type, scheduled_for, guest_count, reservation_id,
+                                   order_number, display_id, diner_id, diner_label,
+                                   subtotal_paise, tax_paise, discount_paise, total_paise, notes)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 0, $20, $21)
+               RETURNING id`,
+              [
+                targetOrgId, session.outlet_id, session.table_id, session.id, customerId, tempCustomerId,
+                dto.idempotency_key,
+                initialStatus,
+                initialPaymentStatus,
+                orderType,
+                scheduledFor,
+                guestCount,
+                reservationId,
+                orderNumber,
+                displayId,
+                dinerId,
+                dinerLabel,
+                quote.subtotal_paise, quote.tax_paise,
+                quote.total_paise,
+                dto.notes ?? null,
+              ],
+            );
       const orderId = orderRows[0]!.id;
 
       if (quote.lines.length > 0) {
@@ -486,43 +558,86 @@ export class OrdersService {
         );
         const menuMap = new Map((menuRows ?? []).map((m) => [m.id, m]));
 
+        const needsExtendedItemColumns = quote.lines.some(
+          (_, idx) =>
+            verifiedLineProfileIds[idx] !== null ||
+            Boolean(pricingInput[idx]?.normalized_combo_selections) ||
+            Boolean(pricingInput[idx]?.is_combo_item),
+        );
+
         const valuePlaceholders: string[] = [];
         const itemParams: unknown[] = [];
         for (let idx = 0; idx < quote.lines.length; idx++) {
           const line = quote.lines[idx]!;
+          const builtLine = pricingInput[idx];
           const targetTableId = dto.items[idx]?.target_table_id ?? session.table_id;
           const menuMeta = menuMap.get(line.menu_item_id);
           const courseSeq = menuMeta?.course_sequence ?? 2;
           const prepMins = menuMeta?.prep_time_minutes ?? 15;
           const lineDinerId = dto.items[idx]?.diner_id ?? dinerId;
           const lineDinerLabel = dto.items[idx]?.diner_label ?? dinerLabel;
+          const lineNotes = line.notes ?? dto.items[idx]?.notes ?? null;
           const offset = itemParams.length;
-          valuePlaceholders.push(
-            `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6}, $${offset + 7}, $${offset + 8}, $${offset + 9}, $${offset + 10}, $${offset + 11}, $${offset + 12}, 'ACTIVE', $${offset + 13}, $${offset + 14})`,
-          );
-          itemParams.push(
-            targetOrgId,
-            orderId,
-            line.menu_item_id,
-            line.name_snapshot,
-            line.unit_price_paise,
-            line.quantity,
-            line.line_total_paise,
-            JSON.stringify(line.modifiers),
-            dto.items[idx]?.notes ?? null,
-            targetTableId,
-            courseSeq,
-            prepMins,
-            lineDinerId,
-            lineDinerLabel,
-          );
+          if (needsExtendedItemColumns) {
+            valuePlaceholders.push(
+              `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6}, $${offset + 7}, $${offset + 8}, $${offset + 9}, $${offset + 10}, $${offset + 11}, $${offset + 12}, 'ACTIVE', $${offset + 13}, $${offset + 14}, $${offset + 15}, $${offset + 16}::jsonb, $${offset + 17}, $${offset + 18})`,
+            );
+            itemParams.push(
+              targetOrgId,
+              orderId,
+              line.menu_item_id,
+              line.name_snapshot,
+              line.unit_price_paise,
+              line.quantity,
+              line.line_total_paise,
+              JSON.stringify(line.modifiers),
+              lineNotes,
+              targetTableId,
+              courseSeq,
+              prepMins,
+              lineDinerId,
+              lineDinerLabel,
+              verifiedLineProfileIds[idx] ?? null,
+              builtLine?.normalized_combo_selections
+                ? JSON.stringify(builtLine.normalized_combo_selections)
+                : null,
+              Boolean(builtLine?.is_combo_item),
+              builtLine?.combo_name ?? null,
+            );
+          } else {
+            valuePlaceholders.push(
+              `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6}, $${offset + 7}, $${offset + 8}, $${offset + 9}, $${offset + 10}, $${offset + 11}, $${offset + 12}, 'ACTIVE', $${offset + 13}, $${offset + 14})`,
+            );
+            itemParams.push(
+              targetOrgId,
+              orderId,
+              line.menu_item_id,
+              line.name_snapshot,
+              line.unit_price_paise,
+              line.quantity,
+              line.line_total_paise,
+              JSON.stringify(line.modifiers),
+              lineNotes,
+              targetTableId,
+              courseSeq,
+              prepMins,
+              lineDinerId,
+              lineDinerLabel,
+            );
+          }
         }
 
         await db.query(
-          `INSERT INTO order_items (org_id, order_id, menu_item_id, name_snapshot,
-                                    unit_price_paise, quantity, line_total_paise, modifiers, notes, target_table_id,
-                                    course_sequence, prep_time_minutes, hold_status, diner_id, diner_label)
-           VALUES ${valuePlaceholders.join(', ')}`,
+          needsExtendedItemColumns
+            ? `INSERT INTO order_items (org_id, order_id, menu_item_id, name_snapshot,
+                                      unit_price_paise, quantity, line_total_paise, modifiers, notes, target_table_id,
+                                      course_sequence, prep_time_minutes, hold_status, diner_id, diner_label,
+                                      diner_profile_id, combo_selections, is_combo_item, combo_name)
+               VALUES ${valuePlaceholders.join(', ')}`
+            : `INSERT INTO order_items (org_id, order_id, menu_item_id, name_snapshot,
+                                      unit_price_paise, quantity, line_total_paise, modifiers, notes, target_table_id,
+                                      course_sequence, prep_time_minutes, hold_status, diner_id, diner_label)
+               VALUES ${valuePlaceholders.join(', ')}`,
           itemParams,
         );
       }
@@ -1532,26 +1647,43 @@ export class OrdersService {
     }
   }
 
+  private async _resolveVerifiedDinerProfileIds(
+    db: PoolClient,
+    orgId: string,
+    customerId: string,
+    requestedIds: string[],
+  ): Promise<Set<string>> {
+    if (!customerId || requestedIds.length === 0) return new Set();
+    await db.query(`SELECT set_config('app.customer_id', $1, true)`, [customerId]);
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT id FROM diner_profiles WHERE org_id = $1 AND customer_id = $2 AND id = ANY($3)`,
+      [orgId, customerId, requestedIds],
+    );
+    return new Set(rows.map((r) => r.id));
+  }
+
   /**
    * Build PriceLineInput from the DTO items by fetching server-side prices from DB.
    * Prices and availability are NEVER taken from the client.
    * Validates active flags, outlet ownership, scheduled availability, modifier availability,
-   * and modifier-group ownership.
+   * modifier-group ownership, and composed combo component pricing rules.
    * Reference: AGENTS §2 rule 2
    */
   private async buildPricingInput(
     orgId: string,
     outletId: string,
-    items: Array<{ menu_item_id: string; quantity: number; modifiers: Array<{ modifier_id: string }>; portion?: 'FULL' | 'HALF'; notes?: string | null }>,
+    items: PlaceOrderInput['items'],
     db: PoolClient,
-  ): Promise<PriceLineInput[]> {
+  ): Promise<BuiltPriceLineInput[]> {
     const itemIds = [...new Set(items.map((i) => i.menu_item_id))];
     const { rows: menuItems } = await db.query<{
       id: string; name: string; price_paise: number; is_available: boolean;
       is_active?: boolean; outlet_id?: string | null;
       allow_half_portion?: boolean; half_price_paise?: number | null;
+      is_combo?: boolean; combo_discount_bps?: number | null;
     }>(
-      `SELECT id, name, price_paise, is_available, is_active, outlet_id, allow_half_portion, half_price_paise
+      `SELECT id, name, price_paise, is_available, is_active, outlet_id, allow_half_portion, half_price_paise,
+              is_combo, combo_discount_bps
        FROM menu_items WHERE id = ANY($1) AND org_id = $2`,
       [itemIds, orgId],
     );
@@ -1609,9 +1741,107 @@ export class OrdersService {
       if (item.portion === 'HALF' && !mi.allow_half_portion) {
         throw domainError(ErrorCode.VALIDATION_ERROR, `'${mi.name}' does not offer a half plate option.`, 400);
       }
+      const rawComboSels = item.combo_selections ?? item.comboSelections;
+      if (rawComboSels && rawComboSels.length > 0 && !mi.is_combo) {
+        throw domainError(ErrorCode.VALIDATION_ERROR, `'${mi.name}' is not a combo item.`, 400);
+      }
     }
 
-    const modifierIds = [...new Set(items.flatMap((i) => (i.modifiers ?? []).map((m) => m.modifier_id)))];
+    // Load combo components only if any ordered line is a combo with selections
+    const comboItemIdsWithSelections = [
+      ...new Set(
+        items
+          .filter((it) => (it.combo_selections ?? it.comboSelections)?.length)
+          .map((it) => it.menu_item_id),
+      ),
+    ];
+
+    const comboComponentsByComboId = new Map<string, ComboComponentConfigInput[]>();
+    const comboComponentItemIds = new Set<string>();
+
+    if (comboItemIdsWithSelections.length > 0) {
+      const { rows: compRows } = await db.query<{
+        combo_item_id: string;
+        component_item_id: string;
+        default_quantity: number;
+        is_removable: boolean;
+        allow_extra_quantity: boolean;
+        allow_size_change: boolean;
+        comp_name: string;
+        comp_price_paise: number;
+        comp_is_available: boolean;
+        comp_is_active: boolean;
+        comp_outlet_id: string | null;
+        comp_allow_half_portion: boolean;
+        comp_half_price_paise: number | null;
+      }>(
+        `SELECT mcc.combo_item_id,
+                mcc.component_item_id,
+                mcc.default_quantity,
+                mcc.is_removable,
+                mcc.allow_extra_quantity,
+                mcc.allow_size_change,
+                ci.name AS comp_name,
+                ci.price_paise AS comp_price_paise,
+                ci.is_available AS comp_is_available,
+                ci.is_active AS comp_is_active,
+                ci.outlet_id AS comp_outlet_id,
+                ci.allow_half_portion AS comp_allow_half_portion,
+                ci.half_price_paise AS comp_half_price_paise
+         FROM menu_combo_components mcc
+         JOIN menu_items ci ON ci.id = mcc.component_item_id AND ci.org_id = mcc.org_id
+         WHERE mcc.org_id = $1 AND mcc.combo_item_id = ANY($2)
+         ORDER BY mcc.sort_order ASC, ci.name ASC`,
+        [orgId, comboItemIdsWithSelections],
+      );
+
+      for (const r of compRows) {
+        if (r.comp_is_active === false || !r.comp_is_available) {
+          throw domainError(
+            ErrorCode.ITEM_UNAVAILABLE,
+            `Combo component '${r.comp_name}' is currently unavailable.`,
+            400,
+          );
+        }
+        if (r.comp_outlet_id && r.comp_outlet_id !== outletId) {
+          throw domainError(
+            ErrorCode.ITEM_UNAVAILABLE,
+            `Combo component '${r.comp_name}' is not available at this outlet.`,
+            400,
+          );
+        }
+        comboComponentItemIds.add(r.component_item_id);
+        const arr = comboComponentsByComboId.get(r.combo_item_id) ?? [];
+        arr.push({
+          component_item_id: r.component_item_id,
+          name: r.comp_name,
+          full_price_paise: Number(r.comp_price_paise),
+          allow_half_portion: Boolean(r.comp_allow_half_portion),
+          half_price_paise: r.comp_half_price_paise != null ? Number(r.comp_half_price_paise) : null,
+          default_quantity: Number(r.default_quantity),
+          is_removable: Boolean(r.is_removable),
+          allow_extra_quantity: Boolean(r.allow_extra_quantity),
+          allow_size_change: Boolean(r.allow_size_change),
+        });
+        comboComponentsByComboId.set(r.combo_item_id, arr);
+      }
+    }
+
+    const comboModifierIds = items.flatMap((i) => {
+      const sels = i.combo_selections ?? i.comboSelections ?? [];
+      return sels.flatMap((s) => [
+        ...(s.modifier_ids ?? []),
+        ...(s.plates ?? []).flatMap((p) => p.modifier_ids ?? []),
+      ]);
+    });
+
+    const modifierIds = [
+      ...new Set([
+        ...items.flatMap((i) => (i.modifiers ?? []).map((m) => m.modifier_id)),
+        ...comboModifierIds,
+      ]),
+    ];
+
     const modMap = new Map<string, { group_id: string; price_paise: number; name: string; is_available: boolean }>();
     const itemAllowedGroups = new Map<string, Set<string>>();
     if (modifierIds.length > 0) {
@@ -1624,15 +1854,16 @@ export class OrdersService {
       for (const m of mods) {
         modMap.set(m.id, {
           group_id: m.group_id,
-          price_paise: m.price_paise,
+          price_paise: Number(m.price_paise),
           name: m.name,
           is_available: m.is_available,
         });
       }
 
+      const allItemsNeedingModGroups = [...new Set([...itemIds, ...comboComponentItemIds])];
       const { rows: imgRows } = await db.query<{ item_id: string; group_id: string }>(
         `SELECT item_id, group_id FROM item_modifier_groups WHERE org_id = $1 AND item_id = ANY($2)`,
-        [orgId, itemIds],
+        [orgId, allItemsNeedingModGroups],
       );
       for (const link of imgRows) {
         const set = itemAllowedGroups.get(link.item_id) ?? new Set<string>();
@@ -1641,42 +1872,155 @@ export class OrdersService {
       }
     }
 
-    return items.map((line) => {
-      const mi = menuItemMap.get(line.menu_item_id)!;
-      const allowedGroups = itemAllowedGroups.get(line.menu_item_id);
-      const modPaise = (line.modifiers ?? []).reduce((sum, m) => {
-        const mod = modMap.get(m.modifier_id);
-        if (!mod) throw domainError(ErrorCode.NOT_FOUND, `Modifier ${m.modifier_id} not found.`, 404);
+    const resolveItemModifiers = (targetItemId: string, targetItemName: string, modIds: string[]) => {
+      return modIds.map((modifierId) => {
+        const mod = modMap.get(modifierId);
+        if (!mod) throw domainError(ErrorCode.NOT_FOUND, `Modifier ${modifierId} not found.`, 404);
         if (!mod.is_available) {
           throw domainError(ErrorCode.ITEM_UNAVAILABLE, `Modifier '${mod.name}' is currently unavailable.`, 400);
         }
+        const allowedGroups = itemAllowedGroups.get(targetItemId);
         if (!allowedGroups || !allowedGroups.has(mod.group_id)) {
           throw domainError(
             ErrorCode.VALIDATION_ERROR,
-            `Modifier '${mod.name}' is not allowed for '${mi.name}'.`,
+            `Modifier '${mod.name}' is not allowed for '${targetItemName}'.`,
             400,
           );
         }
-        return sum + mod.price_paise;
-      }, 0);
+        return {
+          modifier_id: modifierId,
+          name: mod.name,
+          price_paise: mod.price_paise,
+        };
+      });
+    };
+
+    return items.map((line) => {
+      const mi = menuItemMap.get(line.menu_item_id)!;
+      const topLevelMods = resolveItemModifiers(
+        line.menu_item_id,
+        mi.name,
+        (line.modifiers ?? []).map((m) => m.modifier_id),
+      );
+      const topModPaise = topLevelMods.reduce((sum, m) => sum + m.price_paise, 0);
+
+      const rawComboSels = line.combo_selections ?? line.comboSelections;
+      if (rawComboSels && rawComboSels.length > 0) {
+        const compConfigs = comboComponentsByComboId.get(line.menu_item_id) ?? [];
+        if (compConfigs.length === 0) {
+          throw domainError(
+            ErrorCode.VALIDATION_ERROR,
+            `Combo '${mi.name}' has no configured components in the database.`,
+            400,
+          );
+        }
+        const compConfigMap = new Map(compConfigs.map((c) => [c.component_item_id, c]));
+
+        const normalizedSelections: ComboComponentSelectionInput[] = rawComboSels.map((sel) => {
+          const cfg = compConfigMap.get(sel.component_item_id);
+          if (!cfg) {
+            throw domainError(
+              ErrorCode.VALIDATION_ERROR,
+              `Component ${sel.component_item_id} does not belong to combo '${mi.name}'.`,
+              400,
+            );
+          }
+          const rawPlates = sel.plates
+            ? sel.plates
+            : Array.from({ length: sel.quantity }, () => ({
+                portion: sel.portion ?? ('FULL' as const),
+                modifier_ids: sel.modifier_ids ?? [],
+                notes: undefined,
+                diner_profile_id: null,
+                diner_label: undefined,
+              }));
+
+          const plates = rawPlates.map((p) => ({
+            portion: p.portion ?? ('FULL' as const),
+            modifiers: resolveItemModifiers(cfg.component_item_id, cfg.name, p.modifier_ids ?? []),
+            notes: p.notes ?? null,
+            diner_profile_id: p.diner_profile_id ?? null,
+            diner_label: p.diner_label ?? null,
+          }));
+
+          return {
+            component_item_id: sel.component_item_id,
+            quantity: sel.quantity,
+            plates,
+          };
+        });
+
+        let comboPricing;
+        try {
+          comboPricing = computeComboUnitPricePaise({
+            baseComboPricePaise: Number(mi.price_paise),
+            comboDiscountBps: Number(mi.combo_discount_bps ?? 1000),
+            components: compConfigs,
+            selections: normalizedSelections,
+            comboModifiersPaise: topModPaise,
+          });
+        } catch (err) {
+          if (err instanceof PricingValidationError) {
+            throw domainError(ErrorCode[err.code], err.message, 400);
+          }
+          throw err;
+        }
+
+        const storedSelections = normalizedSelections.map((sel) => {
+          const cfg = compConfigMap.get(sel.component_item_id)!;
+          return {
+            component_item_id: sel.component_item_id,
+            name: cfg.name,
+            quantity: sel.quantity,
+            plates: sel.plates.map((p) => ({
+              portion: p.portion,
+              modifier_ids: p.modifiers.map((m) => m.modifier_id),
+              modifiers: p.modifiers,
+              notes: p.notes ?? null,
+              diner_profile_id: p.diner_profile_id ?? null,
+              diner_label: p.diner_label ?? null,
+            })),
+          };
+        });
+
+        const comboFingerprintParts = normalizedSelections.map((sel) => ({
+          id: sel.component_item_id,
+          q: sel.quantity,
+          u: sel.plates.reduce(
+            (s, p) => s + (p.portion === 'HALF' ? 1 : 2) + p.modifiers.reduce((ms, m) => ms + m.price_paise, 0),
+            0,
+          ),
+        }));
+
+        return {
+          menu_item_id: line.menu_item_id,
+          name_snapshot: mi.name,
+          unit_price_paise: comboPricing.unit_price_paise,
+          quantity: line.quantity,
+          modifiers: topLevelMods,
+          notes: line.notes ?? null,
+          is_combo_item: true,
+          combo_name: mi.name,
+          normalized_combo_selections: storedSelections,
+          combo_fingerprint_parts: comboFingerprintParts,
+        };
+      }
 
       const isHalf = line.portion === 'HALF';
       const basePricePaise = isHalf
-        ? (mi.half_price_paise ?? Math.round((mi.price_paise * 0.62) / 1000) * 1000)
-        : mi.price_paise;
+        ? (mi.half_price_paise ?? Math.round((Number(mi.price_paise) * 0.62) / 1000) * 1000)
+        : Number(mi.price_paise);
       const nameSnapshot = isHalf ? `${mi.name} (Half)` : mi.name;
 
       return {
         menu_item_id: line.menu_item_id,
         name_snapshot: nameSnapshot,
-        unit_price_paise: basePricePaise + modPaise,
+        unit_price_paise: basePricePaise + topModPaise,
         quantity: line.quantity,
-        modifiers: (line.modifiers ?? []).map((m) => ({
-          modifier_id: m.modifier_id,
-          name: modMap.get(m.modifier_id)!.name,
-          price_paise: modMap.get(m.modifier_id)!.price_paise,
-        })),
+        modifiers: topLevelMods,
         notes: line.notes ?? null,
+        is_combo_item: Boolean(mi.is_combo),
+        combo_name: mi.is_combo ? mi.name : null,
       };
     });
   }
