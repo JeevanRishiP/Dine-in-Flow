@@ -8,7 +8,7 @@
     "start": "next start -p 3004",
     "typecheck": "tsc --noEmit",
     "lint": "node ../../packages/config/scripts/lint-workspace.mjs --package .",
-    "test": "node --test app/lib/auth-client.test.ts store/useStaffStore.test.ts components/staff/shared/StaffSidebar.test.ts components/staff/kds/KdsKanbanBoard.test.ts components/staff/floor/floor-utils.test.ts components/staff/pos/pos-utils.test.ts"
+    "test": "node --test app/lib/auth-client.test.ts app/components/menu-catalog-utils.test.ts store/useStaffStore.test.ts components/staff/shared/StaffSidebar.test.ts components/staff/kds/KdsKanbanBoard.test.ts components/staff/floor/floor-utils.test.ts components/staff/pos/pos-utils.test.ts"
   },
   "dependencies": {
     "@dineflow/contracts": "workspace:*",
