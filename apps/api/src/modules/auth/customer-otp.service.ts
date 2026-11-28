@@ -733,6 +733,109 @@ export class CustomerOtpService {
   }
 
   /**
+   * Fetch saved taste preferences + most recent paid order modifier/combo history
+   * per dish for a verified customer diner profile.
+   */
+  async getProfileCustomizationDefaults(
+    orgId: string,
+    customerId: string,
+    profileId: string,
+  ): Promise<{
+    profileId: string;
+    profilePreferences: Record<string, unknown>;
+    lastOrderModifiersByItem: Record<
+      string,
+      {
+        modifierIds: string[];
+        comboSelections?: unknown;
+        notes?: string | null;
+        orderedAt: string;
+      }
+    >;
+  }> {
+    if (!orgId) {
+      throw domainError(ErrorCode.UNAUTHORIZED, 'Tenant context required.', 401);
+    }
+    if (!customerId) {
+      throw domainError(ErrorCode.UNAUTHORIZED, 'Customer authentication required.', 401);
+    }
+
+    return withTenantContextRaw(orgId, async (client) => {
+      await client.query(`SELECT set_config('app.customer_id', $1, true)`, [customerId]);
+      const profileRes = await client.query<{
+        id: string;
+        preferences: Record<string, unknown> | null;
+      }>(
+        `SELECT id, preferences
+         FROM diner_profiles
+         WHERE org_id = $1 AND id = $2 AND customer_id = $3`,
+        [orgId, profileId, customerId],
+      );
+      const profile = profileRes.rows[0];
+      if (!profile) {
+        throw domainError(ErrorCode.NOT_FOUND, 'Diner profile not found.', 404);
+      }
+
+      const historyRes = await client.query<{
+        menu_item_id: string;
+        modifiers: Array<{ modifier_id?: string }> | null;
+        combo_selections: unknown;
+        notes: string | null;
+        created_at: Date | string;
+      }>(
+        `SELECT DISTINCT ON (oi.menu_item_id)
+                oi.menu_item_id,
+                oi.modifiers,
+                oi.combo_selections,
+                oi.notes,
+                oi.created_at
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id AND o.org_id = oi.org_id
+         WHERE oi.org_id = $1
+           AND oi.diner_profile_id = $2
+           AND o.customer_id = $3
+           AND (o.payment_status = 'PAID' OR o.payment_method = 'CASH_APPROVED')
+           AND o.status NOT IN ('CANCELLED', 'AWAITING_PAYMENT', 'PAYMENT_FAILED', 'PAYMENT_CANCELLED', 'PAYMENT_EXPIRED')
+         ORDER BY oi.menu_item_id, oi.created_at DESC`,
+        [orgId, profileId, customerId],
+      );
+
+      const lastOrderModifiersByItem: Record<
+        string,
+        {
+          modifierIds: string[];
+          comboSelections?: unknown;
+          notes?: string | null;
+          orderedAt: string;
+        }
+      > = {};
+
+      for (const row of historyRes.rows) {
+        const modifierIds = Array.isArray(row.modifiers)
+          ? row.modifiers
+              .map((m) => (typeof m?.modifier_id === 'string' ? m.modifier_id : null))
+              .filter((id): id is string => Boolean(id))
+          : [];
+        lastOrderModifiersByItem[row.menu_item_id] = {
+          modifierIds,
+          ...(row.combo_selections ? { comboSelections: row.combo_selections } : {}),
+          ...(row.notes !== null && row.notes !== undefined ? { notes: row.notes } : {}),
+          orderedAt: new Date(row.created_at).toISOString(),
+        };
+      }
+
+      return {
+        profileId: profile.id,
+        profilePreferences:
+          profile.preferences && typeof profile.preferences === 'object'
+            ? profile.preferences
+            : {},
+        lastOrderModifiersByItem,
+      };
+    });
+  }
+
+  /**
    * Rotate customer refresh token with atomic claim + reuse detection.
    */
   async refreshTokens(
