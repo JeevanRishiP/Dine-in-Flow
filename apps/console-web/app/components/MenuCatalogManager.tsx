@@ -1,8 +1,20 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { PREFERENCE_TAXONOMY } from '@dineflow/contracts';
 import { consoleAuthFetch } from '../lib/auth-client';
 import { formatPaise } from '../lib/restaurant-db';
+import {
+  type ComboComponentDraft,
+  type DraftNewModifierGroup,
+  computeComboDiscountedTotalPaise,
+  getPreferenceLabel,
+  getPreferenceValueLabel,
+  getPreferenceValuesForKey,
+  isComboCategoryName,
+  paiseToRupeesInput,
+  rupeesInputToPaise,
+} from './menu-catalog-utils';
 
 export interface ApiCategory {
   id: string;
@@ -20,6 +32,8 @@ export interface ApiModifierOption {
   is_default: boolean;
   is_available: boolean;
   sort_order: number;
+  preference_value?: string | null;
+  preferenceValue?: string | null;
 }
 
 export interface ApiModifierGroup {
@@ -32,7 +46,29 @@ export interface ApiModifierGroup {
   max_select: number;
   sort_order: number;
   is_active: boolean;
+  preference_key?: string | null;
+  preferenceKey?: string | null;
   options?: ApiModifierOption[];
+  modifiers?: ApiModifierOption[];
+}
+
+export interface ApiComboComponent {
+  id: string;
+  comboItemId: string;
+  componentItemId: string;
+  outletId?: string | null;
+  defaultQuantity: number;
+  isRemovable: boolean;
+  allowExtraQuantity: boolean;
+  allowSizeChange: boolean;
+  sortOrder: number;
+  menuItem?: {
+    id: string;
+    name: string;
+    pricePaise: number;
+    dietaryType?: 'VEG' | 'NON_VEG' | 'EGG' | 'VEGAN';
+    vegType?: 'VEG' | 'NON_VEG' | 'EGG' | 'VEGAN';
+  };
 }
 
 export interface ApiMenuItem {
@@ -53,6 +89,11 @@ export interface ApiMenuItem {
   allow_half_portion?: boolean;
   half_price_paise?: number | null;
   image_url?: string | null;
+  is_combo?: boolean;
+  isCombo?: boolean;
+  combo_discount_bps?: number;
+  comboDiscountBps?: number;
+  comboComponents?: ApiComboComponent[];
   modifier_groups?: ApiModifierGroup[];
 }
 
@@ -102,9 +143,6 @@ export default function MenuCatalogManager({
   outletName,
   onToast,
 }: MenuCatalogManagerProps) {
-  // Top-level tab switcher: Dishes vs Customizations
-  const [activeCatalogTab, setActiveCatalogTab] = useState<'DISHES' | 'CUSTOMIZATIONS'>('DISHES');
-
   const [categories, setCategories] = useState<ApiCategory[]>([]);
   const [items, setItems] = useState<ApiMenuItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -112,23 +150,37 @@ export default function MenuCatalogManager({
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
 
-  // Modifier Groups & Customizations state
+  // Modifier Groups & Customizations catalog state (used strictly inside Dish Modal)
   const [allModifierGroups, setAllModifierGroups] = useState<ApiModifierGroup[]>([]);
-  const [loadingModifiers, setLoadingModifiers] = useState(false);
 
-  // Group Create/Edit Modal state
-  const [showGroupModal, setShowGroupModal] = useState(false);
-  const [editingGroup, setEditingGroup] = useState<ApiModifierGroup | null>(null);
-  const [groupName, setGroupName] = useState('');
-  const [groupSelectionType, setGroupSelectionType] = useState<'SINGLE' | 'MULTI'>('SINGLE');
-  const [groupIsRequired, setGroupIsRequired] = useState(false);
-  const [groupMinSelect, setGroupMinSelect] = useState('0');
-  const [groupMaxSelect, setGroupMaxSelect] = useState('1');
-  const [groupModalError, setGroupModalError] = useState('');
-  const [groupSaving, setGroupSaving] = useState(false);
+  // Inline Option creation state (group_id -> { name, priceRupees, preferenceValue })
+  const [newOptionData, setNewOptionData] = useState<
+    Record<string, { name: string; priceRupees: string; preferenceValue: string }>
+  >({});
 
-  // New Option creation inline state (group_id -> { name, priceRupees })
-  const [newOptionData, setNewOptionData] = useState<Record<string, { name: string; priceRupees: string }>>({});
+  // Inline Group creation state inside Dish Modal
+  const [showInlineNewGroupForm, setShowInlineNewGroupForm] = useState(false);
+  const [inlineGroupName, setInlineGroupName] = useState('');
+  const [inlineGroupSelectionType, setInlineGroupSelectionType] = useState<'SINGLE' | 'MULTI'>('SINGLE');
+  const [inlineGroupIsRequired, setInlineGroupIsRequired] = useState(false);
+  const [inlineGroupMinSelect, setInlineGroupMinSelect] = useState('0');
+  const [inlineGroupMaxSelect, setInlineGroupMaxSelect] = useState('1');
+  const [inlineGroupPreferenceKey, setInlineGroupPreferenceKey] = useState('');
+  const [inlineGroupSaving, setInlineGroupSaving] = useState(false);
+
+  // New-dish draft customizations (attached/created immediately after dish POST succeeds)
+  const [draftAttachedGroupIds, setDraftAttachedGroupIds] = useState<string[]>([]);
+  const [draftNewGroups, setDraftNewGroups] = useState<DraftNewModifierGroup[]>([]);
+  const [draftOptionInputs, setDraftOptionInputs] = useState<
+    Record<string, { name: string; priceRupees: string; preferenceValue: string }>
+  >({});
+
+  // Combo Builder state inside Dish Modal
+  const [itemIsCombo, setItemIsCombo] = useState(false);
+  const [itemComboDiscountPct, setItemComboDiscountPct] = useState('10');
+  const [draftComboComponents, setDraftComboComponents] = useState<ComboComponentDraft[]>([]);
+  const [selectedComboComponentItemId, setSelectedComboComponentItemId] = useState('');
+  const [selectedComboComponentQty, setSelectedComboComponentQty] = useState('1');
 
   // Item Modal state
   const [showItemModal, setShowItemModal] = useState(false);
@@ -191,7 +243,6 @@ export default function MenuCatalogManager({
   }, [outletId]);
 
   const fetchModifierGroups = useCallback(async () => {
-    setLoadingModifiers(true);
     try {
       const qs = outletId ? `?outlet_id=${encodeURIComponent(outletId)}` : '';
       const res = await consoleAuthFetch(`/api/v1/console/menu/modifier-groups${qs}`);
@@ -201,8 +252,6 @@ export default function MenuCatalogManager({
       }
     } catch {
       console.warn('Failed to load modifier groups');
-    } finally {
-      setLoadingModifiers(false);
     }
   }, [outletId]);
 
@@ -211,11 +260,24 @@ export default function MenuCatalogManager({
     void fetchModifierGroups();
   }, [fetchCatalog, fetchModifierGroups]);
 
+  const resetInlineGroupForm = () => {
+    setInlineGroupName('');
+    setInlineGroupSelectionType('SINGLE');
+    setInlineGroupIsRequired(false);
+    setInlineGroupMinSelect('0');
+    setInlineGroupMaxSelect('1');
+    setInlineGroupPreferenceKey('');
+    setShowInlineNewGroupForm(false);
+  };
+
   const openCreateItemModal = () => {
+    const initialCatId =
+      (selectedCategoryId !== 'ALL' ? selectedCategoryId : categories[0]?.id) || '';
+    const initialCat = categories.find((c) => c.id === initialCatId);
+    const defaultCombo = isComboCategoryName(initialCat?.name);
+
     setEditingItem(null);
-    setItemCategoryId(
-      (selectedCategoryId !== 'ALL' ? selectedCategoryId : categories[0]?.id) || '',
-    );
+    setItemCategoryId(initialCatId);
     setItemName('');
     setItemDescription('');
     setItemPriceRupees('250');
@@ -227,6 +289,16 @@ export default function MenuCatalogManager({
     setItemCalories('');
     setItemAllergens('');
     setItemIsAvailable(true);
+    setItemIsCombo(defaultCombo);
+    setItemComboDiscountPct('10');
+    setDraftComboComponents([]);
+    setSelectedComboComponentItemId('');
+    setSelectedComboComponentQty('1');
+    setDraftAttachedGroupIds([]);
+    setDraftNewGroups([]);
+    setDraftOptionInputs({});
+    setNewOptionData({});
+    resetInlineGroupForm();
     setItemImageUrl('');
     setPendingPhotoDataUrl(null);
     setClearPhotoOnSave(false);
@@ -236,6 +308,14 @@ export default function MenuCatalogManager({
   };
 
   const openEditItemModal = (item: ApiMenuItem) => {
+    const cat = categories.find((c) => c.id === item.category_id);
+    const resolvedIsCombo =
+      Boolean(item.is_combo) ||
+      Boolean(item.isCombo) ||
+      (item.comboComponents?.length ?? 0) > 0 ||
+      isComboCategoryName(cat?.name);
+    const bps = Number(item.combo_discount_bps ?? item.comboDiscountBps ?? 1000);
+
     setEditingItem(item);
     setItemCategoryId(item.category_id);
     setItemName(item.name);
@@ -251,6 +331,25 @@ export default function MenuCatalogManager({
     setItemCalories(item.calories != null ? String(item.calories) : '');
     setItemAllergens((item.allergens || []).join(', '));
     setItemIsAvailable(item.is_available !== false);
+    setItemIsCombo(resolvedIsCombo);
+    setItemComboDiscountPct(String(Math.round(bps / 100)));
+    setDraftComboComponents(
+      (item.comboComponents || []).map((c, idx) => ({
+        component_item_id: c.componentItemId,
+        default_quantity: c.defaultQuantity,
+        is_removable: c.isRemovable,
+        allow_extra_quantity: c.allowExtraQuantity,
+        allow_size_change: c.allowSizeChange,
+        sort_order: c.sortOrder ?? idx,
+      })),
+    );
+    setSelectedComboComponentItemId('');
+    setSelectedComboComponentQty('1');
+    setDraftAttachedGroupIds([]);
+    setDraftNewGroups([]);
+    setDraftOptionInputs({});
+    setNewOptionData({});
+    resetInlineGroupForm();
     setItemImageUrl(item.image_url || '');
     setPendingPhotoDataUrl(null);
     setClearPhotoOnSave(false);
@@ -293,6 +392,12 @@ export default function MenuCatalogManager({
       return;
     }
 
+    const comboPctNum = Number.parseFloat(itemComboDiscountPct || '10');
+    const comboDiscountBps = Math.max(
+      0,
+      Math.min(10000, Math.round((Number.isFinite(comboPctNum) ? comboPctNum : 10) * 100)),
+    );
+
     const allergensList = itemAllergens
       .split(',')
       .map((a) => a.trim().toUpperCase())
@@ -316,6 +421,8 @@ export default function MenuCatalogManager({
       calories: itemCalories.trim() ? Math.max(0, Number.parseInt(itemCalories, 10) || 0) : null,
       allow_half_portion: itemAllowHalf,
       half_price_paise: halfPricePaise,
+      is_combo: itemIsCombo,
+      combo_discount_bps: comboDiscountBps,
     };
 
     if (!editingItem && outletId) {
@@ -376,7 +483,82 @@ export default function MenuCatalogManager({
         );
       }
 
-      await fetchCatalog();
+      // Persist combo components whenever combo mode is active or cleared on an existing item
+      if (targetItemId && (itemIsCombo || Boolean(editingItem?.is_combo) || (editingItem?.comboComponents?.length ?? 0) > 0)) {
+        const comboRes = await consoleAuthFetch(
+          `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/combo-components`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(outletId ? { outlet_id: outletId } : {}),
+              components: itemIsCombo
+                ? draftComboComponents.map((c, idx) => ({ ...c, sort_order: idx }))
+                : [],
+            }),
+          },
+        );
+        if (!comboRes.ok) {
+          const errBody = (await comboRes.json().catch(() => null)) as { detail?: string; message?: string } | null;
+          setModalError(errBody?.detail || errBody?.message || 'Dish saved, but combo components failed to update.');
+          await fetchCatalog();
+          setSaving(false);
+          return;
+        }
+      }
+
+      // For brand-new dishes, attach any queued existing groups and create queued inline groups + options
+      if (!editingItem && targetItemId) {
+        for (const groupId of draftAttachedGroupIds) {
+          await consoleAuthFetch(
+            `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
+            { method: 'POST' },
+          );
+        }
+        for (let gIdx = 0; gIdx < draftNewGroups.length; gIdx++) {
+          const draftGroup = draftNewGroups[gIdx]!;
+          const gRes = await consoleAuthFetch('/api/v1/console/menu/modifier-groups', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(outletId ? { outlet_id: outletId } : {}),
+              name: draftGroup.name.trim(),
+              selection_type: draftGroup.selection_type,
+              is_required: draftGroup.is_required,
+              min_select: draftGroup.min_select,
+              max_select: draftGroup.selection_type === 'SINGLE' ? 1 : draftGroup.max_select,
+              sort_order: gIdx,
+              is_active: true,
+              preference_key: draftGroup.preference_key || null,
+            }),
+          });
+          if (gRes.ok) {
+            const createdGroup = (await gRes.json()) as { id: string };
+            for (let oIdx = 0; oIdx < draftGroup.options.length; oIdx++) {
+              const opt = draftGroup.options[oIdx]!;
+              await consoleAuthFetch('/api/v1/console/menu/modifiers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  group_id: createdGroup.id,
+                  name: opt.name.trim(),
+                  price_paise: opt.price_paise,
+                  is_default: opt.is_default,
+                  is_available: opt.is_available,
+                  sort_order: oIdx,
+                  preference_value: opt.preference_value || null,
+                }),
+              });
+            }
+            await consoleAuthFetch(
+              `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/modifier-groups/${encodeURIComponent(createdGroup.id)}`,
+              { method: 'POST' },
+            );
+          }
+        }
+      }
+
+      await Promise.all([fetchCatalog(), fetchModifierGroups()]);
       setShowItemModal(false);
       notify(`✅ ${editingItem ? 'Updated' : 'Added'} dish: ${itemName.trim()}`);
     } catch {
@@ -468,114 +650,160 @@ export default function MenuCatalogManager({
     }
   };
 
-  // ─── Customization / Modifier Handlers ─────────────────────────────────────────
+  // ─── Inline Customization / Modifier & Combo Handlers ──────────────────────────
 
-  const openCreateGroupModal = () => {
-    setEditingGroup(null);
-    setGroupName('');
-    setGroupSelectionType('SINGLE');
-    setGroupIsRequired(false);
-    setGroupMinSelect('0');
-    setGroupMaxSelect('1');
-    setGroupModalError('');
-    setShowGroupModal(true);
+  const refreshEditingItemFromServer = async (itemId: string) => {
+    const qs = outletId ? `?outlet_id=${encodeURIComponent(outletId)}` : '';
+    const itemRes = await consoleAuthFetch(`/api/v1/console/menu/items${qs}`);
+    if (itemRes.ok) {
+      const all = (await itemRes.json()) as ApiMenuItem[];
+      setItems(Array.isArray(all) ? all : []);
+      const current = all.find((i) => i.id === itemId);
+      if (current) setEditingItem(current);
+    }
   };
 
-  const openEditGroupModal = (group: ApiModifierGroup) => {
-    setEditingGroup(group);
-    setGroupName(group.name);
-    setGroupSelectionType(group.selection_type === 'SINGLE' ? 'SINGLE' : 'MULTI');
-    setGroupIsRequired(group.is_required);
-    setGroupMinSelect(String(group.min_select ?? 0));
-    setGroupMaxSelect(String(group.max_select ?? 1));
-    setGroupModalError('');
-    setShowGroupModal(true);
-  };
-
-  const handleSaveGroup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setGroupModalError('');
-    if (!groupName.trim()) {
-      setGroupModalError('Group name is required.');
+  const handleCreateInlineGroup = async () => {
+    setModalError('');
+    if (!inlineGroupName.trim()) {
+      setModalError('Customization group name is required.');
       return;
     }
-    const min = Number.parseInt(groupMinSelect || '0', 10) || 0;
-    const max = Number.parseInt(groupMaxSelect || '1', 10) || 1;
+    const min = Math.max(0, Number.parseInt(inlineGroupMinSelect || '0', 10) || 0);
+    const max =
+      inlineGroupSelectionType === 'SINGLE'
+        ? 1
+        : Math.max(1, Number.parseInt(inlineGroupMaxSelect || '1', 10) || 1);
     if (max < min) {
-      setGroupModalError('Maximum select must be greater than or equal to minimum select.');
+      setModalError('Maximum select must be greater than or equal to minimum select.');
       return;
     }
 
-    setGroupSaving(true);
+    if (!editingItem) {
+      const tempId = `draft-group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setDraftNewGroups((prev) => [
+        ...prev,
+        {
+          tempId,
+          name: inlineGroupName.trim(),
+          selection_type: inlineGroupSelectionType,
+          is_required: inlineGroupIsRequired,
+          min_select: min,
+          max_select: max,
+          preference_key: inlineGroupPreferenceKey || null,
+          options: [],
+        },
+      ]);
+      resetInlineGroupForm();
+      notify(`✅ Prepared inline customization group: ${inlineGroupName.trim()}`);
+      return;
+    }
+
+    setInlineGroupSaving(true);
     try {
       const payload: Record<string, unknown> = {
-        name: groupName.trim(),
-        selection_type: groupSelectionType,
-        is_required: groupIsRequired,
+        name: inlineGroupName.trim(),
+        selection_type: inlineGroupSelectionType,
+        is_required: inlineGroupIsRequired,
         min_select: min,
         max_select: max,
-        sort_order: 0,
+        sort_order: editingItem.modifier_groups?.length ?? 0,
         is_active: true,
+        preference_key: inlineGroupPreferenceKey || null,
       };
       if (outletId) payload['outlet_id'] = outletId;
 
-      const endpoint = editingGroup
-        ? `/api/v1/console/menu/modifier-groups/${encodeURIComponent(editingGroup.id)}`
-        : '/api/v1/console/menu/modifier-groups';
-
-      const res = await consoleAuthFetch(endpoint, {
-        method: editingGroup ? 'PATCH' : 'POST',
+      const res = await consoleAuthFetch('/api/v1/console/menu/modifier-groups', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-
       if (!res.ok) {
         const err = (await res.json().catch(() => null)) as { detail?: string; message?: string } | null;
-        setGroupModalError(err?.detail || err?.message || 'Failed to save modifier group.');
-        setGroupSaving(false);
+        setModalError(err?.detail || err?.message || 'Failed to create customization group.');
         return;
       }
-
-      setShowGroupModal(false);
+      const created = (await res.json()) as { id: string };
+      await consoleAuthFetch(
+        `/api/v1/console/menu/items/${encodeURIComponent(editingItem.id)}/modifier-groups/${encodeURIComponent(created.id)}`,
+        { method: 'POST' },
+      );
       await fetchModifierGroups();
-      await fetchCatalog();
-      notify(`✅ ${editingGroup ? 'Updated' : 'Created'} customization group: ${groupName.trim()}`);
+      await refreshEditingItemFromServer(editingItem.id);
+      resetInlineGroupForm();
+      notify(`✅ Created and attached customization group: ${inlineGroupName.trim()}`);
     } catch {
-      setGroupModalError('Network error while saving customization group.');
+      setModalError('Network error while creating customization group.');
     } finally {
-      setGroupSaving(false);
+      setInlineGroupSaving(false);
     }
   };
 
-  const handleDeleteGroup = async (group: ApiModifierGroup) => {
-    if (!confirm(`Delete customization group "${group.name}"? This removes it from all dishes.`)) return;
-    const res = await consoleAuthFetch(`/api/v1/console/menu/modifier-groups/${encodeURIComponent(group.id)}`, {
-      method: 'DELETE',
-    });
+  const handleUpdateGroupInline = async (
+    groupId: string,
+    updates: Partial<{
+      name: string;
+      selection_type: 'SINGLE' | 'MULTI';
+      is_required: boolean;
+      min_select: number;
+      max_select: number;
+      preference_key: string | null;
+    }>,
+  ) => {
+    const res = await consoleAuthFetch(
+      `/api/v1/console/menu/modifier-groups/${encodeURIComponent(groupId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      },
+    );
     if (res.ok) {
       await fetchModifierGroups();
-      await fetchCatalog();
+      if (editingItem) {
+        await refreshEditingItemFromServer(editingItem.id);
+      }
+      notify('✅ Customization group updated.');
+    } else {
+      notify('⚠️ Failed to update customization group.');
+    }
+  };
+
+  const handleDeleteGroupInline = async (group: ApiModifierGroup) => {
+    if (!confirm(`Delete customization group "${group.name}"? This removes it from all dishes.`)) return;
+    const res = await consoleAuthFetch(
+      `/api/v1/console/menu/modifier-groups/${encodeURIComponent(group.id)}`,
+      { method: 'DELETE' },
+    );
+    if (res.ok) {
+      await fetchModifierGroups();
+      if (editingItem) {
+        await refreshEditingItemFromServer(editingItem.id);
+      } else {
+        setDraftAttachedGroupIds((prev) => prev.filter((id) => id !== group.id));
+      }
       notify(`🗑️ Deleted customization group: ${group.name}`);
     } else {
       notify('⚠️ Could not delete modifier group.');
     }
   };
 
-  const handleAttachGroupToDish = async (itemId: string, groupId: string) => {
+  const handleAttachGroupToDish = async (itemId: string | null, groupId: string) => {
     if (!groupId) return;
+    if (!itemId) {
+      if (!draftAttachedGroupIds.includes(groupId)) {
+        setDraftAttachedGroupIds((prev) => [...prev, groupId]);
+      }
+      setSelectedGroupToAttach('');
+      notify('✅ Queued customization group for new dish.');
+      return;
+    }
     const res = await consoleAuthFetch(
       `/api/v1/console/menu/items/${encodeURIComponent(itemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
       { method: 'POST' },
     );
     if (res.ok) {
-      await fetchCatalog();
-      // Update local editingItem
-      const updatedItemRes = await consoleAuthFetch(`/api/v1/console/menu/items?outlet_id=${encodeURIComponent(outletId || '')}`);
-      if (updatedItemRes.ok) {
-        const all = (await updatedItemRes.json()) as ApiMenuItem[];
-        const current = all.find((i) => i.id === itemId);
-        if (current) setEditingItem(current);
-      }
+      await refreshEditingItemFromServer(itemId);
       setSelectedGroupToAttach('');
       notify('✅ Attached customization group to dish.');
     } else {
@@ -583,7 +811,12 @@ export default function MenuCatalogManager({
     }
   };
 
-  const handleDetachGroupFromDish = async (itemId: string, groupId: string) => {
+  const handleDetachGroupFromDish = async (itemId: string | null, groupId: string) => {
+    if (!itemId) {
+      setDraftAttachedGroupIds((prev) => prev.filter((id) => id !== groupId));
+      notify('🗑️ Removed group from new dish.');
+      return;
+    }
     const res = await consoleAuthFetch(
       `/api/v1/console/menu/items/${encodeURIComponent(itemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
       { method: 'DELETE' },
@@ -608,8 +841,7 @@ export default function MenuCatalogManager({
       notify('⚠️ Option name is required.');
       return;
     }
-    const priceNum = Number.parseFloat(data.priceRupees || '0');
-    const pricePaise = Math.max(0, Math.round((Number.isFinite(priceNum) ? priceNum : 0) * 100));
+    const pricePaise = rupeesInputToPaise(data.priceRupees || '0');
 
     const res = await consoleAuthFetch('/api/v1/console/menu/modifiers', {
       method: 'POST',
@@ -621,22 +853,22 @@ export default function MenuCatalogManager({
         is_default: false,
         is_available: true,
         sort_order: 0,
+        preference_value: data.preferenceValue || null,
       }),
     });
 
     if (res.ok) {
-      setNewOptionData((prev) => ({ ...prev, [groupId]: { name: '', priceRupees: '0' } }));
+      setNewOptionData((prev) => ({
+        ...prev,
+        [groupId]: { name: '', priceRupees: '0', preferenceValue: '' },
+      }));
       await fetchModifierGroups();
-      await fetchCatalog();
       if (editingItem) {
-        const itemRes = await consoleAuthFetch(`/api/v1/console/menu/items?outlet_id=${encodeURIComponent(outletId || '')}`);
-        if (itemRes.ok) {
-          const all = (await itemRes.json()) as ApiMenuItem[];
-          const current = all.find((i) => i.id === editingItem.id);
-          if (current) setEditingItem(current);
-        }
+        await refreshEditingItemFromServer(editingItem.id);
+      } else {
+        await fetchCatalog();
       }
-      notify(`✅ Added option: ${data.name.trim()} (₹${priceNum})`);
+      notify(`✅ Added option: ${data.name.trim()} (₹${paiseToRupeesInput(pricePaise)})`);
     } else {
       notify('⚠️ Failed to add option.');
     }
@@ -644,7 +876,13 @@ export default function MenuCatalogManager({
 
   const handleUpdateOption = async (
     optionId: string,
-    updates: Partial<{ name: string; price_paise: number; is_default: boolean; is_available: boolean }>,
+    updates: Partial<{
+      name: string;
+      price_paise: number;
+      is_default: boolean;
+      is_available: boolean;
+      preference_value: string | null;
+    }>,
   ) => {
     const res = await consoleAuthFetch(`/api/v1/console/menu/modifiers/${encodeURIComponent(optionId)}`, {
       method: 'PATCH',
@@ -653,14 +891,10 @@ export default function MenuCatalogManager({
     });
     if (res.ok) {
       await fetchModifierGroups();
-      await fetchCatalog();
       if (editingItem) {
-        const itemRes = await consoleAuthFetch(`/api/v1/console/menu/items?outlet_id=${encodeURIComponent(outletId || '')}`);
-        if (itemRes.ok) {
-          const all = (await itemRes.json()) as ApiMenuItem[];
-          const current = all.find((i) => i.id === editingItem.id);
-          if (current) setEditingItem(current);
-        }
+        await refreshEditingItemFromServer(editingItem.id);
+      } else {
+        await fetchCatalog();
       }
       notify('✅ Customization option updated.');
     } else {
@@ -675,19 +909,71 @@ export default function MenuCatalogManager({
     });
     if (res.ok) {
       await fetchModifierGroups();
-      await fetchCatalog();
       if (editingItem) {
-        const itemRes = await consoleAuthFetch(`/api/v1/console/menu/items?outlet_id=${encodeURIComponent(outletId || '')}`);
-        if (itemRes.ok) {
-          const all = (await itemRes.json()) as ApiMenuItem[];
-          const current = all.find((i) => i.id === editingItem.id);
-          if (current) setEditingItem(current);
-        }
+        await refreshEditingItemFromServer(editingItem.id);
+      } else {
+        await fetchCatalog();
       }
       notify('🗑️ Deleted customization option.');
     } else {
       notify('⚠️ Failed to delete option.');
     }
+  };
+
+  const handleAddDraftGroupOption = (groupTempId: string) => {
+    const input = draftOptionInputs[groupTempId];
+    if (!input || !input.name.trim()) {
+      notify('⚠️ Option name is required.');
+      return;
+    }
+    const optTempId = `draft-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pricePaise = rupeesInputToPaise(input.priceRupees || '0');
+    setDraftNewGroups((prev) =>
+      prev.map((g) =>
+        g.tempId === groupTempId
+          ? {
+              ...g,
+              options: [
+                ...g.options,
+                {
+                  tempId: optTempId,
+                  name: input.name.trim(),
+                  price_paise: pricePaise,
+                  is_default: false,
+                  is_available: true,
+                  preference_value: input.preferenceValue || null,
+                },
+              ],
+            }
+          : g,
+      ),
+    );
+    setDraftOptionInputs((prev) => ({
+      ...prev,
+      [groupTempId]: { name: '', priceRupees: '0', preferenceValue: '' },
+    }));
+  };
+
+  const handleAddComboComponent = () => {
+    if (!selectedComboComponentItemId) return;
+    if (draftComboComponents.some((c) => c.component_item_id === selectedComboComponentItemId)) {
+      notify('⚠️ That dish is already inside this combo.');
+      return;
+    }
+    const qty = Math.max(1, Number.parseInt(selectedComboComponentQty || '1', 10) || 1);
+    setDraftComboComponents((prev) => [
+      ...prev,
+      {
+        component_item_id: selectedComboComponentItemId,
+        default_quantity: qty,
+        is_removable: true,
+        allow_extra_quantity: true,
+        allow_size_change: true,
+        sort_order: prev.length,
+      },
+    ]);
+    setSelectedComboComponentItemId('');
+    setSelectedComboComponentQty('1');
   };
 
   const filteredItems = items.filter((item) => {
@@ -708,75 +994,30 @@ export default function MenuCatalogManager({
       {/* Catalog Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
-          <h2 style={{ fontSize: '1.6rem', fontWeight: 900 }}>Live Menu Catalog &amp; Customizations</h2>
+          <h2 style={{ fontSize: '1.6rem', fontWeight: 900 }}>Live Menu Catalog &amp; Inline Customizations</h2>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-            100% database-driven dishes, food photography, and customizable add-on groups for {outletName || 'this outlet'}
+            100% database-driven dishes, composed combos, food photography, and per-dish customization groups for {outletName || 'this outlet'}
           </p>
         </div>
 
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          {activeCatalogTab === 'DISHES' && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingCategory(null);
-                  setCatName('');
-                  setCatSortOrder(String(categories.length + 1));
-                  setCatError('');
-                  setShowCategoryModal(true);
-                }}
-                className="btn-secondary"
-              >
-                + Category
-              </button>
-              <button type="button" onClick={openCreateItemModal} className="btn-primary">
-                + Add New Dish
-              </button>
-            </>
-          )}
-          {activeCatalogTab === 'CUSTOMIZATIONS' && (
-            <button type="button" onClick={openCreateGroupModal} className="btn-primary">
-              + New Customization Group
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setEditingCategory(null);
+              setCatName('');
+              setCatSortOrder(String(categories.length + 1));
+              setCatError('');
+              setShowCategoryModal(true);
+            }}
+            className="btn-secondary"
+          >
+            + Category
+          </button>
+          <button type="button" onClick={openCreateItemModal} className="btn-primary">
+            + Add New Dish
+          </button>
         </div>
-      </div>
-
-      {/* Primary Sub-Tabs: Dishes vs Customizations */}
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
-        <button
-          type="button"
-          onClick={() => setActiveCatalogTab('DISHES')}
-          style={{
-            padding: '10px 18px',
-            borderRadius: 'var(--radius-sm)',
-            fontWeight: 800,
-            fontSize: '0.88rem',
-            background: activeCatalogTab === 'DISHES' ? 'var(--accent-cyan)' : 'var(--bg-surface)',
-            color: activeCatalogTab === 'DISHES' ? '#000' : 'var(--text-secondary)',
-            border: '1px solid var(--border-light)',
-            cursor: 'pointer',
-          }}
-        >
-          🍽️ Dishes &amp; Categories ({items.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveCatalogTab('CUSTOMIZATIONS')}
-          style={{
-            padding: '10px 18px',
-            borderRadius: 'var(--radius-sm)',
-            fontWeight: 800,
-            fontSize: '0.88rem',
-            background: activeCatalogTab === 'CUSTOMIZATIONS' ? 'var(--accent-cyan)' : 'var(--bg-surface)',
-            color: activeCatalogTab === 'CUSTOMIZATIONS' ? '#000' : 'var(--text-secondary)',
-            border: '1px solid var(--border-light)',
-            cursor: 'pointer',
-          }}
-        >
-          ✨ Customizations &amp; Add-ons ({allModifierGroups.length} Groups)
-        </button>
       </div>
 
       {loadError && (
@@ -796,10 +1037,9 @@ export default function MenuCatalogManager({
       )}
 
       {/* ========================================================
-          TAB 1: DISHES & CATEGORIES VIEW
+          DISHES, COMBOS & CATEGORIES VIEW
           ======================================================== */}
-      {activeCatalogTab === 'DISHES' && (
-        <>
+      <>
           {/* Category Filter Strip */}
           <div style={{ display: 'flex', gap: '8px', marginBottom: '18px', overflowX: 'auto', paddingBottom: '4px' }}>
             <button
@@ -964,8 +1204,25 @@ export default function MenuCatalogManager({
                               )}
                             </div>
                             <div>
-                              <div style={{ fontWeight: 800, color: '#f8fafc', fontSize: '0.94rem' }}>
-                                {item.name}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                <span style={{ fontWeight: 800, color: '#f8fafc', fontSize: '0.94rem' }}>
+                                  {item.name}
+                                </span>
+                                {(item.is_combo || item.isCombo || (item.comboComponents?.length ?? 0) > 0) && (
+                                  <span
+                                    style={{
+                                      background: 'rgba(245, 158, 11, 0.16)',
+                                      color: '#fbbf24',
+                                      border: '1px solid rgba(245, 158, 11, 0.35)',
+                                      borderRadius: '4px',
+                                      padding: '1px 6px',
+                                      fontSize: '0.68rem',
+                                      fontWeight: 800,
+                                    }}
+                                  >
+                                    COMBO ({item.comboComponents?.length ?? 0})
+                                  </span>
+                                )}
                               </div>
                               {item.description_i18n?.['en'] && (
                                 <div style={{ fontSize: '0.78rem', color: '#94a3b8', maxWidth: '320px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -1084,259 +1341,7 @@ export default function MenuCatalogManager({
               </table>
             )}
           </div>
-        </>
-      )}
-
-      {/* ========================================================
-          TAB 2: CUSTOMIZATIONS & MODIFIER GROUPS MANAGER
-          ======================================================== */}
-      {activeCatalogTab === 'CUSTOMIZATIONS' && (
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
-              Manage portion sizes, spice levels, bread choices, and paid add-ons. Changes sync instantly across all dishes and customer apps.
-            </p>
-          </div>
-
-          {loadingModifiers ? (
-            <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text-secondary)' }}>
-              Loading customization groups...
-            </div>
-          ) : allModifierGroups.length === 0 ? (
-            <div style={{ padding: '60px 20px', textAlign: 'center', color: 'var(--text-muted)', background: 'var(--bg-surface)', borderRadius: '12px', border: '1px solid var(--border-light)' }}>
-              <div style={{ fontSize: '2rem', marginBottom: '8px' }}>✨</div>
-              <div style={{ fontWeight: 800, fontSize: '1.1rem', marginBottom: '4px' }}>No Customization Groups Configured</div>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', maxWidth: '400px', margin: '0 auto 16px' }}>
-                Add modifier groups like "Portion Size", "Bread Choice", or "Extra Toppings" and attach them to dishes.
-              </p>
-              <button type="button" onClick={openCreateGroupModal} className="btn-primary">
-                + Create First Customization Group
-              </button>
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              {allModifierGroups.map((group) => {
-                const optInput = newOptionData[group.id] || { name: '', priceRupees: '0' };
-                const linkedItemsCount = items.filter((it) =>
-                  (it.modifier_groups || []).some((g) => g.id === group.id),
-                ).length;
-
-                return (
-                  <div
-                    key={group.id}
-                    style={{
-                      background: 'var(--bg-surface)',
-                      border: '1px solid var(--border-light)',
-                      borderRadius: '12px',
-                      padding: '20px',
-                    }}
-                  >
-                    {/* Group Header */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <h3 style={{ fontSize: '1.15rem', fontWeight: 900, color: '#f8fafc' }}>
-                          {group.name}
-                        </h3>
-                        <span
-                          style={{
-                            background: group.selection_type === 'SINGLE' ? 'rgba(59, 130, 246, 0.15)' : 'rgba(168, 85, 247, 0.15)',
-                            color: group.selection_type === 'SINGLE' ? '#60a5fa' : '#c084fc',
-                            padding: '2px 8px',
-                            borderRadius: '4px',
-                            fontSize: '0.72rem',
-                            fontWeight: 800,
-                          }}
-                        >
-                          {group.selection_type === 'SINGLE' ? 'Single Choice (Radio)' : `Multi Choice (Min ${group.min_select}, Max ${group.max_select})`}
-                        </span>
-                        {group.is_required && (
-                          <span style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#f87171', padding: '2px 8px', borderRadius: '4px', fontSize: '0.72rem', fontWeight: 800 }}>
-                            REQUIRED
-                          </span>
-                        )}
-                        <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                          Linked to {linkedItemsCount} dish{linkedItemsCount === 1 ? '' : 'es'}
-                        </span>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '8px' }}>
-                        <button
-                          type="button"
-                          onClick={() => openEditGroupModal(group)}
-                          className="btn-secondary"
-                          style={{ padding: '4px 10px', fontSize: '0.78rem' }}
-                        >
-                          ✏️ Edit Group
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteGroup(group)}
-                          style={{
-                            background: 'rgba(239, 68, 68, 0.12)',
-                            color: '#f87171',
-                            border: '1px solid rgba(239, 68, 68, 0.25)',
-                            borderRadius: '6px',
-                            padding: '4px 8px',
-                            fontSize: '0.78rem',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          🗑️
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Options Table */}
-                    <div style={{ marginBottom: '14px' }}>
-                      {(group.options || []).length === 0 ? (
-                        <div style={{ fontSize: '0.82rem', color: '#64748b', fontStyle: 'italic', padding: '8px 0' }}>
-                          No options added to this group yet. Add options below.
-                        </div>
-                      ) : (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                          {group.options!.map((opt) => (
-                            <div
-                              key={opt.id}
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                background: 'rgba(255, 255, 255, 0.02)',
-                                border: '1px solid var(--border-light)',
-                                borderRadius: '8px',
-                                padding: '8px 14px',
-                                gap: '12px',
-                              }}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1 }}>
-                                <span style={{ fontWeight: 700, color: '#f8fafc', fontSize: '0.88rem' }}>
-                                  {opt.name}
-                                </span>
-                                {opt.is_default && (
-                                  <span style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#10b981', padding: '1px 6px', borderRadius: '4px', fontSize: '0.68rem', fontWeight: 800 }}>
-                                    DEFAULT
-                                  </span>
-                                )}
-                              </div>
-
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                  <span style={{ color: 'var(--text-secondary)', fontSize: '0.82rem' }}>Price (₹):</span>
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="1"
-                                    defaultValue={(opt.price_paise / 100).toFixed(0)}
-                                    onBlur={(e) => {
-                                      const val = Number.parseFloat(e.target.value || '0');
-                                      const newPaise = Math.max(0, Math.round((Number.isFinite(val) ? val : 0) * 100));
-                                      if (newPaise !== opt.price_paise) {
-                                        void handleUpdateOption(opt.id, { price_paise: newPaise });
-                                      }
-                                    }}
-                                    style={{
-                                      width: '80px',
-                                      padding: '4px 8px',
-                                      borderRadius: '4px',
-                                      background: '#0f172a',
-                                      border: '1px solid var(--border-light)',
-                                      color: '#f8fafc',
-                                      fontWeight: 800,
-                                      fontSize: '0.84rem',
-                                    }}
-                                  />
-                                </div>
-
-                                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', color: '#cbd5e1', cursor: 'pointer' }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={opt.is_available}
-                                    onChange={(e) => handleUpdateOption(opt.id, { is_available: e.target.checked })}
-                                  />
-                                  Available
-                                </label>
-
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteOption(opt.id)}
-                                  style={{
-                                    background: 'none',
-                                    border: 'none',
-                                    color: '#f87171',
-                                    cursor: 'pointer',
-                                    fontSize: '0.9rem',
-                                    padding: '2px 4px',
-                                  }}
-                                  title="Delete Option"
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Add Option Row */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '10px',
-                        background: 'rgba(6, 182, 212, 0.05)',
-                        border: '1px dashed rgba(6, 182, 212, 0.3)',
-                        borderRadius: '8px',
-                        padding: '10px 14px',
-                      }}
-                    >
-                      <input
-                        type="text"
-                        placeholder="New option name (e.g. Extra Cheese, Half, Butter Naan)"
-                        value={optInput.name}
-                        onChange={(e) =>
-                          setNewOptionData((prev) => ({
-                            ...prev,
-                            [group.id]: { ...optInput, name: e.target.value },
-                          }))
-                        }
-                        className="form-input"
-                        style={{ flex: 1, padding: '6px 10px', fontSize: '0.82rem' }}
-                      />
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                        <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>₹</span>
-                        <input
-                          type="number"
-                          placeholder="Price"
-                          min="0"
-                          step="1"
-                          value={optInput.priceRupees}
-                          onChange={(e) =>
-                            setNewOptionData((prev) => ({
-                              ...prev,
-                              [group.id]: { ...optInput, priceRupees: e.target.value },
-                            }))
-                          }
-                          className="form-input"
-                          style={{ width: '80px', padding: '6px 10px', fontSize: '0.82rem' }}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleCreateOption(group.id)}
-                        className="btn-primary"
-                        style={{ padding: '6px 14px', fontSize: '0.82rem' }}
-                      >
-                        + Add Option
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      </>
 
       {/* ========================================================
           EDIT / ADD DISH MODAL (WITH CUSTOMIZATIONS SECTION)
@@ -1431,7 +1436,14 @@ export default function MenuCatalogManager({
                   <select
                     required
                     value={itemCategoryId}
-                    onChange={(e) => setItemCategoryId(e.target.value)}
+                    onChange={(e) => {
+                      const nextCatId = e.target.value;
+                      setItemCategoryId(nextCatId);
+                      const nextCat = categories.find((c) => c.id === nextCatId);
+                      if (isComboCategoryName(nextCat?.name)) {
+                        setItemIsCombo(true);
+                      }
+                    }}
                     className="form-input"
                   >
                     <option value="" disabled>Select Category</option>
@@ -1573,48 +1585,395 @@ export default function MenuCatalogManager({
                 </div>
               </div>
 
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', color: '#cbd5e1', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={itemIsAvailable}
-                  onChange={(e) => setItemIsAvailable(e.target.checked)}
-                />
-                Item Currently Available (uncheck to mark 86 Out of Stock)
-              </label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', color: '#cbd5e1', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={itemIsAvailable}
+                    onChange={(e) => setItemIsAvailable(e.target.checked)}
+                  />
+                  Item Currently Available (uncheck to mark 86 Out of Stock)
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 700, color: '#fbbf24', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={itemIsCombo}
+                    onChange={(e) => setItemIsCombo(e.target.checked)}
+                  />
+                  Composed Combo Bundle
+                </label>
+              </div>
 
               {/* ========================================================
-                  CUSTOMIZATIONS & ADD-ONS (MODIFIERS) SECTION
+                  INLINE COMBO ITEMS BUILDER (WHEN COMBO CATEGORY OR CHECKED)
                   ======================================================== */}
-              {editingItem && (
+              {(itemIsCombo || isComboCategoryName(categories.find((c) => c.id === itemCategoryId)?.name)) && (
                 <div
                   style={{
-                    marginTop: '12px',
-                    padding: '16px',
+                    marginTop: '8px',
+                    padding: '14px',
                     borderRadius: '10px',
-                    background: 'rgba(6, 182, 212, 0.04)',
-                    border: '1.5px solid rgba(6, 182, 212, 0.25)',
+                    background: 'rgba(245, 158, 11, 0.06)',
+                    border: '1.5px solid rgba(245, 158, 11, 0.3)',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
                     <div>
-                      <h4 style={{ fontSize: '0.98rem', fontWeight: 800, color: 'var(--accent-cyan)' }}>
-                        ✨ Customizations &amp; Add-ons for this Dish
+                      <h4 style={{ fontSize: '0.96rem', fontWeight: 800, color: '#fbbf24' }}>
+                        🍱 Combo Items Builder
                       </h4>
-                      <p style={{ color: 'var(--text-secondary)', fontSize: '0.78rem' }}>
-                        Attach modifier groups (e.g. Spice Preference, Accompaniments, Bread Choice)
+                      <p style={{ color: 'var(--text-secondary)', fontSize: '0.76rem' }}>
+                        Compose this combo from live dishes in Postgres. Size/remove/add-on rules preserve server combo pricing math.
                       </p>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <label style={{ fontSize: '0.75rem', color: '#cbd5e1', fontWeight: 700 }}>
+                        Bundle Discount %
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="90"
+                        step="1"
+                        value={itemComboDiscountPct}
+                        onChange={(e) => setItemComboDiscountPct(e.target.value)}
+                        className="form-input"
+                        style={{ width: '68px', padding: '4px 8px', fontSize: '0.8rem' }}
+                      />
                     </div>
                   </div>
 
-                  {/* Attached Groups List */}
-                  {(!editingItem.modifier_groups || editingItem.modifier_groups.length === 0) ? (
-                    <div style={{ padding: '12px', textAlign: 'center', color: '#64748b', fontSize: '0.82rem', background: '#0f172a', borderRadius: '8px', marginBottom: '12px' }}>
-                      No customization groups attached to this dish yet.
+                  {draftComboComponents.length === 0 ? (
+                    <div style={{ padding: '10px', textAlign: 'center', color: '#94a3b8', fontSize: '0.8rem', background: '#0f172a', borderRadius: '8px', marginBottom: '10px' }}>
+                      No dishes linked to this combo yet. Pick existing dishes below.
                     </div>
                   ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '10px' }}>
+                      {draftComboComponents.map((comp, idx) => {
+                        const dish = items.find((i) => i.id === comp.component_item_id);
+                        return (
+                          <div
+                            key={comp.component_item_id}
+                            style={{
+                              background: '#0f172a',
+                              border: '1px solid var(--border-light)',
+                              borderRadius: '8px',
+                              padding: '8px 10px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <span style={{ fontWeight: 800, color: '#f8fafc', fontSize: '0.84rem' }}>
+                                  {dish ? dish.name : comp.component_item_id.slice(0, 8)}
+                                </span>
+                                {dish && (
+                                  <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+                                    {dish.veg_type} · {formatPaise(dish.price_paise)}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDraftComboComponents((prev) =>
+                                    prev.filter((_, i) => i !== idx),
+                                  )
+                                }
+                                style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', fontSize: '0.82rem' }}
+                                title="Remove component"
+                              >
+                                ✕
+                              </button>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontSize: '0.76rem', color: '#cbd5e1' }}>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                Default Qty
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max="20"
+                                  value={comp.default_quantity}
+                                  onChange={(e) => {
+                                    const nextQty = Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1);
+                                    setDraftComboComponents((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, default_quantity: nextQty } : row)),
+                                    );
+                                  }}
+                                  className="form-input"
+                                  style={{ width: '56px', padding: '2px 6px', fontSize: '0.76rem' }}
+                                />
+                              </label>
+
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={comp.is_removable}
+                                  onChange={(e) =>
+                                    setDraftComboComponents((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, is_removable: e.target.checked } : row)),
+                                    )
+                                  }
+                                />
+                                Removable
+                              </label>
+
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={comp.allow_extra_quantity}
+                                  onChange={(e) =>
+                                    setDraftComboComponents((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, allow_extra_quantity: e.target.checked } : row)),
+                                    )
+                                  }
+                                />
+                                Allow Extra Qty
+                              </label>
+
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={comp.allow_size_change}
+                                  onChange={(e) =>
+                                    setDraftComboComponents((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, allow_size_change: e.target.checked } : row)),
+                                    )
+                                  }
+                                />
+                                Allow Size Change
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {draftComboComponents.length > 0 && (() => {
+                    const priced = draftComboComponents.map((comp) => ({
+                      default_quantity: comp.default_quantity,
+                      price_paise: items.find((i) => i.id === comp.component_item_id)?.price_paise ?? 0,
+                    }));
+                    const pctNum = Number.parseFloat(itemComboDiscountPct || '10');
+                    const summary = computeComboDiscountedTotalPaise(
+                      priced,
+                      Math.round((Number.isFinite(pctNum) ? pctNum : 10) * 100),
+                    );
+                    return (
+                      <div style={{ fontSize: '0.76rem', color: '#cbd5e1', marginBottom: '10px', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                        <span>Constituent Sum: {formatPaise(summary.constituentSumPaise)}</span>
+                        <span style={{ color: '#10b981', fontWeight: 700 }}>
+                          Suggested Bundle ({Math.round(Number.isFinite(pctNum) ? pctNum : 10)}% off): {formatPaise(summary.suggestedBundlePaise)}
+                        </span>
+                      </div>
+                    );
+                  })()}
+
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                    <select
+                      value={selectedComboComponentItemId}
+                      onChange={(e) => setSelectedComboComponentItemId(e.target.value)}
+                      className="form-input"
+                      style={{ flex: 1, fontSize: '0.8rem' }}
+                    >
+                      <option value="">-- Add Dish to Combo --</option>
+                      {items
+                        .filter(
+                          (it) =>
+                            it.id !== editingItem?.id &&
+                            !it.is_combo &&
+                            !it.isCombo &&
+                            !draftComboComponents.some((c) => c.component_item_id === it.id),
+                        )
+                        .map((it) => (
+                          <option key={it.id} value={it.id}>
+                            {it.name} ({it.veg_type}, {formatPaise(it.price_paise)})
+                          </option>
+                        ))}
+                    </select>
+                    <input
+                      type="number"
+                      min="1"
+                      max="20"
+                      value={selectedComboComponentQty}
+                      onChange={(e) => setSelectedComboComponentQty(e.target.value)}
+                      className="form-input"
+                      style={{ width: '58px', fontSize: '0.8rem' }}
+                      title="Default quantity"
+                    />
+                    <button
+                      type="button"
+                      disabled={!selectedComboComponentItemId}
+                      onClick={handleAddComboComponent}
+                      className="btn-secondary"
+                      style={{ padding: '7px 12px', fontSize: '0.8rem', whiteSpace: 'nowrap' }}
+                    >
+                      + Add Item
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ========================================================
+                  INLINE CUSTOMIZATIONS & TASTE PROFILE LINKS SECTION
+                  ======================================================== */}
+              <div
+                style={{
+                  marginTop: '8px',
+                  padding: '16px',
+                  borderRadius: '10px',
+                  background: 'rgba(6, 182, 212, 0.04)',
+                  border: '1.5px solid rgba(6, 182, 212, 0.25)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+                  <div>
+                    <h4 style={{ fontSize: '0.98rem', fontWeight: 800, color: 'var(--accent-cyan)' }}>
+                      ✨ Inline Customizations &amp; Profile Links
+                    </h4>
+                    <p style={{ color: 'var(--text-secondary)', fontSize: '0.78rem' }}>
+                      Create, edit, price, and link dish customization groups &amp; options directly to Saved Customer Taste Profiles.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowInlineNewGroupForm((v) => !v)}
+                    className="btn-secondary"
+                    style={{ padding: '5px 10px', fontSize: '0.78rem' }}
+                  >
+                    {showInlineNewGroupForm ? 'Cancel New Group' : '+ New Group'}
+                  </button>
+                </div>
+
+                {/* Inline New Group Creator */}
+                {showInlineNewGroupForm && (
+                  <div
+                    style={{
+                      background: '#0f172a',
+                      border: '1px solid rgba(6, 182, 212, 0.45)',
+                      borderRadius: '8px',
+                      padding: '12px',
+                      marginBottom: '12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                    }}
+                  >
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.74rem' }}>Group Name *</label>
+                        <input
+                          type="text"
+                          value={inlineGroupName}
+                          onChange={(e) => setInlineGroupName(e.target.value)}
+                          placeholder="e.g. Spice Level, Oil Level"
+                          className="form-input"
+                          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
+                        />
+                      </div>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.74rem' }}>Link to Customer Profile Preference</label>
+                        <select
+                          value={inlineGroupPreferenceKey}
+                          onChange={(e) => setInlineGroupPreferenceKey(e.target.value)}
+                          className="form-input"
+                          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
+                        >
+                          <option value="">None (Custom / Dish-Specific)</option>
+                          {PREFERENCE_TAXONOMY.map((pref) => (
+                            <option key={pref.key} value={pref.key}>{pref.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 0.8fr 0.8fr 1fr', gap: '8px', alignItems: 'end' }}>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.74rem' }}>Selection Mode</label>
+                        <select
+                          value={inlineGroupSelectionType}
+                          onChange={(e) => setInlineGroupSelectionType(e.target.value as 'SINGLE' | 'MULTI')}
+                          className="form-input"
+                          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
+                        >
+                          <option value="SINGLE">Single Select</option>
+                          <option value="MULTI">Multi Select</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.74rem' }}>Min</label>
+                        <input
+                          type="number"
+                          min="0"
+                          value={inlineGroupMinSelect}
+                          onChange={(e) => setInlineGroupMinSelect(e.target.value)}
+                          className="form-input"
+                          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
+                        />
+                      </div>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.74rem' }}>Max</label>
+                        <input
+                          type="number"
+                          min="1"
+                          disabled={inlineGroupSelectionType === 'SINGLE'}
+                          value={inlineGroupSelectionType === 'SINGLE' ? '1' : inlineGroupMaxSelect}
+                          onChange={(e) => setInlineGroupMaxSelect(e.target.value)}
+                          className="form-input"
+                          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
+                        />
+                      </div>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', color: '#cbd5e1', cursor: 'pointer', paddingBottom: '6px' }}>
+                        <input
+                          type="checkbox"
+                          checked={inlineGroupIsRequired}
+                          onChange={(e) => setInlineGroupIsRequired(e.target.checked)}
+                        />
+                        Required
+                      </label>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                      <button
+                        type="button"
+                        disabled={inlineGroupSaving}
+                        onClick={handleCreateInlineGroup}
+                        className="btn-primary"
+                        style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                      >
+                        {inlineGroupSaving ? 'Creating...' : '+ Create & Attach Group'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Existing/Attached Groups List */}
+                {(() => {
+                  const activeGroups: ApiModifierGroup[] = editingItem
+                    ? (editingItem.modifier_groups || [])
+                    : allModifierGroups.filter((g) => draftAttachedGroupIds.includes(g.id));
+
+                  if (activeGroups.length === 0 && draftNewGroups.length === 0) {
+                    return (
+                      <div style={{ padding: '12px', textAlign: 'center', color: '#64748b', fontSize: '0.82rem', background: '#0f172a', borderRadius: '8px', marginBottom: '12px' }}>
+                        No customization groups attached to this dish yet.
+                      </div>
+                    );
+                  }
+
+                  return (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '14px' }}>
-                      {editingItem.modifier_groups.map((group) => {
-                        const optInput = newOptionData[group.id] || { name: '', priceRupees: '0' };
+                      {activeGroups.map((group) => {
+                        const optInput = newOptionData[group.id] || { name: '', priceRupees: '0', preferenceValue: '' };
+                        const groupPrefKey = group.preference_key ?? group.preferenceKey ?? '';
+                        const canonicalValues = getPreferenceValuesForKey(groupPrefKey);
+                        const groupOptions = group.options || group.modifiers || [];
+
                         return (
                           <div
                             key={group.id}
@@ -1625,67 +1984,232 @@ export default function MenuCatalogManager({
                               padding: '12px',
                             }}
                           >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                <span style={{ fontWeight: 800, color: '#f8fafc', fontSize: '0.9rem' }}>
-                                  {group.name}
-                                </span>
-                                <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
-                                  ({group.selection_type})
-                                </span>
-                                {group.is_required && (
-                                  <span style={{ fontSize: '0.68rem', color: '#f87171', fontWeight: 800 }}>REQ</span>
-                                )}
+                            {/* Inline Group Metadata Editor */}
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
+                              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <input
+                                    type="text"
+                                    defaultValue={group.name}
+                                    onBlur={(e) => {
+                                      const val = e.target.value.trim();
+                                      if (val && val !== group.name) {
+                                        void handleUpdateGroupInline(group.id, { name: val });
+                                      }
+                                    }}
+                                    className="form-input"
+                                    style={{ fontWeight: 800, fontSize: '0.86rem', padding: '4px 8px', width: '180px' }}
+                                  />
+                                  <select
+                                    value={group.selection_type === 'SINGLE' ? 'SINGLE' : 'MULTI'}
+                                    onChange={(e) =>
+                                      handleUpdateGroupInline(group.id, {
+                                        selection_type: e.target.value as 'SINGLE' | 'MULTI',
+                                        ...(e.target.value === 'SINGLE' ? { max_select: 1 } : {}),
+                                      })
+                                    }
+                                    className="form-input"
+                                    style={{ width: '110px', padding: '4px 6px', fontSize: '0.75rem' }}
+                                  >
+                                    <option value="SINGLE">Single</option>
+                                    <option value="MULTI">Multi</option>
+                                  </select>
+                                  <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.74rem', color: '#cbd5e1', cursor: 'pointer' }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(group.is_required)}
+                                      onChange={(e) => handleUpdateGroupInline(group.id, { is_required: e.target.checked })}
+                                    />
+                                    Req
+                                  </label>
+                                  <label style={{ display: 'flex', alignItems: 'center', gap: '3px', fontSize: '0.72rem', color: '#94a3b8' }}>
+                                    Min
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      defaultValue={group.min_select ?? 0}
+                                      onBlur={(e) => {
+                                        const min = Math.max(0, Number.parseInt(e.target.value || '0', 10) || 0);
+                                        if (min !== group.min_select) {
+                                          void handleUpdateGroupInline(group.id, { min_select: min });
+                                        }
+                                      }}
+                                      className="form-input"
+                                      style={{ width: '48px', padding: '2px 4px', fontSize: '0.72rem' }}
+                                    />
+                                  </label>
+                                  <label style={{ display: 'flex', alignItems: 'center', gap: '3px', fontSize: '0.72rem', color: '#94a3b8' }}>
+                                    Max
+                                    <input
+                                      type="number"
+                                      min="1"
+                                      defaultValue={group.max_select ?? 1}
+                                      disabled={group.selection_type === 'SINGLE'}
+                                      onBlur={(e) => {
+                                        const max = Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1);
+                                        if (max !== group.max_select) {
+                                          void handleUpdateGroupInline(group.id, { max_select: max });
+                                        }
+                                      }}
+                                      className="form-input"
+                                      style={{ width: '48px', padding: '2px 4px', fontSize: '0.72rem' }}
+                                    />
+                                  </label>
+                                </div>
+
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                  <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 700 }}>
+                                    Profile Preference Link:
+                                  </span>
+                                  <select
+                                    value={groupPrefKey}
+                                    onChange={(e) =>
+                                      handleUpdateGroupInline(group.id, {
+                                        preference_key: e.target.value || null,
+                                      })
+                                    }
+                                    className="form-input"
+                                    style={{ width: '220px', padding: '3px 6px', fontSize: '0.75rem' }}
+                                  >
+                                    <option value="">None</option>
+                                    {PREFERENCE_TAXONOMY.map((pref) => (
+                                      <option key={pref.key} value={pref.key}>
+                                        {pref.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {groupPrefKey && (
+                                    <span style={{ fontSize: '0.7rem', color: '#38bdf8', fontWeight: 700 }}>
+                                      Auto-fills {getPreferenceLabel(groupPrefKey)}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => handleDetachGroupFromDish(editingItem.id, group.id)}
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  color: '#f87171',
-                                  fontSize: '0.76rem',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                ✕ Detach
-                              </button>
+
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDetachGroupFromDish(editingItem?.id || null, group.id)}
+                                  style={{ background: 'none', border: 'none', color: '#fbbf24', fontSize: '0.74rem', cursor: 'pointer' }}
+                                >
+                                  Detach
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteGroupInline(group)}
+                                  style={{ background: 'none', border: 'none', color: '#f87171', fontSize: '0.74rem', cursor: 'pointer' }}
+                                  title="Delete group globally"
+                                >
+                                  🗑️
+                                </button>
+                              </div>
                             </div>
 
-                            {/* Options */}
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '8px' }}>
-                              {(group.options || []).map((opt) => (
-                                <div
-                                  key={opt.id}
-                                  style={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                    padding: '4px 8px',
-                                    background: 'rgba(255, 255, 255, 0.02)',
-                                    borderRadius: '4px',
-                                    fontSize: '0.78rem',
-                                  }}
-                                >
-                                  <span style={{ color: '#f8fafc' }}>{opt.name}</span>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                    <span style={{ color: '#10b981', fontWeight: 700 }}>
-                                      {opt.price_paise > 0 ? `+${formatPaise(opt.price_paise)}` : 'Free'}
-                                    </span>
+                            {/* Options List (Name, Editable Price ₹, Default, Available, Preference Value, Delete) */}
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '8px' }}>
+                              {groupOptions.map((opt) => {
+                                const optPrefVal = opt.preference_value ?? opt.preferenceValue ?? '';
+                                return (
+                                  <div
+                                    key={opt.id}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      padding: '6px 8px',
+                                      background: 'rgba(255, 255, 255, 0.03)',
+                                      border: '1px solid rgba(148, 163, 184, 0.15)',
+                                      borderRadius: '6px',
+                                      fontSize: '0.76rem',
+                                      gap: '8px',
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <input
+                                      type="text"
+                                      defaultValue={opt.name}
+                                      onBlur={(e) => {
+                                        const nextName = e.target.value.trim();
+                                        if (nextName && nextName !== opt.name) {
+                                          void handleUpdateOption(opt.id, { name: nextName });
+                                        }
+                                      }}
+                                      className="form-input"
+                                      style={{ flex: 1, minWidth: '120px', padding: '3px 6px', fontSize: '0.76rem' }}
+                                    />
+
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
+                                      <span style={{ color: '#94a3b8' }}>₹</span>
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        defaultValue={paiseToRupeesInput(opt.price_paise)}
+                                        onBlur={(e) => {
+                                          const newPaise = rupeesInputToPaise(e.target.value);
+                                          if (newPaise !== opt.price_paise) {
+                                            void handleUpdateOption(opt.id, { price_paise: newPaise });
+                                          }
+                                        }}
+                                        className="form-input"
+                                        style={{ width: '64px', padding: '3px 6px', fontSize: '0.76rem' }}
+                                      />
+                                    </div>
+
+                                    {groupPrefKey && (
+                                      <select
+                                        value={optPrefVal}
+                                        onChange={(e) =>
+                                          handleUpdateOption(opt.id, {
+                                            preference_value: e.target.value || null,
+                                          })
+                                        }
+                                        className="form-input"
+                                        style={{ width: '140px', padding: '3px 6px', fontSize: '0.74rem' }}
+                                        title={`Canonical ${getPreferenceLabel(groupPrefKey)} value`}
+                                      >
+                                        <option value="">Value: None</option>
+                                        {canonicalValues.map((cv) => (
+                                          <option key={cv.value} value={cv.value}>
+                                            {cv.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
+
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#cbd5e1', cursor: 'pointer' }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(opt.is_default)}
+                                        onChange={(e) => handleUpdateOption(opt.id, { is_default: e.target.checked })}
+                                      />
+                                      Default
+                                    </label>
+
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#cbd5e1', cursor: 'pointer' }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={opt.is_available !== false}
+                                        onChange={(e) => handleUpdateOption(opt.id, { is_available: e.target.checked })}
+                                      />
+                                      Avail
+                                    </label>
+
                                     <button
                                       type="button"
                                       onClick={() => handleDeleteOption(opt.id)}
-                                      style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}
+                                      style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}
+                                      title="Delete option"
                                     >
                                       ✕
                                     </button>
                                   </div>
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
 
                             {/* Add Option Row */}
-                            <div style={{ display: 'flex', gap: '6px' }}>
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                               <input
                                 type="text"
                                 placeholder="New option name"
@@ -1697,12 +2221,13 @@ export default function MenuCatalogManager({
                                   }))
                                 }
                                 className="form-input"
-                                style={{ flex: 1, padding: '4px 8px', fontSize: '0.76rem' }}
+                                style={{ flex: 1, minWidth: '130px', padding: '4px 8px', fontSize: '0.76rem' }}
                               />
                               <input
                                 type="number"
                                 placeholder="₹ Extra"
                                 min="0"
+                                step="1"
                                 value={optInput.priceRupees}
                                 onChange={(e) =>
                                   setNewOptionData((prev) => ({
@@ -1713,50 +2238,210 @@ export default function MenuCatalogManager({
                                 className="form-input"
                                 style={{ width: '70px', padding: '4px 8px', fontSize: '0.76rem' }}
                               />
+                              {groupPrefKey && (
+                                <select
+                                  value={optInput.preferenceValue}
+                                  onChange={(e) =>
+                                    setNewOptionData((prev) => ({
+                                      ...prev,
+                                      [group.id]: { ...optInput, preferenceValue: e.target.value },
+                                    }))
+                                  }
+                                  className="form-input"
+                                  style={{ width: '130px', padding: '4px 6px', fontSize: '0.74rem' }}
+                                >
+                                  <option value="">Value: None</option>
+                                  {canonicalValues.map((cv) => (
+                                    <option key={cv.value} value={cv.value}>
+                                      {cv.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleCreateOption(group.id)}
                                 className="btn-secondary"
                                 style={{ padding: '4px 8px', fontSize: '0.76rem' }}
                               >
-                                + Add
+                                + Add Option
                               </button>
                             </div>
                           </div>
                         );
                       })}
-                    </div>
-                  )}
 
-                  {/* Attach Existing Group Dropdown */}
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                    <select
-                      value={selectedGroupToAttach}
-                      onChange={(e) => setSelectedGroupToAttach(e.target.value)}
-                      className="form-input"
-                      style={{ flex: 1, fontSize: '0.82rem' }}
-                    >
-                      <option value="">-- Attach a Customization Group --</option>
-                      {allModifierGroups
-                        .filter((g) => !(editingItem.modifier_groups || []).some((att) => att.id === g.id))
-                        .map((g) => (
-                          <option key={g.id} value={g.id}>
-                            {g.name} ({g.selection_type}, {g.options?.length || 0} options)
-                          </option>
-                        ))}
-                    </select>
-                    <button
-                      type="button"
-                      disabled={!selectedGroupToAttach}
-                      onClick={() => handleAttachGroupToDish(editingItem.id, selectedGroupToAttach)}
-                      className="btn-primary"
-                      style={{ padding: '8px 12px', fontSize: '0.82rem', whiteSpace: 'nowrap' }}
-                    >
-                      + Attach
-                    </button>
-                  </div>
+                      {/* Queued Draft Groups (for Brand-New Dish Creation) */}
+                      {!editingItem &&
+                        draftNewGroups.map((dg) => {
+                          const dInput = draftOptionInputs[dg.tempId] || { name: '', priceRupees: '0', preferenceValue: '' };
+                          const canonicalValues = getPreferenceValuesForKey(dg.preference_key);
+                          return (
+                            <div
+                              key={dg.tempId}
+                              style={{
+                                background: '#0f172a',
+                                border: '1px dashed rgba(56, 189, 248, 0.4)',
+                                borderRadius: '8px',
+                                padding: '12px',
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <span style={{ fontWeight: 800, color: '#38bdf8', fontSize: '0.86rem' }}>{dg.name}</span>
+                                  <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>({dg.selection_type})</span>
+                                  {dg.preference_key && (
+                                    <span style={{ fontSize: '0.72rem', color: '#10b981' }}>
+                                      Linked: {getPreferenceLabel(dg.preference_key)}
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setDraftNewGroups((prev) => prev.filter((g) => g.tempId !== dg.tempId))}
+                                  style={{ background: 'none', border: 'none', color: '#f87171', fontSize: '0.74rem', cursor: 'pointer' }}
+                                >
+                                  Remove
+                                </button>
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '8px' }}>
+                                {dg.options.map((opt) => (
+                                  <div
+                                    key={opt.tempId}
+                                    style={{
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      alignItems: 'center',
+                                      padding: '4px 8px',
+                                      background: 'rgba(255,255,255,0.03)',
+                                      borderRadius: '4px',
+                                      fontSize: '0.75rem',
+                                      gap: '8px',
+                                    }}
+                                  >
+                                    <span style={{ color: '#f8fafc' }}>
+                                      {opt.name}
+                                      {opt.preference_value && ` · ${getPreferenceValueLabel(dg.preference_key, opt.preference_value)}`}
+                                    </span>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                      <span style={{ color: '#10b981' }}>
+                                        {opt.price_paise > 0 ? `+${formatPaise(opt.price_paise)}` : 'Free'}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setDraftNewGroups((prev) =>
+                                            prev.map((g) =>
+                                              g.tempId === dg.tempId
+                                                ? { ...g, options: g.options.filter((o) => o.tempId !== opt.tempId) }
+                                                : g,
+                                            ),
+                                          )
+                                        }
+                                        style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}
+                                      >
+                                        ✕
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                <input
+                                  type="text"
+                                  placeholder="Option name"
+                                  value={dInput.name}
+                                  onChange={(e) =>
+                                    setDraftOptionInputs((prev) => ({
+                                      ...prev,
+                                      [dg.tempId]: { ...dInput, name: e.target.value },
+                                    }))
+                                  }
+                                  className="form-input"
+                                  style={{ flex: 1, padding: '4px 8px', fontSize: '0.76rem' }}
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  placeholder="₹"
+                                  value={dInput.priceRupees}
+                                  onChange={(e) =>
+                                    setDraftOptionInputs((prev) => ({
+                                      ...prev,
+                                      [dg.tempId]: { ...dInput, priceRupees: e.target.value },
+                                    }))
+                                  }
+                                  className="form-input"
+                                  style={{ width: '68px', padding: '4px 8px', fontSize: '0.76rem' }}
+                                />
+                                {dg.preference_key && (
+                                  <select
+                                    value={dInput.preferenceValue}
+                                    onChange={(e) =>
+                                      setDraftOptionInputs((prev) => ({
+                                        ...prev,
+                                        [dg.tempId]: { ...dInput, preferenceValue: e.target.value },
+                                      }))
+                                    }
+                                    className="form-input"
+                                    style={{ width: '130px', padding: '4px 6px', fontSize: '0.74rem' }}
+                                  >
+                                    <option value="">Value: None</option>
+                                    {canonicalValues.map((cv) => (
+                                      <option key={cv.value} value={cv.value}>{cv.label}</option>
+                                    ))}
+                                  </select>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddDraftGroupOption(dg.tempId)}
+                                  className="btn-secondary"
+                                  style={{ padding: '4px 8px', fontSize: '0.76rem' }}
+                                >
+                                  + Add Option
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  );
+                })()}
+
+                {/* Attach Existing Group Dropdown */}
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <select
+                    value={selectedGroupToAttach}
+                    onChange={(e) => setSelectedGroupToAttach(e.target.value)}
+                    className="form-input"
+                    style={{ flex: 1, fontSize: '0.82rem' }}
+                  >
+                    <option value="">-- Attach Existing Customization Group --</option>
+                    {allModifierGroups
+                      .filter((g) =>
+                        editingItem
+                          ? !(editingItem.modifier_groups || []).some((att) => att.id === g.id)
+                          : !draftAttachedGroupIds.includes(g.id),
+                      )
+                      .map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name} ({g.selection_type}, {g.options?.length || g.modifiers?.length || 0} options{g.preference_key ? ` · ${getPreferenceLabel(g.preference_key)}` : ''})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!selectedGroupToAttach}
+                    onClick={() => handleAttachGroupToDish(editingItem?.id || null, selectedGroupToAttach)}
+                    className="btn-primary"
+                    style={{ padding: '8px 12px', fontSize: '0.82rem', whiteSpace: 'nowrap' }}
+                  >
+                    + Attach
+                  </button>
                 </div>
-              )}
+              </div>
 
               <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
                 <button
@@ -1765,87 +2450,9 @@ export default function MenuCatalogManager({
                   className="btn-primary"
                   style={{ flex: 1, opacity: saving ? 0.7 : 1 }}
                 >
-                  {saving ? 'Saving...' : '💾 Save Dish & Photo'}
+                  {saving ? 'Saving...' : '💾 Save Dish, Customizations & Photo'}
                 </button>
                 <button type="button" onClick={() => setShowItemModal(false)} className="btn-secondary">
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================
-          MODIFIER GROUP MODAL (CREATE / EDIT)
-          ======================================================== */}
-      {showGroupModal && (
-        <div className="modal-overlay" onClick={() => setShowGroupModal(false)}>
-          <div
-            className="modal-content"
-            style={{ maxWidth: '440px', background: '#0f172a', border: '1px solid var(--accent-cyan)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 style={{ fontSize: '1.2rem', fontWeight: 900, marginBottom: '12px' }}>
-              {editingGroup ? '✏️ Edit Customization Group' : '✨ Create Customization Group'}
-            </h3>
-            {groupModalError && (
-              <div style={{ color: '#f87171', fontSize: '0.82rem', marginBottom: '10px' }}>
-                ⚠️ {groupModalError}
-              </div>
-            )}
-            <form onSubmit={handleSaveGroup} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div>
-                <label className="form-label">Group Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={groupName}
-                  onChange={(e) => setGroupName(e.target.value)}
-                  placeholder="e.g. Portion Size, Spice Level, Bread Choice"
-                  className="form-input"
-                />
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                <div>
-                  <label className="form-label">Selection Mode *</label>
-                  <select
-                    value={groupSelectionType}
-                    onChange={(e) => setGroupSelectionType(e.target.value as 'SINGLE' | 'MULTI')}
-                    className="form-input"
-                  >
-                    <option value="SINGLE">Single Choice (Radio)</option>
-                    <option value="MULTI">Multi Choice (Checkboxes)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="form-label">Max Select</label>
-                  <input
-                    type="number"
-                    min="1"
-                    disabled={groupSelectionType === 'SINGLE'}
-                    value={groupSelectionType === 'SINGLE' ? '1' : groupMaxSelect}
-                    onChange={(e) => setGroupMaxSelect(e.target.value)}
-                    className="form-input"
-                  />
-                </div>
-              </div>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', color: '#cbd5e1', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={groupIsRequired}
-                  onChange={(e) => setGroupIsRequired(e.target.checked)}
-                />
-                Mandatory selection required before adding to order
-              </label>
-
-              <div style={{ display: 'flex', gap: '10px', marginTop: '8px' }}>
-                <button type="submit" disabled={groupSaving} className="btn-primary" style={{ flex: 1 }}>
-                  {groupSaving ? 'Saving...' : '💾 Save Group'}
-                </button>
-                <button type="button" onClick={() => setShowGroupModal(false)} className="btn-secondary">
                   Cancel
                 </button>
               </div>
