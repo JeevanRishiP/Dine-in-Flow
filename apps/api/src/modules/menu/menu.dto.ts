@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
+import { PREFERENCE_KEYS } from '@dineflow/contracts';
 
 // ─── Shared ───────────────────────────────────────────────────────────────────
 
@@ -37,6 +38,20 @@ const SafeImageUrl = z
     { message: 'Photo URL must be an https:// URL or an uploaded menu photo path.' },
   );
 
+export const ComboComponentInputSchema = z.object({
+  component_item_id: z.string().uuid(),
+  default_quantity: z.number().int().min(1).max(20).default(1),
+  is_removable: z.boolean().default(true),
+  allow_extra_quantity: z.boolean().default(true),
+  allow_size_change: z.boolean().default(true),
+  sort_order: z.number().int().min(0).default(0),
+}).strict();
+
+export const SetComboComponentsSchema = z.object({
+  outlet_id: z.string().uuid().optional(),
+  components: z.array(ComboComponentInputSchema).max(30),
+}).strict();
+
 export const CreateMenuItemSchema = z.object({
   name: z.string().min(1).max(200),
   name_i18n: I18nField.optional(),
@@ -57,6 +72,9 @@ export const CreateMenuItemSchema = z.object({
   allow_half_portion: z.boolean().default(false),
   half_price_paise: z.number().int().positive().nullable().optional(),
   image_url: SafeImageUrl.nullable().optional(),
+  is_combo: z.boolean().default(false),
+  combo_discount_bps: z.number().int().min(0).max(10000).default(1000),
+  combo_components: z.array(ComboComponentInputSchema).max(30).optional(),
 }).strict();
 
 export const UpdateMenuItemSchema = CreateMenuItemSchema.partial().strict();
@@ -71,10 +89,13 @@ export const StockUpdateSchema = z.object({
 
 export class CreateMenuItemDto extends createZodDto(CreateMenuItemSchema) {}
 export class UpdateMenuItemDto extends createZodDto(UpdateMenuItemSchema) {}
+export class SetComboComponentsDto extends createZodDto(SetComboComponentsSchema) {}
 export class UploadMenuPhotoDto extends createZodDto(UploadMenuPhotoSchema) {}
 export class StockUpdateDto extends createZodDto(StockUpdateSchema) {}
 
 // ─── Modifier Group DTOs ──────────────────────────────────────────────────────
+
+export const PreferenceKeyEnum = z.enum(PREFERENCE_KEYS);
 
 export const CreateModifierGroupSchema = z.object({
   outlet_id: z.string().uuid().optional(),
@@ -88,6 +109,7 @@ export const CreateModifierGroupSchema = z.object({
   is_required: z.boolean().default(false),
   sort_order: z.number().int().min(0).default(0),
   is_active: z.boolean().default(true),
+  preference_key: PreferenceKeyEnum.nullable().optional(),
 }).strict().refine(
   (d) => {
     const min = d.min_select ?? d.min_selections ?? 0;
@@ -109,6 +131,7 @@ export const UpdateModifierGroupSchema = z.object({
   is_required: z.boolean().optional(),
   sort_order: z.number().int().min(0).optional(),
   is_active: z.boolean().optional(),
+  preference_key: PreferenceKeyEnum.nullable().optional(),
 }).strict();
 
 export const CreateModifierSchema = z.object({
@@ -119,6 +142,7 @@ export const CreateModifierSchema = z.object({
   is_default: z.boolean().default(false),
   is_available: z.boolean().default(true),
   sort_order: z.number().int().min(0).default(0),
+  preference_value: z.string().trim().min(1).max(100).nullable().optional(),
 }).strict();
 
 export const UpdateModifierSchema = z.object({
@@ -128,6 +152,7 @@ export const UpdateModifierSchema = z.object({
   is_default: z.boolean().optional(),
   is_available: z.boolean().optional(),
   sort_order: z.number().int().min(0).optional(),
+  preference_value: z.string().trim().min(1).max(100).nullable().optional(),
 }).strict();
 
 export const ModifierGroupQuerySchema = z.object({
