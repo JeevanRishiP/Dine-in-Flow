@@ -372,7 +372,11 @@ export function CartDrawer({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               {cartLines.map((line) => {
                 const modsTotal = line.selectedModifiers.reduce((acc, m) => acc + m.pricePaise, 0);
-                const linePricePaise = (line.item.pricePaise + modsTotal) * line.quantity;
+                const unitPricePaise =
+                  line.comboSelections && typeof line.computedUnitPricePaise === 'number'
+                    ? line.computedUnitPricePaise
+                    : line.item.pricePaise + modsTotal;
+                const linePricePaise = unitPricePaise * line.quantity;
 
                 return (
                   <div
@@ -573,6 +577,74 @@ export function CartDrawer({
                       </div>
                     )}
 
+                    {/* Composed Combo Box Summary */}
+                    {line.comboSelections && line.comboSelections.length > 0 && (
+                      <div
+                        style={{
+                          background: 'rgba(245, 158, 11, 0.06)',
+                          border: '1px solid rgba(245, 158, 11, 0.22)',
+                          padding: '8px 10px',
+                          borderRadius: '8px',
+                          fontSize: '0.73rem',
+                          color: '#e2e8f0',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '4px',
+                        }}
+                      >
+                        <div style={{ fontWeight: 800, color: '#fbbf24', fontSize: '0.72rem' }}>
+                          🍱 Combo Box Contents
+                        </div>
+                        {line.comboSelections.map((comp) => (
+                          <div key={comp.componentItemId} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span
+                                style={{
+                                  fontWeight: 700,
+                                  color: comp.quantity === 0 ? '#94a3b8' : '#f8fafc',
+                                  textDecoration: comp.quantity === 0 ? 'line-through' : 'none',
+                                }}
+                              >
+                                {comp.quantity === 0 ? '0×' : `${comp.quantity}×`} {comp.componentName}
+                              </span>
+                              {comp.quantity === 0 ? (
+                                <span style={{ color: '#f87171', fontSize: '0.68rem', fontWeight: 700 }}>
+                                  Removed
+                                </span>
+                              ) : (
+                                <span style={{ color: '#94a3b8', fontSize: '0.68rem' }}>
+                                  {comp.plates.some((p) => p.portion === 'HALF')
+                                    ? comp.plates.map((p) => p.portion).join('/')
+                                    : comp.quantity > comp.defaultQuantity
+                                    ? `+${comp.quantity - comp.defaultQuantity} extra`
+                                    : 'Included'}
+                                </span>
+                              )}
+                            </div>
+                            {comp.quantity > 0 &&
+                              comp.plates.map((p, idx) => {
+                                const modNames = (p.modifiers || []).map((m) => m.name).join(', ');
+                                if (!modNames && !p.notes && !(comp.quantity > 1 && p.portion === 'HALF')) return null;
+                                return (
+                                  <div key={idx} style={{ color: '#93c5fd', fontSize: '0.69rem', paddingLeft: '10px' }}>
+                                    {comp.quantity > 1 ? `#${idx + 1} (${p.portion}) ` : ''}
+                                    {[modNames, p.notes].filter(Boolean).join(' · ')}
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Saved Profile Link Pill (strictly opt-in) */}
+                    {line.dinerProfileName && (
+                      <div style={{ fontSize: '0.7rem', color: '#38bdf8', fontWeight: 700 }}>
+                        👤 {line.dinerProfileName}
+                        {line.savePreferencesToProfile ? ' · Saving preferences' : ''}
+                      </div>
+                    )}
+
                     {/* Modifiers & Notes Badges */}
                     {(line.spiceLevel || line.notes || line.selectedModifiers.length > 0) && (
                       <div
@@ -587,7 +659,7 @@ export function CartDrawer({
                           gap: '2px',
                         }}
                       >
-                        {line.spiceLevel && <span>🌶️ Spice: {line.spiceLevel}</span>}
+                        {line.spiceLevel && line.spiceLevel !== 'NONE' && <span>🌶️ Spice: {line.spiceLevel}</span>}
                         {line.notes && <span>📝 Note: {line.notes}</span>}
                         {line.selectedModifiers.map((m) => (
                           <span key={m.id} style={{ color: m.pricePaise > 0 ? '#fbbf24' : '#94a3b8' }}>
