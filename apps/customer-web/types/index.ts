@@ -8,6 +8,9 @@ export interface ModifierOption {
   pricePaise: number;
   groupId?: string;
   groupName?: string;
+  isDefault?: boolean;
+  isAvailable?: boolean;
+  preferenceValue?: string | null;
 }
 
 export interface ModifierGroup {
@@ -17,7 +20,30 @@ export interface ModifierGroup {
   minSelections: number;
   maxSelections: number;
   isRequired: boolean;
+  preferenceKey?: string | null;
   modifiers: ModifierOption[];
+}
+
+export interface ComboComponentItem {
+  id: string;
+  comboItemId: string;
+  componentItemId: string;
+  defaultQuantity: number;
+  isRemovable: boolean;
+  allowExtraQuantity: boolean;
+  allowSizeChange: boolean;
+  sortOrder: number;
+  menuItem: {
+    id: string;
+    name: string;
+    pricePaise: number;
+    allowHalfPortion: boolean;
+    halfPricePaise: number | null;
+    dietaryType: 'VEG' | 'NON_VEG' | 'EGG' | 'VEGAN';
+    imageUrl: string | null;
+    isAvailable: boolean;
+    modifierGroups: ModifierGroup[];
+  };
 }
 
 export interface MenuItem {
@@ -26,6 +52,7 @@ export interface MenuItem {
   description: string;
   category: 'Combos' | 'Starters' | 'Main Course' | 'Biryani & Rice' | 'Breads' | 'Desserts' | 'Beverages';
   pricePaise: number;
+  allowHalfPortion?: boolean;
   halfPricePaise?: number;
   dietaryTag: 'VEG' | 'NON_VEG';
   spiceLevel: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
@@ -36,30 +63,16 @@ export interface MenuItem {
   ordersCount: number;
   prepTimeMinutes: number;
   imageUrl: string;
+  isCombo?: boolean;
+  comboDiscountBps?: number;
+  comboComponents?: ComboComponentItem[];
   modifiers?: ModifierOption[];
   modifierGroups?: ModifierGroup[];
 }
 
 export interface DinerPreferences {
-  // Food & Savory
-  spicePreference?: 'MILD' | 'MEDIUM' | 'HOT' | 'EXTRA_SPICY' | 'NONE';
-  onionGarlicPreference?: 'WITH_ONION_GARLIC' | 'NO_ONION_GARLIC';
-  cookingOilPreference?: 'REGULAR_OIL' | 'LESS_OIL_BUTTER';
-  crispinessPreference?: 'REGULAR' | 'EXTRA_CRISPY';
-  biryaniRaitaPreference?: 'REGULAR' | 'EXTRA_RAITA_SALAN';
-  biryaniOnionPreference?: 'REGULAR' | 'EXTRA_FRIED_ONIONS';
-
-  // Hot & Cold Beverages
-  milkPreference?: 'REGULAR_MILK' | 'OAT_MILK' | 'ALMOND_MILK' | 'NO_MILK';
-  sugarPreference?: 'REGULAR_SUGAR' | 'LESS_SUGAR' | 'SUGAR_FREE' | 'JAGGERY' | 'EXTRA_SWEET';
-  hotBeverageTemp?: 'REGULAR_HOT' | 'EXTRA_HOT';
-  coldBeverageIce?: 'REGULAR_ICE' | 'LESS_ICE' | 'NO_ICE';
-  beverageStrength?: 'STRONG_KADAK' | 'MEDIUM_STRENGTH' | 'LIGHT_MILD';
-
-  // Desserts
-  dessertSweetness?: 'REGULAR_SWEET' | 'MILD_SWEET' | 'EXTRA_SWEET';
-  dessertTemp?: 'SERVED_WARM' | 'SERVED_CHILLED' | 'ROOM_TEMP';
-  nutAllergyPreference?: 'REGULAR_NUTS' | 'EXTRA_NUTS' | 'NO_NUTS_ALLERGY';
+  // Canonical PreferenceKey map ({ [preference_key]: string | string[] }) + optional legacy keys
+  [key: string]: string | string[] | undefined;
 }
 
 export interface DinerProfile {
@@ -71,6 +84,33 @@ export interface DinerProfile {
   kitchenInstructions: string[];
   notes?: string;
   preferences?: DinerPreferences;
+}
+
+export interface LastOrderComboSelection {
+  component_item_id: string;
+  quantity: number;
+  portion?: 'FULL' | 'HALF';
+  modifier_ids?: string[];
+  plates?: Array<{
+    portion?: 'FULL' | 'HALF';
+    modifier_ids?: string[];
+    notes?: string | null;
+    diner_profile_id?: string | null;
+    diner_label?: string | null;
+  }>;
+}
+
+export interface LastOrderItemDefaults {
+  modifierIds: string[];
+  comboSelections?: LastOrderComboSelection[];
+  notes?: string | null;
+  orderedAt: string;
+}
+
+export interface ProfileCustomizationDefaults {
+  profileId: string;
+  profilePreferences: Record<string, string | string[]>;
+  lastOrderModifiersByItem: Record<string, LastOrderItemDefaults>;
 }
 
 export interface ComboComponentConfig {
@@ -117,6 +157,28 @@ export interface ComboOffer {
   components: ComboComponentConfig[];
 }
 
+export interface ComboSelectionPlateSummary {
+  portion: 'FULL' | 'HALF';
+  modifierIds: string[];
+  modifiers?: ModifierOption[];
+  notes?: string;
+  dinerProfileId?: string | null;
+  dinerLabel?: string | null;
+  autoFillTier?: 'HISTORY' | 'PROFILE' | 'DEFAULT' | 'NONE';
+  autoFillBadge?: string | null;
+}
+
+export interface ComboCartComponentSelection {
+  componentItemId: string;
+  componentName: string;
+  defaultQuantity: number;
+  quantity: number;
+  isRemovable: boolean;
+  allowExtraQuantity: boolean;
+  allowSizeChange: boolean;
+  plates: ComboSelectionPlateSummary[];
+}
+
 export interface CartLineItem {
   cartLineId: string;
   item: MenuItem;
@@ -128,6 +190,11 @@ export interface CartLineItem {
   selectedModifiers: ModifierOption[];
   targetTableId?: string;
   targetTableNumber?: string;
+  dinerProfileId?: string | null;
+  dinerProfileName?: string | null;
+  savePreferencesToProfile?: boolean;
+  comboSelections?: ComboCartComponentSelection[];
+  computedUnitPricePaise?: number;
 }
 
 export interface AvailableCoupon {
@@ -189,6 +256,8 @@ export interface TableOrderItemRecord {
   hold_status?: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED';
   is_combo_item?: boolean;
   combo_name?: string | null;
+  diner_profile_id?: string | null;
+  combo_selections?: LastOrderComboSelection[] | null;
   modifiers?: TableOrderItemModifier[];
   displayId?: string;
   display_id?: string;
@@ -261,6 +330,17 @@ export interface FlattenedPlateItem {
   isScheduledWait?: boolean;
   isComboItem?: boolean;
   comboName?: string | null;
+  dinerProfileId?: string | null;
+  comboSelections?: Array<{
+    componentItemId: string;
+    componentName: string;
+    quantity: number;
+    plates: Array<{
+      portion: 'FULL' | 'HALF';
+      modifierNames: string[];
+      notes?: string | null;
+    }>;
+  }>;
   orderType?: string;
   scheduledFor?: string | null;
 }
