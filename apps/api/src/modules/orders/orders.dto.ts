@@ -9,6 +9,22 @@ const OrderModifierSchema = z.object({
   // The server derives them from the DB. This prevents price tampering (AGENTS §2 rule 2).
 }).strict();
 
+const ComboSelectionPlateSchema = z.object({
+  portion: z.enum(['FULL', 'HALF']).optional().default('FULL'),
+  modifier_ids: z.array(z.string().uuid()).max(30).default([]),
+  notes: z.string().max(300).optional(),
+  diner_profile_id: z.string().uuid().optional().nullable(),
+  diner_label: z.string().max(100).optional(),
+}).strict();
+
+const ComboComponentSelectionSchema = z.object({
+  component_item_id: z.string().uuid(),
+  quantity: z.number().int().min(0).max(50),
+  portion: z.enum(['FULL', 'HALF']).optional().default('FULL'),
+  modifier_ids: z.array(z.string().uuid()).max(30).default([]),
+  plates: z.array(ComboSelectionPlateSchema).max(50).optional(),
+}).strict();
+
 const OrderLineSchema = z.object({
   menu_item_id: z.string().uuid(),
   quantity: z.number().int().min(1).max(100),
@@ -18,6 +34,9 @@ const OrderLineSchema = z.object({
   target_table_id: z.string().uuid().optional(),
   diner_id: z.string().optional(),
   diner_label: z.string().max(100).optional(),
+  diner_profile_id: z.string().uuid().optional().nullable(),
+  combo_selections: z.array(ComboComponentSelectionSchema).max(30).optional(),
+  comboSelections: z.array(ComboComponentSelectionSchema).max(30).optional(),
 }).strict();
 
 // ─── Quote Order ──────────────────────────────────────────────────────────────
@@ -65,6 +84,9 @@ export const PlaceOrderSchema = z.object({
   reservation_id: z.string().uuid().optional().nullable(),
   diner_id: z.string().optional(),
   diner_label: z.string().max(100).optional(),
+  diner_profile_id: z.string().uuid().optional().nullable(),
+  save_preferences_to_profile: z.boolean().optional(),
+  savePreferencesToProfile: z.boolean().optional(),
 }).strict();
 
 export class PlaceOrderDto extends createZodDto(PlaceOrderSchema) {}
