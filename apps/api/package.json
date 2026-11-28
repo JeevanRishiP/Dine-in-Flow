@@ -13,6 +13,7 @@
     "test:watch": "vitest watch",
     "test:int": "vitest run --config vitest.int.config.ts --reporter=verbose",
     "db:migrate": "tsx src/db/run-migrations.ts",
+    "db:seed:customizations": "tsx src/db/seed-customizations.ts",
     "db:studio": "drizzle-kit studio",
     "seed:pilot": "tsx src/tools/seed-pilot-restaurant.ts"
   },
