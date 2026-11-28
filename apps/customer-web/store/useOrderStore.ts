@@ -5,7 +5,14 @@ import type {
   ModifierOption,
   AvailableCoupon,
   ActiveModalType,
+  ProfileCustomizationDefaults,
 } from '../types';
+import {
+  customerApiFetch,
+  loadCustomerAuth,
+  loadGuestSession,
+  resolveTenantIds,
+} from '../app/lib/guest-session.ts';
 
 // ============================================================================
 // Constants & Minor-Unit (Paise) Helper Functions
@@ -127,6 +134,22 @@ export interface OrderState {
   activeModal: ActiveModalType;
   customizingItem: MenuItem | null;
   setCustomizingItem: (item: MenuItem | null) => void;
+
+  // ── Saved Customer Taste Profile State (Opt-in only when logged in) ──
+  activeProfileId: string | null;
+  activeProfileName: string | null;
+  activeProfileDefaults: ProfileCustomizationDefaults | null;
+  profileDefaultsLoading: boolean;
+  setActiveProfileState: (payload: {
+    profileId: string | null;
+    profileName: string | null;
+    defaults: ProfileCustomizationDefaults | null;
+  }) => void;
+  selectActiveProfile: (
+    profileId: string | null,
+    profileName?: string | null,
+  ) => Promise<ProfileCustomizationDefaults | null>;
+  clearActiveProfile: () => void;
 
   // ── Wishlist State ──
   wishlist: string[];
@@ -257,6 +280,72 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   paymentQrData: null,
   paymentSuccessData: null,
 
+  activeProfileId: null,
+  activeProfileName: null,
+  activeProfileDefaults: null,
+  profileDefaultsLoading: false,
+
+  setActiveProfileState: ({ profileId, profileName, defaults }) =>
+    set({
+      activeProfileId: profileId,
+      activeProfileName: profileName,
+      activeProfileDefaults: defaults,
+      profileDefaultsLoading: false,
+    }),
+
+  clearActiveProfile: () =>
+    set({
+      activeProfileId: null,
+      activeProfileName: null,
+      activeProfileDefaults: null,
+      profileDefaultsLoading: false,
+    }),
+
+  selectActiveProfile: async (profileId, profileName = null) => {
+    const auth = loadCustomerAuth();
+    if (!profileId || !auth?.accessToken) {
+      get().clearActiveProfile();
+      return null;
+    }
+    set({
+      activeProfileId: profileId,
+      activeProfileName: profileName,
+      profileDefaultsLoading: true,
+    });
+    try {
+      const orgId = get().activeOrgId || resolveTenantIds(loadGuestSession()).orgId;
+      const res = await customerApiFetch(
+        `/api/v1/customer/profiles/${encodeURIComponent(profileId)}/customization-defaults`,
+        undefined,
+        {
+          preferToken: 'customer',
+          tokenOverride: auth.accessToken,
+          ...(orgId ? { orgIdOverride: orgId } : {}),
+        },
+      );
+      if (res.ok) {
+        const defaults = (await res.json()) as ProfileCustomizationDefaults;
+        // Ignore stale response if user switched/cleared profile while request was in-flight
+        if (get().activeProfileId === profileId) {
+          set({
+            activeProfileDefaults: defaults,
+            profileDefaultsLoading: false,
+          });
+        }
+        return defaults;
+      }
+      if (get().activeProfileId === profileId) {
+        set({ activeProfileDefaults: null, profileDefaultsLoading: false });
+      }
+      return null;
+    } catch {
+      if (get().activeProfileId === profileId) {
+        set({ activeProfileDefaults: null, profileDefaultsLoading: false });
+      }
+      return null;
+    }
+  },
+
   wishlist: [],
 
   // ── Computed Getters ──
@@ -266,6 +355,9 @@ export const useOrderStore = create<OrderState>((set, get) => ({
 
   getCartSubtotalPaise: () => {
     return get().cartLines.reduce((acc, c) => {
+      if (c.comboSelections && typeof c.computedUnitPricePaise === 'number') {
+        return acc + c.computedUnitPricePaise * c.quantity;
+      }
       const modsTotal = (c.selectedModifiers || []).reduce(
         (mAcc: number, m: ModifierOption) => mAcc + m.pricePaise,
         0,
@@ -322,11 +414,14 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   },
 
   quickAdd: (item, onCustomizationNeeded) => {
-    // If the item has modifiers/customizations, request parent/customizer to open
+    // If the item is a composed combo or has modifiers/customizations, open customizer
     const hasModifierGroups =
       (item.modifierGroups && item.modifierGroups.length > 0) ||
       (item.modifiers && item.modifiers.length > 0);
-    if (hasModifierGroups) {
+    const isComposedCombo =
+      Boolean(item.isCombo) ||
+      (item.comboComponents && item.comboComponents.length > 0);
+    if (isComposedCombo || hasModifierGroups) {
       if (onCustomizationNeeded) {
         onCustomizationNeeded(item);
         return;
