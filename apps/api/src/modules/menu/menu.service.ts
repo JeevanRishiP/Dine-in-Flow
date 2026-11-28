@@ -9,6 +9,7 @@ import type {
   UpdateCategoryDto,
   CreateMenuItemDto,
   UpdateMenuItemDto,
+  SetComboComponentsDto,
   StockUpdateDto,
   CreateModifierGroupDto,
   UpdateModifierGroupDto,
@@ -16,6 +17,10 @@ import type {
   UpdateModifierDto,
   MenuQueryDto,
 } from './menu.dto.js';
+import type { z } from 'zod';
+import type { ComboComponentInputSchema } from './menu.dto.js';
+
+type ComboComponentInput = z.infer<typeof ComboComponentInputSchema>;
 
 /**
  * MenuService — all reads/writes happen inside withTenantContext()
@@ -123,6 +128,14 @@ export class MenuService {
 
   // ─── Menu Items ──────────────────────────────────────────────────────────────
 
+  async getConsoleMenu(orgId: string, query: MenuQueryDto) {
+    const [categories, items] = await Promise.all([
+      this.getCategories(orgId, query.outlet_id),
+      this.getItems(orgId, query),
+    ]);
+    return { categories, items };
+  }
+
   async getItems(orgId: string, query: MenuQueryDto) {
     return withTenantContext(orgId, async (db) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -151,6 +164,7 @@ export class MenuService {
                 mi.description_i18n, mi.price_paise, mi.veg_type, mi.allergens,
                 mi.is_available, mi.sort_order, mi.prep_time_min, mi.calories,
                 mi.spice_level, mi.rating, mi.orders_count, mi.allow_half_portion, mi.half_price_paise,
+                mi.is_combo, mi.combo_discount_bps,
                 mi.image_url, mi.created_at,
                 COALESCE(
                   json_agg(
@@ -171,8 +185,10 @@ export class MenuService {
                       'max_select', COALESCE(mg.max_select, mg.max_selections, 1),
                       'is_required', mg.is_required,
                       'sort_order', img.sort_order,
-                      'modifiers', (
-                        SELECT jsonb_agg(jsonb_build_object(
+                      'preference_key', mg.preference_key,
+                      'preferenceKey', mg.preference_key,
+                      'options', (
+                        SELECT COALESCE(jsonb_agg(jsonb_build_object(
                           'id', m2.id,
                           'group_id', m2.group_id,
                           'name', m2.name,
@@ -180,8 +196,25 @@ export class MenuService {
                           'price_paise', m2.price_paise,
                           'is_default', m2.is_default,
                           'is_available', m2.is_available,
-                          'sort_order', m2.sort_order
-                        ) ORDER BY m2.sort_order, m2.created_at)
+                          'sort_order', m2.sort_order,
+                          'preference_value', m2.preference_value,
+                          'preferenceValue', m2.preference_value
+                        ) ORDER BY m2.sort_order, m2.created_at), '[]'::jsonb)
+                        FROM modifiers m2 WHERE m2.group_id = mg.id
+                      ),
+                      'modifiers', (
+                        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                          'id', m2.id,
+                          'group_id', m2.group_id,
+                          'name', m2.name,
+                          'name_i18n', m2.name_i18n,
+                          'price_paise', m2.price_paise,
+                          'is_default', m2.is_default,
+                          'is_available', m2.is_available,
+                          'sort_order', m2.sort_order,
+                          'preference_value', m2.preference_value,
+                          'preferenceValue', m2.preference_value
+                        ) ORDER BY m2.sort_order, m2.created_at), '[]'::jsonb)
                         FROM modifiers m2 WHERE m2.group_id = mg.id AND m2.is_available = true
                       )
                     )
@@ -197,7 +230,9 @@ export class MenuService {
          ORDER BY mi.sort_order, mi.name`,
         params,
       );
-      return rows as Record<string, unknown>[];
+      const items = rows as Record<string, unknown>[];
+      await this._hydrateComboComponents(client, orgId, items, false);
+      return items;
     });
   }
 
@@ -205,14 +240,17 @@ export class MenuService {
     return withTenantContext(orgId, async (db) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const client = (db as any).session?.client ?? (db as any);
-      await this._findCategory(client, dto.category_id);
+      const category = await this._findCategory(client, dto.category_id);
+      const catName = String(category['name'] ?? '');
+      const isCombo = dto.is_combo ?? catName.toLowerCase().includes('combo');
 
       const { rows } = await client.query(
         `INSERT INTO menu_items
            (org_id, outlet_id, category_id, name, name_i18n, description_i18n,
             price_paise, veg_type, allergens, is_available, is_active, sort_order,
-            prep_time_min, calories, spice_level, allow_half_portion, half_price_paise, image_url)
-         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+            prep_time_min, calories, spice_level, allow_half_portion, half_price_paise,
+            is_combo, combo_discount_bps, image_url)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
          RETURNING id, image_url`,
         [
           orgId, dto.outlet_id ?? null, dto.category_id,
@@ -221,12 +259,23 @@ export class MenuService {
           dto.is_available ?? true, dto.is_active ?? true, dto.sort_order ?? 0,
           dto.prep_time_min ?? null, dto.calories ?? null, dto.spice_level ?? 0,
           dto.allow_half_portion ?? false, dto.half_price_paise ?? null,
+          isCombo, dto.combo_discount_bps ?? 1000,
           dto.image_url ?? null,
         ],
       );
+      const created = rows[0] as { id: string; image_url?: string | null };
+      if (dto.combo_components !== undefined) {
+        await this._replaceComboComponents(
+          client,
+          orgId,
+          created.id,
+          dto.outlet_id ?? (category['outlet_id'] as string | null | undefined),
+          dto.combo_components,
+        );
+      }
       await this._bumpMenuVersion(client, orgId, dto.outlet_id);
-      await this._auditLog(client, orgId, actorId, 'menu_items', (rows[0] as { id: string }).id, 'INSERT', null, dto);
-      return rows[0] as { id: string; image_url?: string | null };
+      await this._auditLog(client, orgId, actorId, 'menu_items', created.id, 'INSERT', null, dto);
+      return created;
     });
   }
 
@@ -258,6 +307,8 @@ export class MenuService {
              allow_half_portion = COALESCE($15, allow_half_portion),
              half_price_paise   = CASE WHEN $16::boolean THEN $17 ELSE half_price_paise END,
              image_url          = CASE WHEN $18::boolean THEN $19 ELSE image_url END,
+             is_combo           = COALESCE($20, is_combo),
+             combo_discount_bps = COALESCE($21, combo_discount_bps),
              updated_at         = now()
          WHERE id = $1
          RETURNING id, image_url`,
@@ -281,11 +332,41 @@ export class MenuService {
           dto.half_price_paise ?? null,
           hasImageUrlUpdate,
           dto.image_url ?? null,
+          dto.is_combo ?? null,
+          dto.combo_discount_bps ?? null,
         ],
       );
+      if (dto.combo_components !== undefined) {
+        await this._replaceComboComponents(
+          client,
+          orgId,
+          id,
+          dto.outlet_id ?? (existing['outlet_id'] as string | null | undefined),
+          dto.combo_components,
+        );
+      }
       await this._bumpMenuVersion(client, orgId, existing['outlet_id'] as string | undefined);
       await this._auditLog(client, orgId, actorId, 'menu_items', id, 'UPDATE', existing, dto);
       return rows[0] as { id: string; image_url?: string | null };
+    });
+  }
+
+  async setComboComponents(orgId: string, comboItemId: string, dto: SetComboComponentsDto, actorId: string) {
+    return withTenantContext(orgId, async (db) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const client = (db as any).session?.client ?? (db as any);
+      const existing = await this._findItem(client, comboItemId);
+      const targetOutletId = dto.outlet_id ?? (existing['outlet_id'] as string | null | undefined);
+      await this._replaceComboComponents(client, orgId, comboItemId, targetOutletId, dto.components);
+      await this._bumpMenuVersion(client, orgId, existing['outlet_id'] as string | undefined);
+      await this._auditLog(client, orgId, actorId, 'menu_combo_components', comboItemId, 'UPSERT', null, dto);
+
+      const holder: Array<Record<string, unknown>> = [{ id: comboItemId, is_combo: true }];
+      await this._hydrateComboComponents(client, orgId, holder, false);
+      return {
+        comboItemId,
+        comboComponents: holder[0]?.['comboComponents'] ?? [],
+      };
     });
   }
 
@@ -405,7 +486,9 @@ export class MenuService {
         `SELECT mg.id, mg.org_id, mg.outlet_id, mg.name, mg.name_i18n, mg.selection_type,
                 COALESCE(mg.min_select, mg.min_selections, 0) AS min_select,
                 COALESCE(mg.max_select, mg.max_selections, 1) AS max_select,
-                mg.is_required, mg.sort_order, mg.is_active, mg.created_at, mg.updated_at,
+                mg.is_required, mg.sort_order, mg.is_active,
+                mg.preference_key, mg.preference_key AS "preferenceKey",
+                mg.created_at, mg.updated_at,
                 COALESCE(
                   jsonb_agg(
                     jsonb_build_object(
@@ -417,11 +500,31 @@ export class MenuService {
                       'is_default', m.is_default,
                       'is_available', m.is_available,
                       'sort_order', m.sort_order,
+                      'preference_value', m.preference_value,
+                      'preferenceValue', m.preference_value,
                       'created_at', m.created_at
                     ) ORDER BY m.sort_order, m.created_at
                   ) FILTER (WHERE m.id IS NOT NULL),
                   '[]'::jsonb
-                ) AS modifiers
+                ) AS modifiers,
+                COALESCE(
+                  jsonb_agg(
+                    jsonb_build_object(
+                      'id', m.id,
+                      'group_id', m.group_id,
+                      'name', m.name,
+                      'name_i18n', m.name_i18n,
+                      'price_paise', m.price_paise,
+                      'is_default', m.is_default,
+                      'is_available', m.is_available,
+                      'sort_order', m.sort_order,
+                      'preference_value', m.preference_value,
+                      'preferenceValue', m.preference_value,
+                      'created_at', m.created_at
+                    ) ORDER BY m.sort_order, m.created_at
+                  ) FILTER (WHERE m.id IS NOT NULL),
+                  '[]'::jsonb
+                ) AS options
          FROM modifier_groups mg
          LEFT JOIN modifiers m ON m.group_id = mg.id
          WHERE mg.org_id = $1 ${outletFilter}
@@ -441,7 +544,9 @@ export class MenuService {
         `SELECT mg.id, mg.org_id, mg.outlet_id, mg.name, mg.name_i18n, mg.selection_type,
                 COALESCE(mg.min_select, mg.min_selections, 0) AS min_select,
                 COALESCE(mg.max_select, mg.max_selections, 1) AS max_select,
-                mg.is_required, mg.sort_order, mg.is_active, mg.created_at, mg.updated_at,
+                mg.is_required, mg.sort_order, mg.is_active,
+                mg.preference_key, mg.preference_key AS "preferenceKey",
+                mg.created_at, mg.updated_at,
                 COALESCE(
                   jsonb_agg(
                     jsonb_build_object(
@@ -453,11 +558,31 @@ export class MenuService {
                       'is_default', m.is_default,
                       'is_available', m.is_available,
                       'sort_order', m.sort_order,
+                      'preference_value', m.preference_value,
+                      'preferenceValue', m.preference_value,
                       'created_at', m.created_at
                     ) ORDER BY m.sort_order, m.created_at
                   ) FILTER (WHERE m.id IS NOT NULL),
                   '[]'::jsonb
-                ) AS modifiers
+                ) AS modifiers,
+                COALESCE(
+                  jsonb_agg(
+                    jsonb_build_object(
+                      'id', m.id,
+                      'group_id', m.group_id,
+                      'name', m.name,
+                      'name_i18n', m.name_i18n,
+                      'price_paise', m.price_paise,
+                      'is_default', m.is_default,
+                      'is_available', m.is_available,
+                      'sort_order', m.sort_order,
+                      'preference_value', m.preference_value,
+                      'preferenceValue', m.preference_value,
+                      'created_at', m.created_at
+                    ) ORDER BY m.sort_order, m.created_at
+                  ) FILTER (WHERE m.id IS NOT NULL),
+                  '[]'::jsonb
+                ) AS options
          FROM modifier_groups mg
          LEFT JOIN modifiers m ON m.group_id = mg.id
          WHERE mg.org_id = $1 AND mg.id = $2
@@ -477,9 +602,9 @@ export class MenuService {
       const maxVal = dto.max_select ?? dto.max_selections ?? 1;
       const { rows } = await client.query(
         `INSERT INTO modifier_groups
-           (org_id, outlet_id, name, name_i18n, selection_type, min_selections, max_selections, min_select, max_select, is_required, sort_order, is_active)
-         VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12)
-         RETURNING id`,
+           (org_id, outlet_id, name, name_i18n, selection_type, min_selections, max_selections, min_select, max_select, is_required, sort_order, is_active, preference_key)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         RETURNING id, preference_key, preference_key AS "preferenceKey"`,
         [
           orgId,
           dto.outlet_id ?? null,
@@ -493,11 +618,12 @@ export class MenuService {
           dto.is_required,
           dto.sort_order ?? 0,
           dto.is_active ?? true,
+          dto.preference_key ?? null,
         ],
       );
       await this._bumpMenuVersion(client, orgId, dto.outlet_id);
       await this._auditLog(client, orgId, actorId, 'modifier_groups', (rows[0] as { id: string }).id, 'INSERT', null, dto);
-      return rows[0] as { id: string };
+      return rows[0] as { id: string; preference_key: string | null; preferenceKey: string | null };
     });
   }
 
@@ -549,6 +675,10 @@ export class MenuService {
         params.push(dto.outlet_id);
         sets.push(`outlet_id = $${params.length}`);
       }
+      if (dto.preference_key !== undefined) {
+        params.push(dto.preference_key);
+        sets.push(`preference_key = $${params.length}`);
+      }
 
       if (sets.length === 0) return current;
 
@@ -581,9 +711,9 @@ export class MenuService {
       const client = (db as any).session?.client ?? (db as any);
       await this.getModifierGroup(orgId, dto.group_id);
       const { rows } = await client.query(
-        `INSERT INTO modifiers (org_id, group_id, name, name_i18n, price_paise, is_default, is_available, sort_order)
-         VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8)
-         RETURNING id, group_id, name, name_i18n, price_paise, is_default, is_available, sort_order`,
+        `INSERT INTO modifiers (org_id, group_id, name, name_i18n, price_paise, is_default, is_available, sort_order, preference_value)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9)
+         RETURNING id, group_id, name, name_i18n, price_paise, is_default, is_available, sort_order, preference_value, preference_value AS "preferenceValue"`,
         [
           orgId,
           dto.group_id,
@@ -593,6 +723,7 @@ export class MenuService {
           dto.is_default ?? false,
           dto.is_available ?? true,
           dto.sort_order ?? 0,
+          dto.preference_value ?? null,
         ],
       );
       await this._bumpMenuVersion(client, orgId, undefined);
@@ -606,7 +737,7 @@ export class MenuService {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const client = (db as any).session?.client ?? (db as any);
       const existing = await client.query(
-        `SELECT id, group_id, name, price_paise, is_default, is_available, sort_order
+        `SELECT id, group_id, name, price_paise, is_default, is_available, sort_order, preference_value
          FROM modifiers WHERE org_id = $1 AND id = $2`,
         [orgId, modifierId],
       );
@@ -639,6 +770,10 @@ export class MenuService {
         params.push(dto.sort_order);
         sets.push(`sort_order = $${params.length}`);
       }
+      if (dto.preference_value !== undefined) {
+        params.push(dto.preference_value);
+        sets.push(`preference_value = $${params.length}`);
+      }
 
       if (sets.length > 0) {
         await client.query(
@@ -650,7 +785,7 @@ export class MenuService {
       }
 
       const updated = await client.query(
-        `SELECT id, group_id, name, name_i18n, price_paise, is_default, is_available, sort_order
+        `SELECT id, group_id, name, name_i18n, price_paise, is_default, is_available, sort_order, preference_value, preference_value AS "preferenceValue"
          FROM modifiers WHERE org_id = $1 AND id = $2`,
         [orgId, modifierId],
       );
@@ -749,7 +884,8 @@ export class MenuService {
         `SELECT mi.id, mi.category_id, mi.name, mi.name_i18n, mi.description_i18n,
                 mi.price_paise, mi.veg_type, mi.allergens, mi.is_available,
                 mi.sort_order, mi.prep_time_min, mi.spice_level, mi.rating, mi.orders_count,
-                mi.allow_half_portion, mi.half_price_paise, mi.image_url,
+                mi.allow_half_portion, mi.half_price_paise,
+                mi.is_combo, mi.combo_discount_bps, mi.image_url,
                 COALESCE(
                   json_agg(
                     json_build_object('key', im.processed_key, 'thumb', im.thumbnail_key, 'type', im.media_type)
@@ -772,8 +908,10 @@ export class MenuService {
                       'required', mg.is_required,
                       'is_required', mg.is_required,
                       'sort_order', img.sort_order,
+                      'preference_key', mg.preference_key,
+                      'preferenceKey', mg.preference_key,
                       'modifiers', (
-                        SELECT jsonb_agg(jsonb_build_object(
+                        SELECT COALESCE(jsonb_agg(jsonb_build_object(
                           'id', m2.id,
                           'group_id', m2.group_id,
                           'name', COALESCE(m2.name, m2.name_i18n->>'en', ''),
@@ -781,8 +919,10 @@ export class MenuService {
                           'price_paise', m2.price_paise,
                           'is_default', m2.is_default,
                           'is_available', m2.is_available,
-                          'sort_order', m2.sort_order
-                        ) ORDER BY m2.sort_order, m2.created_at)
+                          'sort_order', m2.sort_order,
+                          'preference_value', m2.preference_value,
+                          'preferenceValue', m2.preference_value
+                        ) ORDER BY m2.sort_order, m2.created_at), '[]'::jsonb)
                         FROM modifiers m2 WHERE m2.group_id = mg.id AND m2.is_available = true
                       )
                     )
@@ -800,10 +940,13 @@ export class MenuService {
         [orgId, outletId ?? null],
       );
 
+      const items = itemRes.rows as Record<string, unknown>[];
+      await this._hydrateComboComponents(client, orgId, items, true);
+
       return {
         version,
         categories: catRes.rows as Record<string, unknown>[],
-        items: itemRes.rows as Record<string, unknown>[],
+        items,
       };
     });
 
@@ -821,9 +964,244 @@ export class MenuService {
   // ─── Private helpers ─────────────────────────────────────────────────────────
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async _hydrateComboComponents(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    client: any,
+    orgId: string,
+    items: Array<Record<string, unknown>>,
+    onlyAvailableModifiers: boolean,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    const itemIds = items.map((i) => String(i['id']));
+
+    const { rows: compRows } = await client.query(
+      `SELECT mcc.id,
+              mcc.combo_item_id,
+              mcc.component_item_id,
+              mcc.outlet_id,
+              mcc.default_quantity,
+              mcc.is_removable,
+              mcc.allow_extra_quantity,
+              mcc.allow_size_change,
+              mcc.sort_order,
+              ci.name AS comp_name,
+              ci.price_paise AS comp_price_paise,
+              ci.veg_type AS comp_veg_type,
+              ci.image_url AS comp_image_url,
+              ci.is_available AS comp_is_available,
+              ci.allow_half_portion AS comp_allow_half_portion,
+              ci.half_price_paise AS comp_half_price_paise
+       FROM menu_combo_components mcc
+       JOIN menu_items ci ON ci.id = mcc.component_item_id AND ci.org_id = mcc.org_id
+       WHERE mcc.org_id = $1
+         AND mcc.combo_item_id = ANY($2)
+         AND ci.is_active = true
+       ORDER BY mcc.sort_order ASC, ci.name ASC`,
+      [orgId, itemIds],
+    );
+
+    const componentItemIds = [
+      ...new Set(
+        (compRows as Array<Record<string, unknown>>).map((r) => String(r['component_item_id'])),
+      ),
+    ];
+    const groupsByComponentId = new Map<string, Array<Record<string, unknown>>>();
+
+    if (componentItemIds.length > 0) {
+      const availClause = onlyAvailableModifiers ? 'AND m2.is_available = true' : '';
+      const { rows: modGroupRows } = await client.query(
+        `SELECT img.item_id AS component_item_id,
+                mg.id,
+                mg.id AS group_id,
+                COALESCE(mg.name, mg.name_i18n->>'en', '') AS name,
+                mg.name_i18n,
+                mg.selection_type,
+                COALESCE(mg.min_select, mg.min_selections, 0) AS min_select,
+                COALESCE(mg.max_select, mg.max_selections, 1) AS max_select,
+                mg.is_required,
+                img.sort_order,
+                mg.preference_key,
+                (
+                  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                    'id', m2.id,
+                    'group_id', m2.group_id,
+                    'name', COALESCE(m2.name, m2.name_i18n->>'en', ''),
+                    'name_i18n', m2.name_i18n,
+                    'price_paise', m2.price_paise,
+                    'pricePaise', m2.price_paise,
+                    'is_default', m2.is_default,
+                    'isDefault', m2.is_default,
+                    'is_available', m2.is_available,
+                    'isAvailable', m2.is_available,
+                    'sort_order', m2.sort_order,
+                    'preference_value', m2.preference_value,
+                    'preferenceValue', m2.preference_value
+                  ) ORDER BY m2.sort_order, m2.created_at), '[]'::jsonb)
+                  FROM modifiers m2 WHERE m2.group_id = mg.id ${availClause}
+                ) AS options
+         FROM item_modifier_groups img
+         JOIN modifier_groups mg ON mg.id = img.group_id AND mg.org_id = img.org_id AND mg.is_active = true
+         WHERE img.org_id = $1 AND img.item_id = ANY($2)
+         ORDER BY img.sort_order ASC, mg.name ASC`,
+        [orgId, componentItemIds],
+      );
+
+      for (const g of modGroupRows as Array<Record<string, unknown>>) {
+        const compId = String(g['component_item_id']);
+        const opts = Array.isArray(g['options']) ? g['options'] : [];
+        const hydratedGroup = {
+          id: g['id'],
+          groupId: g['group_id'],
+          name: g['name'],
+          name_i18n: g['name_i18n'],
+          selectionType: g['selection_type'],
+          selection_type: g['selection_type'],
+          minSelect: Number(g['min_select'] ?? 0),
+          maxSelect: Number(g['max_select'] ?? 1),
+          isRequired: Boolean(g['is_required']),
+          sortOrder: Number(g['sort_order'] ?? 0),
+          preferenceKey: (g['preference_key'] as string | null) ?? null,
+          preference_key: (g['preference_key'] as string | null) ?? null,
+          options: opts,
+          modifiers: opts,
+        };
+        const arr = groupsByComponentId.get(compId) ?? [];
+        arr.push(hydratedGroup);
+        groupsByComponentId.set(compId, arr);
+      }
+    }
+
+    const componentsByComboId = new Map<string, Array<Record<string, unknown>>>();
+    for (const r of compRows as Array<Record<string, unknown>>) {
+      const comboId = String(r['combo_item_id']);
+      const compId = String(r['component_item_id']);
+      const modGroups = groupsByComponentId.get(compId) ?? [];
+      const hydratedComponent = {
+        id: r['id'],
+        comboItemId: comboId,
+        componentItemId: compId,
+        outletId: r['outlet_id'],
+        defaultQuantity: Number(r['default_quantity'] ?? 1),
+        isRemovable: Boolean(r['is_removable']),
+        allowExtraQuantity: Boolean(r['allow_extra_quantity']),
+        allowSizeChange: Boolean(r['allow_size_change']),
+        sortOrder: Number(r['sort_order'] ?? 0),
+        menuItem: {
+          id: compId,
+          name: r['comp_name'],
+          pricePaise: Number(r['comp_price_paise']),
+          allowHalfPortion: Boolean(r['comp_allow_half_portion']),
+          halfPricePaise: r['comp_half_price_paise'] != null ? Number(r['comp_half_price_paise']) : null,
+          dietaryType: r['comp_veg_type'],
+          vegType: r['comp_veg_type'],
+          imageUrl: (r['comp_image_url'] as string | null) ?? null,
+          isAvailable: r['comp_is_available'] !== false,
+          modifierGroups: modGroups,
+        },
+      };
+      const arr = componentsByComboId.get(comboId) ?? [];
+      arr.push(hydratedComponent);
+      componentsByComboId.set(comboId, arr);
+    }
+
+    for (const item of items) {
+      const id = String(item['id']);
+      const hydrated = componentsByComboId.get(id) ?? [];
+      item['isCombo'] = Boolean(item['is_combo']) || hydrated.length > 0;
+      item['comboDiscountBps'] = Number(item['combo_discount_bps'] ?? 1000);
+      item['comboComponents'] = hydrated;
+    }
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async _replaceComboComponents(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    client: any,
+    orgId: string,
+    comboItemId: string,
+    preferredOutletId: string | null | undefined,
+    components: ComboComponentInput[],
+  ): Promise<void> {
+    const seen = new Set<string>();
+    for (const c of components) {
+      if (c.component_item_id === comboItemId) {
+        throw domainError(ErrorCode.VALIDATION_ERROR, 'A combo cannot contain itself as a component.', 400);
+      }
+      if (seen.has(c.component_item_id)) {
+        throw domainError(ErrorCode.VALIDATION_ERROR, 'Duplicate component_item_id in combo components.', 400);
+      }
+      seen.add(c.component_item_id);
+    }
+
+    if (components.length > 0) {
+      const compIds = components.map((c) => c.component_item_id);
+      const { rows: found } = await client.query(
+        `SELECT id, is_combo FROM menu_items WHERE org_id = $1 AND id = ANY($2) AND is_active = true`,
+        [orgId, compIds],
+      );
+      const foundMap = new Map(
+        (found as Array<{ id: string; is_combo: boolean }>).map((r) => [r.id, r]),
+      );
+      for (const compId of compIds) {
+        const rec = foundMap.get(compId);
+        if (!rec) {
+          throw domainError(ErrorCode.NOT_FOUND, `Component menu item ${compId} not found in this organization.`, 404);
+        }
+        if (rec.is_combo) {
+          throw domainError(ErrorCode.VALIDATION_ERROR, 'Nested combos are not allowed as combo components.', 400);
+        }
+      }
+    }
+
+    let resolvedOutletId = preferredOutletId ?? null;
+    if (!resolvedOutletId) {
+      const { rows: outletRows } = await client.query(
+        `SELECT id FROM outlets WHERE org_id = $1 AND is_active = true ORDER BY created_at ASC LIMIT 1`,
+        [orgId],
+      );
+      resolvedOutletId = (outletRows[0] as { id: string } | undefined)?.id ?? null;
+    }
+    if (!resolvedOutletId && components.length > 0) {
+      throw domainError(ErrorCode.VALIDATION_ERROR, 'An active outlet is required to save combo components.', 400);
+    }
+
+    await client.query(
+      `DELETE FROM menu_combo_components WHERE org_id = $1 AND combo_item_id = $2`,
+      [orgId, comboItemId],
+    );
+
+    for (let idx = 0; idx < components.length; idx++) {
+      const c = components[idx]!;
+      await client.query(
+        `INSERT INTO menu_combo_components
+           (org_id, outlet_id, combo_item_id, component_item_id, default_quantity, is_removable, allow_extra_quantity, allow_size_change, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [
+          orgId,
+          resolvedOutletId,
+          comboItemId,
+          c.component_item_id,
+          c.default_quantity,
+          c.is_removable,
+          c.allow_extra_quantity,
+          c.allow_size_change,
+          c.sort_order ?? idx,
+        ],
+      );
+    }
+
+    if (components.length > 0) {
+      await client.query(
+        `UPDATE menu_items SET is_combo = true, updated_at = now() WHERE id = $1 AND org_id = $2`,
+        [comboItemId, orgId],
+      );
+    }
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private async _findCategory(client: any, id: string): Promise<Record<string, unknown>> {
     const { rows } = await client.query(
-      `SELECT id, outlet_id FROM menu_categories WHERE id = $1`,
+      `SELECT id, outlet_id, name FROM menu_categories WHERE id = $1`,
       [id],
     );
     if (!rows[0]) throw domainError(ErrorCode.NOT_FOUND, 'Category not found', 404);
