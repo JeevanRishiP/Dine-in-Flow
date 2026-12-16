@@ -8,11 +8,12 @@
     "start": "next start -p 3004",
     "typecheck": "tsc --noEmit",
     "lint": "node ../../packages/config/scripts/lint-workspace.mjs --package .",
-    "test": "node --test app/lib/auth-client.test.ts app/components/menu-catalog-utils.test.ts store/useStaffStore.test.ts components/staff/shared/StaffSidebar.test.ts components/staff/kds/KdsKanbanBoard.test.ts components/staff/floor/floor-utils.test.ts components/staff/pos/pos-utils.test.ts"
+    "test": "node --test app/lib/auth-client.test.ts app/lib/entitlements-utils.test.ts app/lib/undo-queue.test.ts app/lib/owner-helpers.test.ts app/components/menu-catalog-utils.test.ts store/useStaffStore.test.ts components/staff/shared/StaffSidebar.test.ts components/staff/kds/KdsKanbanBoard.test.ts components/staff/floor/floor-utils.test.ts components/staff/pos/pos-utils.test.ts components/staff/pos/shift-utils.test.ts components/staff/pos/print-utils.test.ts components/owner/red-flag-utils.test.ts"
   },
   "dependencies": {
     "@dineflow/contracts": "workspace:*",
-    "next": "^15.3.4",
+    "next": "^15.5.29",
+    "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "socket.io-client": "^4.8.4",
@@ -21,6 +22,7 @@
   "devDependencies": {
     "@dineflow/config": "workspace:*",
     "@types/node": "^22.15.30",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.5",
     "typescript": "^5.8.3"

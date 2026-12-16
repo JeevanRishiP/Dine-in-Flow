@@ -8,11 +8,12 @@
     "start": "next start -p 3003",
     "typecheck": "tsc --noEmit",
     "lint": "node ../../packages/config/scripts/lint-workspace.mjs --package .",
-    "test": "node --test app/lib/guest-session.test.ts store/useOrderStore.test.ts components/modals/ItemCustomizerModal.test.ts components/modals/combo-and-profiles.test.ts components/modals/TableModal.test.ts components/menu/MenuGrid.test.ts components/menu/menu-image.utils.test.ts components/orders/orders-utils.test.ts components/modals/CustomerAuthModal.test.ts components/layout/layout.test.ts components/booking/BookingFlowModal.test.ts"
+    "test": "node --test app/lib/guest-session.test.ts app/lib/outlet-config.test.ts store/useOrderStore.test.ts components/ai/chef-ai-utils.test.ts components/modals/ItemCustomizerModal.test.ts components/modals/combo-and-profiles.test.ts components/modals/TableModal.test.ts components/menu/MenuGrid.test.ts components/menu/menu-image.utils.test.ts components/orders/orders-utils.test.ts components/orders/service-call-utils.test.ts components/modals/CustomerAuthModal.test.ts components/layout/layout.test.ts components/booking/BookingFlowModal.test.ts components/checkout/checkout-utils.test.ts components/cart/cart-utils.test.ts"
   },
   "dependencies": {
     "@dineflow/contracts": "workspace:*",
-    "next": "^15.3.4",
+    "next": "^15.5.29",
+    "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "zustand": "^5.1.0"
@@ -20,6 +21,7 @@
   "devDependencies": {
     "@dineflow/config": "workspace:*",
     "@types/node": "^22.15.30",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.5",
     "typescript": "^5.8.3"

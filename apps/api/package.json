@@ -14,6 +14,7 @@
     "test:int": "vitest run --config vitest.int.config.ts --reporter=verbose",
     "db:migrate": "tsx src/db/run-migrations.ts",
     "db:seed:customizations": "tsx src/db/seed-customizations.ts",
+    "db:seed:plans": "tsx src/db/seed-plans.ts",
     "db:studio": "drizzle-kit studio",
     "seed:pilot": "tsx src/tools/seed-pilot-restaurant.ts"
   },
@@ -33,12 +34,12 @@
     "@phonepe-pg/pg-sdk-node": "^2.0.6",
     "argon2": "^0.45.1",
     "bullmq": "^6.4.2",
-    "drizzle-orm": "^0.44.2",
-    "fastify": "^5.4.0",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "^5.12.8",
     "ioredis": "^6.0.0",
     "jsonwebtoken": "^9.0.3",
     "libphonenumber-js": "^1.13.15",
-    "nestjs-zod": "^4.3.1",
+    "nestjs-zod": "^5.6.0",
     "otplib": "^13.5.0",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
@@ -51,7 +52,7 @@
     "sharp": "^0.35.5",
     "socket.io": "^4.8.4",
     "uuid": "^11.1.0",
-    "zod": "^3.25.51"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@dineflow/config": "workspace:*",
@@ -64,12 +65,12 @@
     "@types/passport-jwt": "^4.0.1",
     "@types/pg": "^8.11.13",
     "@types/uuid": "^10.0.0",
-    "@vitest/coverage-v8": "^3.2.4",
+    "@vitest/coverage-v8": "^4.1.12",
     "drizzle-kit": "^0.31.1",
     "fast-check": "^4.10.2",
-    "testcontainers": "^10.25.0",
+    "testcontainers": "^12.2.1",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   }
 }
