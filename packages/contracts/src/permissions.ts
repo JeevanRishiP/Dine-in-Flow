@@ -9,6 +9,7 @@ export const Permission = {
   ORG_READ: 'org:read',
   ORG_UPDATE: 'org:update',
   ORG_DELETE: 'org:delete',
+  TENANT_MANAGE: 'tenant:manage',
 
   // ─── Outlet management ───────────────────────────────────────────────────
   OUTLET_CREATE: 'outlet:create',
@@ -38,6 +39,7 @@ export const Permission = {
   TABLE_READ: 'table:read',
   TABLE_UPDATE: 'table:update',
   TABLE_CLEAN: 'table:clean',
+  TABLE_FLOOR_OPS: 'table:floor_ops',
   TABLE_DELETE: 'table:delete',
 
   // ─── Order management ────────────────────────────────────────────────────
@@ -60,6 +62,10 @@ export const Permission = {
   REPORT_READ:      'report:read',
   ANALYTICS_VIEW:   'analytics:view',
   ANALYTICS_EXPORT: 'analytics:export',
+
+  // ─── Operational red-flag alerts ─────────────────────────────────────────
+  ALERTS_READ:      'alerts:read',
+  ALERTS_MANAGE:    'alerts:manage',
 
   // ─── Loyalty / coupons ───────────────────────────────────────────────────
   LOYALTY_MANAGE: 'loyalty:manage',
@@ -88,8 +94,10 @@ export const Permission = {
   COMPLIANCE_READ:   'compliance:read',
   COMPLIANCE_MANAGE: 'compliance:manage',
 
-  // ─── Feature flags ───────────────────────────────────────────────────────
+  // ─── Feature flags & entitlements ────────────────────────────────────────
   FEATURE_FLAG_MANAGE: 'feature_flag:manage',
+  ENTITLEMENTS_READ: 'entitlements:read',
+  PLATFORM_ENTITLEMENTS_MANAGE: 'platform:entitlements_manage',
 
   // ─── Guest table session ─────────────────────────────────────────────────
   GUEST_SESSION: 'guest:session',
@@ -103,23 +111,32 @@ export type Permission = (typeof Permission)[keyof typeof Permission];
  * Reference: ARCH §12
  */
 export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
-  OWNER: [
-    // Owners get everything
+  SUPER_ADMIN: [
     ...Object.values(Permission),
   ] as Permission[],
+
+  PLATFORM_ADMIN: [
+    ...Object.values(Permission),
+  ] as Permission[],
+
+  OWNER: (Object.values(Permission) as Permission[]).filter(
+    (p) => p !== Permission.PLATFORM_ENTITLEMENTS_MANAGE,
+  ),
 
   MANAGER: [
     Permission.ORG_READ,
     Permission.OUTLET_READ, Permission.OUTLET_UPDATE,
     Permission.STAFF_READ,
+    Permission.ENTITLEMENTS_READ,
     Permission.MENU_CREATE, Permission.MENU_READ, Permission.MENU_WRITE,
     Permission.MENU_UPDATE, Permission.MENU_DELETE, Permission.MENU_PUBLISH,
     Permission.STOCK_UPDATE,
-    Permission.TABLE_CREATE, Permission.TABLE_READ, Permission.TABLE_UPDATE, Permission.TABLE_CLEAN, Permission.TABLE_DELETE,
+    Permission.TABLE_CREATE, Permission.TABLE_READ, Permission.TABLE_UPDATE, Permission.TABLE_CLEAN, Permission.TABLE_FLOOR_OPS, Permission.TABLE_DELETE,
     Permission.ORDER_READ, Permission.ORDER_UPDATE_STATUS, Permission.ORDER_CANCEL, Permission.ORDER_REFUND,
     Permission.KITCHEN_VIEW, Permission.KITCHEN_UPDATE,
     Permission.PAYMENT_READ, Permission.PAYMENT_REFUND, Permission.PAYMENT_MARK_PAID, Permission.REFUND_CREATE,
     Permission.REPORT_READ, Permission.ANALYTICS_VIEW, Permission.ANALYTICS_EXPORT,
+    Permission.ALERTS_READ, Permission.ALERTS_MANAGE,
     Permission.LOYALTY_MANAGE, Permission.COUPON_MANAGE,
     Permission.FEEDBACK_READ, Permission.FEEDBACK_MANAGE, Permission.REVIEWS_READ, Permission.REVIEWS_REPLY,
     Permission.MESSAGING_READ, Permission.MESSAGING_SEND, Permission.MESSAGING_MANAGE,
@@ -130,6 +147,7 @@ export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
 
   CASHIER: [
     Permission.OUTLET_READ,
+    Permission.ENTITLEMENTS_READ,
     Permission.MENU_READ,
     Permission.TABLE_READ, Permission.TABLE_CLEAN,
     Permission.ORDER_READ, Permission.ORDER_UPDATE_STATUS, Permission.ORDER_CANCEL,
@@ -141,6 +159,7 @@ export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
 
   KITCHEN: [
     Permission.OUTLET_READ,
+    Permission.ENTITLEMENTS_READ,
     Permission.MENU_READ,
     Permission.STOCK_UPDATE,
     Permission.ORDER_READ, Permission.ORDER_UPDATE_STATUS,
@@ -149,9 +168,10 @@ export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
 
   WAITER: [
     Permission.OUTLET_READ,
+    Permission.ENTITLEMENTS_READ,
     Permission.MENU_READ,
     Permission.STOCK_UPDATE,
-    Permission.TABLE_READ, Permission.TABLE_CLEAN,
+    Permission.TABLE_READ, Permission.TABLE_CLEAN, Permission.TABLE_FLOOR_OPS,
     Permission.ORDER_READ, Permission.ORDER_UPDATE_STATUS,
     Permission.KITCHEN_VIEW, Permission.KITCHEN_UPDATE,
     Permission.CUSTOMER_READ,
@@ -159,9 +179,10 @@ export const ROLE_PERMISSIONS: Record<string, Permission[]> = {
 
   CAPTAIN: [
     Permission.OUTLET_READ,
+    Permission.ENTITLEMENTS_READ,
     Permission.MENU_READ,
     Permission.STOCK_UPDATE,
-    Permission.TABLE_READ, Permission.TABLE_CLEAN,
+    Permission.TABLE_READ, Permission.TABLE_CLEAN, Permission.TABLE_FLOOR_OPS,
     Permission.ORDER_READ, Permission.ORDER_UPDATE_STATUS,
     Permission.KITCHEN_VIEW, Permission.KITCHEN_UPDATE,
     Permission.CUSTOMER_READ,

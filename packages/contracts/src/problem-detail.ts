@@ -13,6 +13,12 @@ export const ProblemDetailSchema = z.object({
   detail: z.string().optional(),
   instance: z.string().optional(),
   code: z.nativeEnum(ErrorCode),
+  feature: z.string().optional(),
+  resource: z.string().optional(),
+  limit: z.number().int().optional(),
+  unpaidOrderCount: z.number().int().nonnegative().optional(),
+  unpaidTotalPaise: z.number().int().nonnegative().optional(),
+  message: z.string().optional(),
   requestId: z.string().optional(),
   errors: z
     .array(

@@ -66,6 +66,7 @@ export type TableReservationStatus = (typeof TableReservationStatus)[keyof typeo
 export const PaymentStatus = {
   UNPAID: 'UNPAID',
   PENDING: 'PENDING',
+  POSTPAID_OPEN: 'POSTPAID_OPEN',
   PAID: 'PAID',
   FAILED: 'FAILED',
   PARTIALLY_REFUNDED: 'PARTIALLY_REFUNDED',
@@ -73,12 +74,93 @@ export const PaymentStatus = {
 } as const;
 export type PaymentStatus = (typeof PaymentStatus)[keyof typeof PaymentStatus];
 
+export const BillingMode = {
+  PAY_UPFRONT: 'PAY_UPFRONT',
+  PAY_AT_END: 'PAY_AT_END',
+} as const;
+export type BillingMode = (typeof BillingMode)[keyof typeof BillingMode];
+
+export const TableSharingMode = {
+  PRIVATE_PARTY: 'PRIVATE_PARTY',
+  SHARED_COMMUNAL: 'SHARED_COMMUNAL',
+} as const;
+export type TableSharingMode = (typeof TableSharingMode)[keyof typeof TableSharingMode];
+
+export const FeatureKey = {
+  QR_DINE_IN_ORDERING: 'QR_DINE_IN_ORDERING',
+  PRE_BOOK_RESERVATIONS: 'PRE_BOOK_RESERVATIONS',
+  TAKEAWAY_ORDERING: 'TAKEAWAY_ORDERING',
+  PAY_AT_END_POSTPAID: 'PAY_AT_END_POSTPAID',
+  SAVED_TASTE_PROFILES: 'SAVED_TASTE_PROFILES',
+  COMPOSED_COMBOS: 'COMPOSED_COMBOS',
+  COUPONS_LOYALTY: 'COUPONS_LOYALTY',
+  CHEF_AI_ASSISTANT: 'CHEF_AI_ASSISTANT',
+  SMART_KDS_SCHEDULER: 'SMART_KDS_SCHEDULER',
+  FLOOR_TRANSFER_MERGE: 'FLOOR_TRANSFER_MERGE',
+  MULTI_STATION_KDS: 'MULTI_STATION_KDS',
+  OWNER_RED_FLAG_ALERTS: 'OWNER_RED_FLAG_ALERTS',
+  SPLIT_MERGE_BILLING: 'SPLIT_MERGE_BILLING',
+  SHIFT_Z_REPORTS: 'SHIFT_Z_REPORTS',
+  THERMAL_PRINT_BRIDGE: 'THERMAL_PRINT_BRIDGE',
+} as const;
+export type FeatureKey = (typeof FeatureKey)[keyof typeof FeatureKey];
+
+export const PlatformRole = {
+  SUPER_ADMIN: 'SUPER_ADMIN',
+  PLATFORM_ADMIN: 'PLATFORM_ADMIN',
+} as const;
+export type PlatformRole = (typeof PlatformRole)[keyof typeof PlatformRole];
+
 export const TableSessionStatus = {
   OPEN: 'OPEN',
   CLOSED: 'CLOSED',
   EXPIRED: 'EXPIRED',
 } as const;
 export type TableSessionStatus = (typeof TableSessionStatus)[keyof typeof TableSessionStatus];
+
+export const TableFloorState = {
+  AVAILABLE: 'AVAILABLE',
+  OCCUPIED: 'OCCUPIED',
+  BILL_REQUESTED: 'BILL_REQUESTED',
+  DIRTY: 'DIRTY',
+  RESERVED: 'RESERVED',
+} as const;
+export type TableFloorState = (typeof TableFloorState)[keyof typeof TableFloorState];
+
+export const ServeTiming = {
+  IMMEDIATE: 'IMMEDIATE',
+  SERVE_LATER: 'SERVE_LATER',
+} as const;
+export type ServeTiming = (typeof ServeTiming)[keyof typeof ServeTiming];
+
+export const PrebookFireMode = {
+  AUTO_ON_TIME: 'AUTO_ON_TIME',
+  ON_GUEST_CHECKIN: 'ON_GUEST_CHECKIN',
+} as const;
+export type PrebookFireMode = (typeof PrebookFireMode)[keyof typeof PrebookFireMode];
+
+export const OperationalAlertType = {
+  UNSTARTED_KOT: 'UNSTARTED_KOT',
+  PREP_SLA_BREACH: 'PREP_SLA_BREACH',
+  POST_FIRE_VOID: 'POST_FIRE_VOID',
+  VOID_SPIKE: 'VOID_SPIKE',
+  PROLONGED_OCCUPANCY: 'PROLONGED_OCCUPANCY',
+  UNCLOSED_BILL: 'UNCLOSED_BILL',
+} as const;
+export type OperationalAlertType = (typeof OperationalAlertType)[keyof typeof OperationalAlertType];
+
+export const OperationalAlertSeverity = {
+  WARNING: 'WARNING',
+  CRITICAL: 'CRITICAL',
+} as const;
+export type OperationalAlertSeverity = (typeof OperationalAlertSeverity)[keyof typeof OperationalAlertSeverity];
+
+export const OperationalAlertStatus = {
+  OPEN: 'OPEN',
+  ACKNOWLEDGED: 'ACKNOWLEDGED',
+  RESOLVED: 'RESOLVED',
+} as const;
+export type OperationalAlertStatus = (typeof OperationalAlertStatus)[keyof typeof OperationalAlertStatus];
 
 export const StaffRole = {
   OWNER: 'OWNER',
@@ -105,6 +187,94 @@ export const PaymentMethod = {
   DIRECT_UPI_STAFF: 'DIRECT_UPI_STAFF',
 } as const;
 export type PaymentMethod = (typeof PaymentMethod)[keyof typeof PaymentMethod];
+
+export const GstRegime = {
+  REGULAR: 'REGULAR',
+  COMPOSITION: 'COMPOSITION',
+  UNREGISTERED: 'UNREGISTERED',
+} as const;
+export type GstRegime = (typeof GstRegime)[keyof typeof GstRegime];
+
+export const GstMode = {
+  EXCLUSIVE: 'EXCLUSIVE',
+  INCLUSIVE: 'INCLUSIVE',
+} as const;
+export type GstMode = (typeof GstMode)[keyof typeof GstMode];
+
+export const PaymentTenderMethod = {
+  CASH: 'CASH',
+  COUNTER_UPI: 'COUNTER_UPI',
+  CARD: 'CARD',
+  ONLINE_GATEWAY: 'ONLINE_GATEWAY',
+} as const;
+export type PaymentTenderMethod = (typeof PaymentTenderMethod)[keyof typeof PaymentTenderMethod];
+
+export const BillSplitStrategy = {
+  EQUAL: 'EQUAL',
+  BY_ITEMS: 'BY_ITEMS',
+  CUSTOM_AMOUNT: 'CUSTOM_AMOUNT',
+} as const;
+export type BillSplitStrategy = (typeof BillSplitStrategy)[keyof typeof BillSplitStrategy];
+
+export const BillSplitStatus = {
+  OPEN: 'OPEN',
+  PAID: 'PAID',
+  CANCELLED: 'CANCELLED',
+} as const;
+export type BillSplitStatus = (typeof BillSplitStatus)[keyof typeof BillSplitStatus];
+
+export const CashierShiftStatus = {
+  OPEN: 'OPEN',
+  CLOSED: 'CLOSED',
+} as const;
+export type CashierShiftStatus = (typeof CashierShiftStatus)[keyof typeof CashierShiftStatus];
+
+export const CashDrawerMovementType = {
+  FLOAT_TOP_UP: 'FLOAT_TOP_UP',
+  SAFE_DROP: 'SAFE_DROP',
+  PETTY_CASH_OUT: 'PETTY_CASH_OUT',
+} as const;
+export type CashDrawerMovementType =
+  (typeof CashDrawerMovementType)[keyof typeof CashDrawerMovementType];
+
+export const PrinterPaperWidth = {
+  MM_58: 'MM_58',
+  MM_80: 'MM_80',
+} as const;
+export type PrinterPaperWidth =
+  (typeof PrinterPaperWidth)[keyof typeof PrinterPaperWidth];
+
+export const PrinterRole = {
+  RECEIPT_CASHIER: 'RECEIPT_CASHIER',
+  KITCHEN_STATION: 'KITCHEN_STATION',
+  EXPO_ALL: 'EXPO_ALL',
+} as const;
+export type PrinterRole = (typeof PrinterRole)[keyof typeof PrinterRole];
+
+export const PrinterDeliveryMode = {
+  BROWSER_FALLBACK: 'BROWSER_FALLBACK',
+  LOCAL_BRIDGE_AGENT: 'LOCAL_BRIDGE_AGENT',
+  ESCPOS_DOWNLOAD: 'ESCPOS_DOWNLOAD',
+} as const;
+export type PrinterDeliveryMode =
+  (typeof PrinterDeliveryMode)[keyof typeof PrinterDeliveryMode];
+
+export const PrintDocumentType = {
+  GST_RECEIPT: 'GST_RECEIPT',
+  KITCHEN_KOT: 'KITCHEN_KOT',
+  Z_REPORT: 'Z_REPORT',
+} as const;
+export type PrintDocumentType =
+  (typeof PrintDocumentType)[keyof typeof PrintDocumentType];
+
+export const PrintJobStatus = {
+  QUEUED: 'QUEUED',
+  CLAIMED: 'CLAIMED',
+  PRINTED: 'PRINTED',
+  FAILED: 'FAILED',
+} as const;
+export type PrintJobStatus =
+  (typeof PrintJobStatus)[keyof typeof PrintJobStatus];
 
 export const Currency = {
   INR: 'INR',
