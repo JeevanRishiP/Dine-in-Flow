@@ -98,6 +98,20 @@ export class RbacGuard implements CanActivate {
       throw err;
     }
 
+    // Staff tokens may never invoke customer-account self-service endpoints (/me/*, /auth/customer/*)
+    if (
+      payload.type === 'staff_access' &&
+      (requiredPermission === Permission.CUSTOMER_READ ||
+        requiredPermission === Permission.CUSTOMER_UPDATE)
+    ) {
+      const err: DomainError = {
+        code: ErrorCode.FORBIDDEN,
+        message: 'Staff tokens cannot access customer self-service endpoints.',
+        status: 403,
+      };
+      throw err;
+    }
+
     // Check role → permission
     const role = payload.role;
     const allowed = (ROLE_PERMISSIONS[role] ?? []) as Permission[];

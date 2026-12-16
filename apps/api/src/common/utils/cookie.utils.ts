@@ -1,3 +1,5 @@
+import { getConfig } from '../../config/config.js';
+
 export function parseCookies(header?: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!header) return out;
@@ -13,5 +15,24 @@ export function parseCookies(header?: string): Record<string, string> {
     }
   }
   return out;
+}
+
+export function getCookieSecurityAttributes(): { sameSite: 'Lax' | 'Strict' | 'None'; secureFlag: string } {
+  let configuredSameSite: unknown;
+  let isProd = process.env['NODE_ENV'] === 'production';
+  try {
+    const cfg = getConfig();
+    configuredSameSite = cfg?.COOKIE_SAME_SITE;
+    if (cfg?.NODE_ENV === 'production') isProd = true;
+  } catch {
+    configuredSameSite = process.env['COOKIE_SAME_SITE'];
+  }
+
+  const sameSite: 'Lax' | 'Strict' | 'None' =
+    configuredSameSite === 'None' || configuredSameSite === 'Strict' || configuredSameSite === 'Lax'
+      ? configuredSameSite
+      : 'Lax';
+  const secureFlag = isProd || sameSite === 'None' ? '; Secure' : '';
+  return { sameSite, secureFlag };
 }
 

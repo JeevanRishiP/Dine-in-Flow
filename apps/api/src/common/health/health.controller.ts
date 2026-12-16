@@ -1,4 +1,5 @@
-import { Controller, Get, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Get, HttpCode, HttpStatus, Res } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Public } from '../decorators/auth.decorators.js';
 import { getPool } from '../../db/client.js';
@@ -25,12 +26,17 @@ export class HealthController {
   @Get('readyz')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Readiness probe' })
-  async readiness(): Promise<{ status: string; db: string }> {
+  async readiness(
+    @Res({ passthrough: true }) reply?: FastifyReply,
+  ): Promise<{ status: string; db: string }> {
     try {
       const pool = getPool();
       await pool.query('SELECT 1');
       return { status: 'ok', db: 'connected' };
     } catch {
+      if (reply && typeof reply.status === 'function') {
+        reply.status(HttpStatus.SERVICE_UNAVAILABLE);
+      }
       return { status: 'degraded', db: 'disconnected' };
     }
   }
@@ -38,7 +44,9 @@ export class HealthController {
   @Get(['health', 'api/v1/health'])
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Public health probe with PostgreSQL connectivity verification' })
-  async health(): Promise<{ status: string; db: string; timestamp: string }> {
+  async health(
+    @Res({ passthrough: true }) reply?: FastifyReply,
+  ): Promise<{ status: string; db: string; timestamp: string }> {
     try {
       const pool = getPool();
       await pool.query('SELECT 1');
@@ -48,6 +56,9 @@ export class HealthController {
         timestamp: new Date().toISOString(),
       };
     } catch {
+      if (reply && typeof reply.status === 'function') {
+        reply.status(HttpStatus.SERVICE_UNAVAILABLE);
+      }
       return {
         status: 'degraded',
         db: 'disconnected',

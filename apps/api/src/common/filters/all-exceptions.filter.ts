@@ -31,11 +31,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     if (exception instanceof ZodValidationException || exception instanceof ZodError) {
       status = HttpStatus.UNPROCESSABLE_ENTITY;
-      const zodErr =
+      const zodErr = (
         exception instanceof ZodValidationException
           ? exception.getZodError()
-          : exception;
-      const errors = zodErr.errors.map((e) => ({
+          : exception
+      ) as ZodError;
+      const issues = Array.isArray(zodErr?.issues) ? zodErr.issues : [];
+      const errors = issues.map((e) => ({
         path: e.path.join('.'),
         message: e.message,
       }));
@@ -55,8 +57,35 @@ export class AllExceptionsFilter implements ExceptionFilter {
         status,
         code: exception.code,
         detail: exception.message,
+        ...(typeof exception.details?.['feature'] === 'string'
+          ? { feature: exception.details['feature'] }
+          : {}),
+        ...(typeof exception.details?.['resource'] === 'string'
+          ? { resource: exception.details['resource'] }
+          : {}),
+        ...(typeof exception.details?.['limit'] === 'number'
+          ? { limit: exception.details['limit'] }
+          : {}),
+        ...(typeof exception.details?.['unpaidOrderCount'] === 'number'
+          ? { unpaidOrderCount: exception.details['unpaidOrderCount'] }
+          : {}),
+        ...(typeof exception.details?.['unpaidTotalPaise'] === 'number'
+          ? { unpaidTotalPaise: exception.details['unpaidTotalPaise'] }
+          : {}),
+        ...(typeof exception.details?.['retryAfterSeconds'] === 'number'
+          ? { retryAfterSeconds: exception.details['retryAfterSeconds'] }
+          : {}),
+        ...(typeof exception.details?.['acknowledgedByStaffId'] === 'string'
+          ? { acknowledgedByStaffId: exception.details['acknowledgedByStaffId'] }
+          : {}),
+        ...(typeof exception.details?.['acknowledgedByName'] === 'string'
+          ? { acknowledgedByName: exception.details['acknowledgedByName'] }
+          : {}),
+        ...(exception.code === ErrorCode.UNPAID_POSTPAID_BALANCE
+          ? { message: exception.message }
+          : {}),
         requestId,
-      ...(exception.details ? { errors: [exception.details as { path: string; message: string }] } : {}),
+        ...(exception.details ? { errors: [exception.details as { path: string; message: string }] } : {}),
       };
     } else if (exception instanceof HttpException) {
       status = exception.getStatus();

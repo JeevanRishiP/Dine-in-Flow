@@ -9,9 +9,29 @@
 import jwt from 'jsonwebtoken';
 import type { JwtPayload } from '../../modules/auth/token.service.js';
 
-export function verifyJwt(token: string, secret: string): JwtPayload | null {
+export type JwtAudience = 'staff' | 'customer' | 'guest';
+
+const AUDIENCE_TYPE_MAP: Record<JwtAudience, JwtPayload['type']> = {
+  staff: 'staff_access',
+  customer: 'customer_access',
+  guest: 'guest_session',
+};
+
+export function verifyJwt(
+  token: string,
+  secret: string,
+  audience: JwtAudience = 'staff',
+): JwtPayload | null {
   try {
-    return jwt.verify(token, secret) as JwtPayload;
+    const decoded = jwt.verify(token, `${secret}:${audience}`, {
+      algorithms: ['HS256'],
+      issuer: 'dineflow-api',
+      audience,
+    }) as JwtPayload;
+    if (!decoded || typeof decoded !== 'object' || decoded.type !== AUDIENCE_TYPE_MAP[audience]) {
+      return null;
+    }
+    return decoded;
   } catch {
     return null;
   }

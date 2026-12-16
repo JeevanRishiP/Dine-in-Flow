@@ -8,14 +8,17 @@ import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { ZodValidationPipe } from 'nestjs-zod';
 import pino from 'pino';
 import { AppModule } from './app.module.js';
-import { getConfig } from './config/config.js';
+import { getConfig, resolveAllowedCorsOrigins, resolveTrustProxy, toFastifyTrustProxy } from './config/config.js';
 import { getRedis } from './common/redis/redis.client.js';
+import {
+  buildRateLimitKey,
+  evaluateRateLimit,
+  resolveRateLimitRule,
+} from './common/utils/rate-limit.utils.js';
 
 const MAX_WEBHOOK_BYTES = 1_048_576; // 1 MiB cap for webhook raw payloads
-const MAX_BODY_BYTES = 15_728_640; // 15 MiB cap for media/food photo uploads
-const RATE_LIMIT_WINDOW_SEC = 60;
-const AUTH_RPM_LIMIT = 40;
-const GENERAL_RPM_LIMIT = 300;
+const MAX_BODY_BYTES = 524_288; // 512 KiB default body limit
+const MAX_PHOTO_UPLOAD_BYTES = 15_728_640; // 15 MiB limit reserved strictly for menu photo uploads
 
 async function bootstrap(): Promise<void> {
   const config = getConfig();
@@ -53,7 +56,9 @@ async function bootstrap(): Promise<void> {
     AppModule,
     new FastifyAdapter({
       logger: false, // We use pino directly below
-      trustProxy: config.TRUST_PROXY,
+      trustProxy: toFastifyTrustProxy(
+        resolveTrustProxy(config.TRUST_PROXY, config.TRUST_PROXY_HOPS, config.NODE_ENV),
+      ),
       bodyLimit: MAX_BODY_BYTES,
     }),
   );
@@ -61,16 +66,13 @@ async function bootstrap(): Promise<void> {
   // Global validation pipe via nestjs-zod
   app.useGlobalPipes(new ZodValidationPipe());
 
-  const allowedOriginsRaw = config.ALLOWED_ORIGINS || config.ALLOWED_CORS_ORIGINS;
-  const corsOrigins =
-    config.NODE_ENV === 'production'
-      ? (allowedOriginsRaw ?? 'https://app.dineflow.in,https://console.dineflow.in')
-          .split(',')
-          .map((o) => o.trim())
-          .filter(Boolean)
-      : true;
+  const allowedOrigins = resolveAllowedCorsOrigins(config);
+  if (config.NODE_ENV === 'production' && allowedOrigins.length === 0) {
+    throw new Error('ALLOWED_ORIGINS / ALLOWED_CORS_ORIGINS must be configured in production');
+  }
+  const corsOrigins = config.NODE_ENV === 'production' ? allowedOrigins : true;
 
-  // CORS — explicit allowlist in production
+  // CORS — explicit allowlist in production (unified with KDS WebSocket gateway)
   app.enableCors({
     origin: corsOrigins,
     credentials: true,
@@ -82,15 +84,36 @@ async function bootstrap(): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Fastify instance hooks
   const fastifyInstance = app.getHttpAdapter().getInstance() as any;
 
+  // Elevate bodyLimit to 15 MiB strictly for menu photo upload routes
+  fastifyInstance.addHook(
+    'onRoute',
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Fastify routeOptions hook
+    (routeOptions: any) => {
+      const routeUrl = typeof routeOptions?.url === 'string' ? routeOptions.url : '';
+      const methods = Array.isArray(routeOptions?.method) ? routeOptions.method : [routeOptions?.method];
+      if (
+        methods.includes('POST') &&
+        routeUrl.includes('/console/menu/items/') &&
+        routeUrl.endsWith('/photo')
+      ) {
+        routeOptions.bodyLimit = MAX_PHOTO_UPLOAD_BYTES;
+      }
+    },
+  );
+
   fastifyInstance.addHook(
     'onSend',
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Fastify onSend signature
-    (_req: any, reply: any, payload: any, done: any) => {
+    (req: any, reply: any, payload: any, done: any) => {
       reply.header('X-Content-Type-Options', 'nosniff');
       reply.header('X-Frame-Options', 'DENY');
       reply.header('Referrer-Policy', 'no-referrer');
       reply.header('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
       reply.header('X-DNS-Prefetch-Control', 'off');
+      const reqUrl = typeof req?.url === 'string' ? req.url : '';
+      if (!reqUrl.startsWith('/v1/docs')) {
+        reply.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      }
       if (config.NODE_ENV === 'production') {
         reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
       }
@@ -114,42 +137,32 @@ async function bootstrap(): Promise<void> {
       }
 
       const url = typeof req.url === 'string' ? req.url : '';
-      if (
-        url === '/healthz' ||
-        url === '/readyz' ||
-        url === '/v1/health' ||
-        url.startsWith('/v1/health?') ||
-        url === '/api/v1/health' ||
-        url.startsWith('/api/v1/health?')
-      ) return;
+      const method = typeof req.method === 'string' ? req.method : 'GET';
+      const rule = resolveRateLimitRule(url, method);
+      if (!rule) return;
       if (config.NODE_ENV !== 'production' && (config.DISABLE_RATE_LIMIT === 'true' || process.env['DISABLE_RATE_LIMIT'] === 'true')) return;
 
-      const isAuthOrSession =
-        url.startsWith('/v1/auth/') || url.startsWith('/v1/public/sessions/open');
-      const limit = isAuthOrSession ? AUTH_RPM_LIMIT : GENERAL_RPM_LIMIT;
-      const bucket = isAuthOrSession ? 'auth' : 'api';
       const ip = String(req.ip || 'unknown');
+      const authHeader = typeof req.headers?.authorization === 'string' ? req.headers.authorization : undefined;
+      const cookieHeader = typeof req.headers?.cookie === 'string' ? req.headers.cookie : undefined;
+      const key = buildRateLimitKey(rule, ip, authHeader, cookieHeader);
 
-      try {
-        const redis = getRedis();
-        const key = `rl:${bucket}:${ip}`;
-        const count = await redis.incr(key);
-        if (count === 1) {
-          await redis.expire(key, RATE_LIMIT_WINDOW_SEC);
-        }
-        reply.header('X-RateLimit-Limit', String(limit));
-        reply.header('X-RateLimit-Remaining', String(Math.max(0, limit - count)));
-        if (count > limit) {
-          reply.code(429).header('Content-Type', 'application/problem+json').send({
-            title: 'Too many requests',
-            status: 429,
-            code: 'RATE_LIMITED',
-            detail: 'Rate limit exceeded. Please slow down and try again shortly.',
-          });
-          return reply;
-        }
-      } catch {
-        // Fail open if Redis restarts transiently so healthy requests are not dropped
+      const decision = await evaluateRateLimit({
+        rule,
+        key,
+        getRedisFn: getRedis,
+      });
+
+      reply.header('X-RateLimit-Limit', String(decision.limit));
+      reply.header('X-RateLimit-Remaining', String(decision.remaining));
+      if (!decision.allowed) {
+        reply.code(429).header('Content-Type', 'application/problem+json').send({
+          title: 'Too many requests',
+          status: 429,
+          code: 'RATE_LIMITED',
+          detail: 'Rate limit exceeded. Please slow down and try again shortly.',
+        });
+        return reply;
       }
     },
   );
