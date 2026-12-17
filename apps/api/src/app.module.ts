@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { CommonModule } from './common/common.module.js';
 import { ConfigModule } from './config/config.module.js';
+import { EntitlementsModule } from './modules/entitlements/entitlements.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { MenuModule } from './modules/menu/menu.module.js';
 import { TablesModule } from './modules/tables/tables.module.js';
@@ -14,12 +15,15 @@ import { FeedbackModule } from './modules/feedback/feedback.module.js';
 import { MessagingModule } from './modules/messaging/messaging.module.js';
 import { AiModule } from './modules/ai/ai.module.js';
 import { PrivacyModule } from './modules/privacy/privacy.module.js';
+import { AlertsModule } from './modules/alerts/alerts.module.js';
+import { PrintingModule } from './modules/printing/printing.module.js';
 import { RbacGuard } from './common/guards/rbac.guard.js';
 
 @Module({
   imports: [
     ConfigModule,
     CommonModule,
+    EntitlementsModule,
     AuthModule,
     MenuModule,
     TablesModule,
@@ -32,6 +36,8 @@ import { RbacGuard } from './common/guards/rbac.guard.js';
     MessagingModule,
     AiModule,
     PrivacyModule,
+    AlertsModule,
+    PrintingModule,
   ],
 
   providers: [
