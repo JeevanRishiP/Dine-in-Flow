@@ -248,12 +248,24 @@ export class CustomerOtpService {
 
       // Check 1:1 email <-> mobile linkage invariant before creating/updating customer
       if (resolvedEmail) {
-        const emailOwner = await client.query<{ phone_e164: string }>(
-          `SELECT phone_e164 FROM customers WHERE org_id = $1 AND LOWER(email) = LOWER($2) LIMIT 1`,
+        const emailOwner = await client.query<{
+          id?: string;
+          phone_e164: string;
+          email_verified?: boolean;
+        }>(
+          `SELECT id, phone_e164, email_verified FROM customers WHERE org_id = $1 AND LOWER(email) = LOWER($2) LIMIT 1`,
           [targetOrgId, resolvedEmail],
         );
         if (emailOwner.rows[0] && emailOwner.rows[0].phone_e164 !== phone) {
-          return { status: 'EMAIL_CONFLICT' as const };
+          if (emailVerified && emailOwner.rows[0].email_verified === false && emailOwner.rows[0].id) {
+            await client.query(
+              `UPDATE customers SET email = NULL, updated_at = now()
+               WHERE org_id = $1 AND id = $2 AND email_verified = false`,
+              [targetOrgId, emailOwner.rows[0].id],
+            );
+          } else {
+            return { status: 'EMAIL_CONFLICT' as const };
+          }
         }
       }
 
@@ -415,6 +427,7 @@ export class CustomerOtpService {
           throw domainError(ErrorCode.UNAUTHORIZED, 'Invalid Google ID token.', 401);
         }
         const info = (await res.json()) as {
+          iss?: string;
           sub?: string;
           email?: string;
           email_verified?: string | boolean;
@@ -422,6 +435,12 @@ export class CustomerOtpService {
           name?: string;
           exp?: string;
         };
+        if (
+          info.iss !== 'https://accounts.google.com' &&
+          info.iss !== 'accounts.google.com'
+        ) {
+          throw domainError(ErrorCode.UNAUTHORIZED, 'Invalid Google token issuer.', 401);
+        }
         if (config.GOOGLE_CLIENT_ID && info.aud !== config.GOOGLE_CLIENT_ID) {
           throw domainError(ErrorCode.UNAUTHORIZED, 'Google token audience mismatch.', 401);
         }
@@ -462,7 +481,8 @@ export class CustomerOtpService {
       }>(
         `SELECT id, phone_e164, email, display_name
          FROM customers
-         WHERE org_id = $1 AND (google_sub = $2 OR LOWER(email) = LOWER($3))
+         WHERE org_id = $1 AND (google_sub = $2 OR (LOWER(email) = LOWER($3) AND email_verified = true))
+         ORDER BY (google_sub = $2) DESC
          LIMIT 1`,
         [orgId, googleSub, email],
       );
@@ -1011,6 +1031,33 @@ export class CustomerOtpService {
       await client.query(
         `UPDATE table_sessions SET customer_id = $1, updated_at = now()
          WHERE org_id = $2 AND temp_customer_id = $3 AND customer_id IS NULL`,
+        [customerId, orgId, decoded.sub],
+      );
+      // Clear any duplicate temp row where customer:<id> already sits on the same session
+      // before promoting remaining anonymous participant rows to the authenticated account.
+      await client.query(
+        `UPDATE table_session_participants tsp
+         SET status = 'CLEARED', cleared_at = COALESCE(tsp.cleared_at, now()), updated_at = now()
+         WHERE tsp.org_id = $1
+           AND (tsp.temp_customer_id = $2 OR tsp.diner_key = 'temp:' || $2)
+           AND tsp.status = 'ACTIVE'
+           AND EXISTS (
+             SELECT 1 FROM table_session_participants cust_row
+             WHERE cust_row.org_id = tsp.org_id
+               AND cust_row.table_session_id = tsp.table_session_id
+               AND (cust_row.customer_id = $3 OR cust_row.diner_key = 'customer:' || $3)
+           )`,
+        [orgId, decoded.sub, customerId],
+      );
+      await client.query(
+        `UPDATE table_session_participants
+         SET customer_id = $1,
+             diner_key = 'customer:' || $1,
+             last_seen_at = now(),
+             updated_at = now()
+         WHERE org_id = $2
+           AND (temp_customer_id = $3 OR diner_key = 'temp:' || $3)
+           AND status = 'ACTIVE'`,
         [customerId, orgId, decoded.sub],
       );
     });

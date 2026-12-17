@@ -55,18 +55,24 @@ export interface GooglePreRegJwtPayload {
 
 export type JwtPayload = StaffJwtPayload | CustomerJwtPayload | GuestSessionJwtPayload;
 
+const JWT_ISSUER = 'dineflow-api';
+
 @Injectable()
 export class TokenService {
   constructor(private readonly jwtService: JwtService) {}
 
   /**
-   * Issue a short-lived access token (15 min).
+   * Issue a short-lived access token (15 min) with purpose-separated HMAC key & audience.
    * Reference: ARCH §12 — "JWT access tokens, 15 min TTL"
    */
   signAccessToken(payload: StaffJwtPayload | CustomerJwtPayload): string {
     const config = getConfig();
+    const aud = payload.type === 'staff_access' ? 'staff' : 'customer';
     return this.jwtService.sign(payload, {
-      secret: config.JWT_SECRET,
+      secret: `${config.JWT_SECRET}:${aud}`,
+      algorithm: 'HS256',
+      issuer: JWT_ISSUER,
+      audience: aud,
       expiresIn: '15m',
     });
   }
@@ -78,7 +84,10 @@ export class TokenService {
   signGuestSessionToken(payload: GuestSessionJwtPayload): string {
     const config = getConfig();
     return this.jwtService.sign(payload, {
-      secret: config.JWT_SECRET,
+      secret: `${config.JWT_SECRET}:guest`,
+      algorithm: 'HS256',
+      issuer: JWT_ISSUER,
+      audience: 'guest',
       expiresIn: '4h',
     });
   }
@@ -93,6 +102,9 @@ export class TokenService {
       { ...payload, purpose: 'pre_mfa', type: 'pre_mfa' },
       {
         secret: `${config.JWT_SECRET}:pre_mfa`,
+        algorithm: 'HS256',
+        issuer: JWT_ISSUER,
+        audience: 'pre_mfa',
         expiresIn: '5m',
       },
     );
@@ -106,6 +118,9 @@ export class TokenService {
     try {
       const decoded = this.jwtService.verify<PreMfaJwtPayload>(token, {
         secret: `${config.JWT_SECRET}:pre_mfa`,
+        algorithms: ['HS256'],
+        issuer: JWT_ISSUER,
+        audience: 'pre_mfa',
       });
       if (
         !decoded ||
@@ -133,6 +148,9 @@ export class TokenService {
       { ...payload, purpose: 'google_prereg', type: 'google_prereg' },
       {
         secret: `${config.JWT_SECRET}:google_prereg`,
+        algorithm: 'HS256',
+        issuer: JWT_ISSUER,
+        audience: 'google_prereg',
         expiresIn: '10m',
       },
     );
@@ -143,6 +161,9 @@ export class TokenService {
     try {
       const decoded = this.jwtService.verify<GooglePreRegJwtPayload>(token, {
         secret: `${config.JWT_SECRET}:google_prereg`,
+        algorithms: ['HS256'],
+        issuer: JWT_ISSUER,
+        audience: 'google_prereg',
       });
       if (
         !decoded ||
@@ -162,7 +183,7 @@ export class TokenService {
   }
 
   /**
-   * Issue a cookie token (12h TTL) binding an anonymous browser to its server-side
+   * Issue a cookie token (72h TTL) binding an anonymous browser to its server-side
    * temporary customer ID across refreshes, multi-table orders, and redirects.
    */
   signTempCustomerToken(payload: Omit<TempCustomerJwtPayload, 'purpose' | 'type'>): string {
@@ -171,7 +192,10 @@ export class TokenService {
       { ...payload, purpose: 'temp_customer', type: 'temp_customer' },
       {
         secret: `${config.JWT_SECRET}:temp_customer`,
-        expiresIn: '12h',
+        algorithm: 'HS256',
+        issuer: JWT_ISSUER,
+        audience: 'temp_customer',
+        expiresIn: '72h',
       },
     );
   }
@@ -181,6 +205,9 @@ export class TokenService {
     try {
       const decoded = this.jwtService.verify<TempCustomerJwtPayload>(token, {
         secret: `${config.JWT_SECRET}:temp_customer`,
+        algorithms: ['HS256'],
+        issuer: JWT_ISSUER,
+        audience: 'temp_customer',
       });
       if (
         !decoded ||
@@ -200,25 +227,35 @@ export class TokenService {
   }
 
   /**
-   * Verify and decode an access token.
-   * Rejects foreign or intermediate token types (e.g. pre_mfa).
+   * Verify and decode an access token using purpose-separated HMAC keys & audiences.
+   * Rejects foreign or intermediate token types (e.g. pre_mfa, google_prereg, temp_customer).
    */
   verifyAccessToken(token: string): JwtPayload | null {
     const config = getConfig();
-    try {
-      const decoded = this.jwtService.verify<JwtPayload>(token, { secret: config.JWT_SECRET });
-      if (
-        !decoded ||
-        typeof decoded !== 'object' ||
-        (decoded.type !== 'staff_access' &&
-          decoded.type !== 'customer_access' &&
-          decoded.type !== 'guest_session')
-      ) {
-        return null;
+    const candidates: ReadonlyArray<{
+      aud: 'staff' | 'customer' | 'guest';
+      expectedType: JwtPayload['type'];
+    }> = [
+      { aud: 'staff', expectedType: 'staff_access' },
+      { aud: 'customer', expectedType: 'customer_access' },
+      { aud: 'guest', expectedType: 'guest_session' },
+    ];
+
+    for (const { aud, expectedType } of candidates) {
+      try {
+        const decoded = this.jwtService.verify<JwtPayload>(token, {
+          secret: `${config.JWT_SECRET}:${aud}`,
+          algorithms: ['HS256'],
+          issuer: JWT_ISSUER,
+          audience: aud,
+        });
+        if (decoded && typeof decoded === 'object' && decoded.type === expectedType) {
+          return decoded;
+        }
+      } catch {
+        // Try next allowed audience
       }
-      return decoded;
-    } catch {
-      return null;
     }
+    return null;
   }
 }

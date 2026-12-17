@@ -1,4 +1,5 @@
-import { Controller, Post, Body, Headers, Ip, HttpCode } from '@nestjs/common';
+import { Controller, Post, Body, Headers, Ip, HttpCode, Req } from '@nestjs/common';
+import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
 import { Public } from '../../common/decorators/auth.decorators.js';
@@ -7,6 +8,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import { Require } from '../../common/decorators/auth.decorators.js';
 import type { StaffJwtPayload } from './token.service.js';
 import { domainError } from '../../common/errors/domain-error.js';
+import { assertAllowedOrigin } from '../../common/utils/origin.utils.js';
 import { ErrorCode } from '@dineflow/contracts';
 
 // ─── Request DTOs ────────────────────────────────────────────────────────────
@@ -83,7 +85,12 @@ export class StaffAuthController {
   @Public()
   @Post('refresh')
   @HttpCode(200)
-  async refresh(@Body() dto: RefreshDto, @Headers('x-org-id') orgId: string) {
+  async refresh(
+    @Body() dto: RefreshDto,
+    @Headers('x-org-id') orgId: string,
+    @Req() req?: FastifyRequest,
+  ) {
+    assertAllowedOrigin(req);
     if (!orgId) {
       throw domainError(ErrorCode.UNAUTHORIZED, 'x-org-id header required.', 401);
     }

@@ -122,7 +122,7 @@ export class StaffAuthService {
 
     if (params.orgId) {
       const orgRes = await pool.query<{ id: string; slug: string }>(
-        'SELECT id, slug::text AS slug FROM organizations WHERE id = $1 AND is_active = true',
+        'SELECT id, slug FROM resolve_active_org_for_login($1::uuid, NULL)',
         [params.orgId],
       );
       if (!orgRes.rows[0]) {
@@ -133,7 +133,7 @@ export class StaffAuthService {
 
     if (params.orgSlug) {
       const orgRes = await pool.query<{ id: string; slug: string }>(
-        'SELECT id, slug::text AS slug FROM organizations WHERE slug = $1 AND is_active = true',
+        'SELECT id, slug FROM resolve_active_org_for_login(NULL, $1::text)',
         [params.orgSlug.trim().toLowerCase()],
       );
       if (!orgRes.rows[0]) {
@@ -220,30 +220,50 @@ export class StaffAuthService {
         is_active: boolean;
         totp_secret_enc: string | null;
         totp_enrolled_at: Date | null;
+        failed_login_attempts?: number | null;
+        locked_until?: Date | string | null;
       }>(
         `SELECT id, username::text AS username, email::text AS email, display_name,
-                password_hash, is_active, totp_secret_enc, totp_enrolled_at
+                password_hash, is_active, totp_secret_enc, totp_enrolled_at,
+                failed_login_attempts, locked_until
          FROM staff_users WHERE org_id = $1 AND (username = $2 OR email = $2) LIMIT 1`,
         [orgId, normalizedEmail],
       );
       return r.rows[0] ?? null;
     });
 
+    if (user?.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+      throw domainError(
+        ErrorCode.RATE_LIMITED,
+        'Account temporarily locked due to too many failed login attempts. Try again in 15 minutes.',
+        429,
+      );
+    }
+
     // Always run password comparison to prevent username enumeration via timing
     const dummyHash = '$argon2id$v=19$m=65536,t=3,p=4$dummyhash/dummysalt$dummydummydummydummydummydummydumm';
     const hashToVerify = user?.password_hash ?? dummyHash;
-    let valid = await verifyPassword(hashToVerify, password);
-
-    // Ergonomic fallback for local dev & demo station accounts
-    if (!valid && process.env['NODE_ENV'] !== 'production') {
-      if (['1234', 'PilotLaunch2026!', 'PilotStaff2026!'].includes(password)) {
-        valid = true;
-      }
-    }
+    const valid = await verifyPassword(hashToVerify, password);
 
     if (!user || !valid || !user.is_active) {
       await this.incrementFailureCounter(ipKey, LOGIN_WINDOW_SEC);
       await this.incrementFailureCounter(failKey, LOGIN_WINDOW_SEC);
+      if (user) {
+        await withTenantContextRaw(orgId, async (client) => {
+          await client.query(
+            `UPDATE staff_users
+             SET failed_login_attempts = COALESCE(failed_login_attempts, 0) + 1,
+                 locked_until = CASE
+                   WHEN COALESCE(failed_login_attempts, 0) + 1 >= 5
+                   THEN now() + interval '15 minutes'
+                   ELSE NULL
+                 END,
+                 updated_at = now()
+             WHERE id = $1 AND org_id = $2`,
+            [user.id, orgId],
+          );
+        });
+      }
       const err: DomainError = {
         code: ErrorCode.INVALID_CREDENTIALS,
         message: 'Invalid username or password.',
@@ -258,6 +278,16 @@ export class StaffAuthService {
     }
 
     await this.clearFailureCounter(failKey);
+    if ((user.failed_login_attempts ?? 0) > 0 || user.locked_until != null) {
+      await withTenantContextRaw(orgId, async (client) => {
+        await client.query(
+          `UPDATE staff_users
+           SET failed_login_attempts = 0, locked_until = NULL, updated_at = now()
+           WHERE id = $1 AND org_id = $2`,
+          [user.id, orgId],
+        );
+      });
+    }
 
     const hasMfa = !!user.totp_enrolled_at;
     const mfaRequiredForRole =
@@ -558,7 +588,9 @@ export class StaffAuthService {
         [orgId, userId, tokenHash, newFamilyId, expiresAt],
       );
       await client.query(
-        `UPDATE staff_users SET last_login_at = now(), updated_at = now() WHERE id = $1 AND org_id = $2`,
+        `UPDATE staff_users
+         SET last_login_at = now(), failed_login_attempts = 0, locked_until = NULL, updated_at = now()
+         WHERE id = $1 AND org_id = $2`,
         [userId, orgId],
       );
     });

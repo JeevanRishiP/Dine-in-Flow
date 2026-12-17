@@ -4,10 +4,28 @@ import { ROLE_PERMISSIONS, Permission } from '@dineflow/contracts';
 describe('RBAC permissions map', () => {
   const allPermissions = Object.values(Permission) as string[];
 
-  it('OWNER has all permissions', () => {
+  it('OWNER has all tenant permissions except PLATFORM_ENTITLEMENTS_MANAGE', () => {
     const ownerPerms = ROLE_PERMISSIONS['OWNER'] ?? [];
     for (const perm of allPermissions) {
-      expect(ownerPerms).toContain(perm);
+      if (perm === Permission.PLATFORM_ENTITLEMENTS_MANAGE) {
+        expect(ownerPerms).not.toContain(perm);
+      } else {
+        expect(ownerPerms).toContain(perm);
+      }
+    }
+  });
+
+  it('PLATFORM_ENTITLEMENTS_MANAGE is strictly restricted to SUPER_ADMIN and PLATFORM_ADMIN', () => {
+    expect(ROLE_PERMISSIONS['SUPER_ADMIN']).toContain(Permission.PLATFORM_ENTITLEMENTS_MANAGE);
+    expect(ROLE_PERMISSIONS['PLATFORM_ADMIN']).toContain(Permission.PLATFORM_ENTITLEMENTS_MANAGE);
+    for (const role of ['OWNER', 'MANAGER', 'CASHIER', 'KITCHEN', 'WAITER', 'CAPTAIN']) {
+      expect(ROLE_PERMISSIONS[role]).not.toContain(Permission.PLATFORM_ENTITLEMENTS_MANAGE);
+    }
+  });
+
+  it('all authenticated console roles have ENTITLEMENTS_READ', () => {
+    for (const role of ['OWNER', 'MANAGER', 'CASHIER', 'KITCHEN', 'WAITER', 'CAPTAIN']) {
+      expect(ROLE_PERMISSIONS[role]).toContain(Permission.ENTITLEMENTS_READ);
     }
   });
 
@@ -63,6 +81,17 @@ describe('RBAC permissions map', () => {
     expect(ROLE_PERMISSIONS['WAITER']).not.toContain(Permission.MESSAGING_MANAGE);
     expect(ROLE_PERMISSIONS['KITCHEN']).not.toContain(Permission.MESSAGING_MANAGE);
     expect(ROLE_PERMISSIONS['CASHIER']).not.toContain(Permission.MESSAGING_MANAGE);
+  });
+
+  it('OWNER and MANAGER have ALERTS_READ and ALERTS_MANAGE, while floor/kitchen/cashier roles are strictly excluded', () => {
+    for (const role of ['OWNER', 'MANAGER', 'SUPER_ADMIN', 'PLATFORM_ADMIN']) {
+      expect(ROLE_PERMISSIONS[role]).toContain(Permission.ALERTS_READ);
+      expect(ROLE_PERMISSIONS[role]).toContain(Permission.ALERTS_MANAGE);
+    }
+    for (const role of ['CASHIER', 'KITCHEN', 'WAITER', 'CAPTAIN']) {
+      expect(ROLE_PERMISSIONS[role]).not.toContain(Permission.ALERTS_READ);
+      expect(ROLE_PERMISSIONS[role]).not.toContain(Permission.ALERTS_MANAGE);
+    }
   });
 
   it('all roles are defined', () => {

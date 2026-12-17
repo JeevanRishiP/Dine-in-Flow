@@ -1,5 +1,6 @@
 import { Controller, Get, Param, ParseUUIDPipe } from '@nestjs/common';
-import { Permission, ErrorCode } from '@dineflow/contracts';
+import { Permission, ErrorCode, FeatureKey } from '@dineflow/contracts';
+import { RequireFeature } from '../entitlements/require-feature.decorator.js';
 import { domainError } from '../../common/errors/domain-error.js';
 import {
   Require,
@@ -25,6 +26,7 @@ function assertCustomerPrincipal(
  * All routes under /v1/customer/profiles (mapped from /api/v1/customer/profiles).
  */
 @Controller('customer/profiles')
+@RequireFeature(FeatureKey.SAVED_TASTE_PROFILES)
 export class CustomerProfilesController {
   constructor(private readonly otpService: CustomerOtpService) {}
 

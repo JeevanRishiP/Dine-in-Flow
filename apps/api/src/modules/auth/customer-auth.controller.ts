@@ -2,7 +2,8 @@ import { Controller, Post, Get, Patch, Delete, Param, Body, Headers, Ip, HttpCod
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
-import { Permission, ErrorCode } from '@dineflow/contracts';
+import { Permission, ErrorCode, FeatureKey } from '@dineflow/contracts';
+import { RequireFeature } from '../entitlements/require-feature.decorator.js';
 import { domainError } from '../../common/errors/domain-error.js';
 import {
   Public,
@@ -11,7 +12,9 @@ import {
   type CustomerJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
 import { CustomerOtpService } from './customer-otp.service.js';
-import { parseCookies } from '../../common/utils/cookie.utils.js';
+import { getCookieSecurityAttributes, parseCookies } from '../../common/utils/cookie.utils.js';
+import { assertAllowedOrigin } from '../../common/utils/origin.utils.js';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 function assertCustomerPrincipal(
   user: CustomerJwtPayload | { type?: string },
@@ -34,23 +37,19 @@ const REFRESH_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 
 function setCustomerRefreshCookies(reply: FastifyReply | undefined, refreshToken: string, orgId: string): void {
   if (!reply || typeof reply.header !== 'function') return;
-  const isProd = process.env['NODE_ENV'] === 'production';
-  const sameSite = isProd ? 'SameSite=None' : 'SameSite=Lax';
-  const secureFlag = isProd ? '; Secure' : '';
+  const { sameSite, secureFlag } = getCookieSecurityAttributes();
   reply.header('Set-Cookie', [
-    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${REFRESH_MAX_AGE_SEC}${secureFlag}`,
-    `${ORG_COOKIE_NAME}=${encodeURIComponent(orgId)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${REFRESH_MAX_AGE_SEC}${secureFlag}`,
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${REFRESH_MAX_AGE_SEC}${secureFlag}`,
+    `${ORG_COOKIE_NAME}=${encodeURIComponent(orgId)}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${REFRESH_MAX_AGE_SEC}${secureFlag}`,
   ]);
 }
 
 function clearCustomerRefreshCookies(reply: FastifyReply | undefined): void {
   if (!reply || typeof reply.header !== 'function') return;
-  const isProd = process.env['NODE_ENV'] === 'production';
-  const sameSite = isProd ? 'SameSite=None' : 'SameSite=Lax';
-  const secureFlag = isProd ? '; Secure' : '';
+  const { sameSite, secureFlag } = getCookieSecurityAttributes();
   reply.header('Set-Cookie', [
-    `${REFRESH_COOKIE_NAME}=; Path=/; HttpOnly; ${sameSite}; Max-Age=0${secureFlag}`,
-    `${ORG_COOKIE_NAME}=; Path=/; HttpOnly; ${sameSite}; Max-Age=0${secureFlag}`,
+    `${REFRESH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=0${secureFlag}`,
+    `${ORG_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=0${secureFlag}`,
   ]);
 }
 
@@ -91,15 +90,15 @@ export const CreateDinerProfileSchema = z.object({
   relationshipTag: z.string().min(1).max(50).default('FRIEND'),
   spicePreference: z.enum(['MILD', 'MEDIUM', 'HOT', 'NONE']).default('MEDIUM'),
   dietaryPreference: z.enum(['ANY', 'VEG', 'NON_VEG', 'JAIN', 'VEGAN']).default('ANY'),
-  kitchenInstructions: z.array(z.string()).default([]),
+  kitchenInstructions: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
   notes: z.string().max(250).optional(),
-  preferences: z.record(z.any()).optional(),
+  preferences: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 export const UpdateDinerProfileSchema = CreateDinerProfileSchema.partial().strict();
 
 const DeleteDinerProfileSchema = z.object({
-  id: z.string().uuid(),
+  id: pgUuid(),
 }).strict();
 
 class OtpRequestDto extends createZodDto(OtpRequestSchema) {}
@@ -203,6 +202,7 @@ export class CustomerAuthController {
     @Req() req?: FastifyRequest,
     @Res({ passthrough: true }) reply?: FastifyReply,
   ) {
+    assertAllowedOrigin(req);
     const cookies = parseCookies(req?.headers?.cookie);
     const token = dto?.refreshToken || cookies[REFRESH_COOKIE_NAME] || '';
     const orgId = orgIdHeader || cookies[ORG_COOKIE_NAME] || '';
@@ -225,6 +225,7 @@ export class CustomerAuthController {
     @Req() req?: FastifyRequest,
     @Res({ passthrough: true }) reply?: FastifyReply,
   ) {
+    assertAllowedOrigin(req);
     const cookies = parseCookies(req?.headers?.cookie);
     const token = cookies[REFRESH_COOKIE_NAME];
     const orgId = orgIdHeader || cookies[ORG_COOKIE_NAME] || '';
@@ -239,6 +240,7 @@ export class CustomerAuthController {
   @Require(Permission.CUSTOMER_READ)
   @Get('profile')
   async getProfile(@CurrentUser() user: CustomerJwtPayload) {
+    assertCustomerPrincipal(user);
     return this.otpService.getProfile(user.org, user.sub);
   }
 
@@ -252,6 +254,7 @@ export class CustomerAuthController {
     @CurrentUser() user: CustomerJwtPayload,
     @Body() dto: UpdateProfileDto,
   ) {
+    assertCustomerPrincipal(user);
     return this.otpService.updateProfile(user.org, user.sub, dto.displayName);
   }
 
@@ -260,6 +263,7 @@ export class CustomerAuthController {
    * List saved diner profiles owned strictly by the authenticated customer.
    */
   @Require(Permission.CUSTOMER_READ)
+  @RequireFeature(FeatureKey.SAVED_TASTE_PROFILES)
   @Get('diner-profiles')
   async listDinerProfiles(@CurrentUser() user: CustomerJwtPayload) {
     assertCustomerPrincipal(user);
@@ -271,6 +275,7 @@ export class CustomerAuthController {
    * Create a new diner profile owned strictly by the authenticated customer.
    */
   @Require(Permission.CUSTOMER_UPDATE)
+  @RequireFeature(FeatureKey.SAVED_TASTE_PROFILES)
   @Post('diner-profiles')
   @HttpCode(201)
   async createDinerProfile(
@@ -286,6 +291,7 @@ export class CustomerAuthController {
    * Update an owned diner profile.
    */
   @Require(Permission.CUSTOMER_UPDATE)
+  @RequireFeature(FeatureKey.SAVED_TASTE_PROFILES)
   @Patch('diner-profiles/:id')
   async updateDinerProfile(
     @CurrentUser() user: CustomerJwtPayload,
@@ -301,6 +307,7 @@ export class CustomerAuthController {
    * Remove an owned diner profile.
    */
   @Require(Permission.CUSTOMER_UPDATE)
+  @RequireFeature(FeatureKey.SAVED_TASTE_PROFILES)
   @Delete('diner-profiles/:id')
   @HttpCode(200)
   async deleteDinerProfileById(
@@ -316,6 +323,7 @@ export class CustomerAuthController {
    * Remove an owned diner profile via POST body for HTTP clients without DELETE body support.
    */
   @Require(Permission.CUSTOMER_UPDATE)
+  @RequireFeature(FeatureKey.SAVED_TASTE_PROFILES)
   @Post('diner-profiles/delete')
   @HttpCode(200)
   async deleteDinerProfile(

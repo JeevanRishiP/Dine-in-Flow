@@ -1,8 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { withTenantContextRaw } from '../../db/client.js';
 import { hashPassword } from './crypto.js';
-import { ErrorCode } from '@dineflow/contracts';
+import { BillingMode, ErrorCode, FeatureKey, PrebookFireMode, TableSharingMode } from '@dineflow/contracts';
 import { domainError } from '../../common/errors/domain-error.js';
+import { assertStaffOutletAccess } from '../../common/utils/outlet-scope.utils.js';
+import { EntitlementsService } from '../entitlements/entitlements.service.js';
 
 export type ManagedStaffRole =
   | 'OWNER'
@@ -90,6 +92,10 @@ function assertOwnerActor(actorRole: string): void {
  */
 @Injectable()
 export class StaffManagementService {
+  constructor(
+    @Optional() private readonly entitlementsService?: EntitlementsService,
+  ) {}
+
   async listDirectory(orgId: string): Promise<StaffDirectoryResponse> {
     return withTenantContextRaw(orgId, async (client) => {
       const orgRes = await client.query<{ id: string; slug: string; name: string }>(
@@ -105,9 +111,23 @@ export class StaffManagementService {
         id: string;
         name: string;
         address: string | null;
+        billing_mode: string | null;
+        table_sharing_mode?: string | null;
+        kitchen_can_mark_served?: boolean | null;
+        attention_threshold_minutes: number | null;
+        bill_attention_threshold_minutes: number | null;
+        gst_regime?: string | null;
+        gst_mode?: string | null;
+        default_gst_rate_bps?: number | null;
+        gstin?: string | null;
+        fssai_number?: string | null;
+        upi_vpa?: string | null;
+        upi_merchant_name?: string | null;
         is_active: boolean;
       }>(
-        `SELECT id, name, address, is_active
+        `SELECT id, name, address, billing_mode, prebook_fire_mode, table_sharing_mode,
+                kitchen_can_mark_served, attention_threshold_minutes, bill_attention_threshold_minutes,
+                gst_regime, gst_mode, default_gst_rate_bps, gstin, fssai_number, upi_vpa, upi_merchant_name, is_active
          FROM outlets
          WHERE org_id = $1
          ORDER BY created_at ASC, name ASC`,
@@ -168,6 +188,34 @@ export class StaffManagementService {
           id: o.id,
           name: o.name,
           address: o.address,
+          billingMode: o.billing_mode === BillingMode.PAY_AT_END ? BillingMode.PAY_AT_END : BillingMode.PAY_UPFRONT,
+          prebookFireMode:
+            (o as { prebook_fire_mode?: string | null }).prebook_fire_mode === PrebookFireMode.ON_GUEST_CHECKIN
+              ? PrebookFireMode.ON_GUEST_CHECKIN
+              : PrebookFireMode.AUTO_ON_TIME,
+          prebook_fire_mode:
+            (o as { prebook_fire_mode?: string | null }).prebook_fire_mode === PrebookFireMode.ON_GUEST_CHECKIN
+              ? PrebookFireMode.ON_GUEST_CHECKIN
+              : PrebookFireMode.AUTO_ON_TIME,
+          tableSharingMode:
+            o.table_sharing_mode === TableSharingMode.SHARED_COMMUNAL
+              ? TableSharingMode.SHARED_COMMUNAL
+              : TableSharingMode.PRIVATE_PARTY,
+          table_sharing_mode:
+            o.table_sharing_mode === TableSharingMode.SHARED_COMMUNAL
+              ? TableSharingMode.SHARED_COMMUNAL
+              : TableSharingMode.PRIVATE_PARTY,
+          kitchenCanMarkServed: Boolean(o.kitchen_can_mark_served),
+          kitchen_can_mark_served: Boolean(o.kitchen_can_mark_served),
+          attentionThresholdMinutes: o.attention_threshold_minutes ?? 45,
+          billAttentionThresholdMinutes: o.bill_attention_threshold_minutes ?? 15,
+          gstRegime: o.gst_regime ?? 'REGULAR',
+          gstMode: o.gst_mode ?? 'EXCLUSIVE',
+          defaultGstRateBps: Number(o.default_gst_rate_bps ?? 500),
+          gstin: o.gstin ?? null,
+          fssaiNumber: o.fssai_number ?? null,
+          upiVpa: o.upi_vpa ?? null,
+          upiMerchantName: o.upi_merchant_name ?? null,
           isActive: o.is_active,
         })),
         staff: staffRes.rows.map((row) => ({
@@ -221,6 +269,21 @@ export class StaffManagementService {
           if (!outletCheck.rows[0]) {
             throw domainError(ErrorCode.NOT_FOUND, 'Selected hotel/outlet was not found in this organization.', 404);
           }
+        }
+
+        if (this.entitlementsService) {
+          const { rows: staffCountRows } = await client.query<{ cnt: string }>(
+            `SELECT COUNT(*)::text AS cnt
+             FROM staff_users
+             WHERE org_id = $1 AND is_active = TRUE`,
+            [orgId],
+          );
+          await this.entitlementsService.assertQuotaAvailable(
+            orgId,
+            'staff',
+            Number(staffCountRows[0]?.cnt ?? 0),
+            client,
+          );
         }
 
         const internalEmail =
@@ -523,23 +586,44 @@ export class StaffManagementService {
 
   // ─── Outlets & Organization Management ─────────────────────────────────────
 
-  async listOutlets(orgId: string) {
+  async listOutlets(orgId: string, staffOutletId?: string) {
     return withTenantContextRaw(orgId, async (client) => {
+      const params: unknown[] = [orgId];
+      let outletClause = '';
+      if (staffOutletId) {
+        params.push(staffOutletId);
+        outletClause = `AND id = $${params.length}`;
+      }
       const res = await client.query(
-        `SELECT id, org_id, name, address, timezone, settings, is_active, created_at, updated_at
+        `SELECT id, org_id, name, address, timezone, settings, billing_mode, prebook_fire_mode,
+                prebook_fire_mode AS "prebookFireMode",
+                table_sharing_mode, table_sharing_mode AS "tableSharingMode",
+                COALESCE(kitchen_can_mark_served, FALSE) AS kitchen_can_mark_served,
+                COALESCE(kitchen_can_mark_served, FALSE) AS "kitchenCanMarkServed",
+                attention_threshold_minutes, bill_attention_threshold_minutes,
+                gst_regime, gst_mode, default_gst_rate_bps, gstin, fssai_number, upi_vpa, upi_merchant_name,
+                is_active, created_at, updated_at
          FROM outlets
-         WHERE org_id = $1
+         WHERE org_id = $1 ${outletClause}
          ORDER BY name ASC`,
-        [orgId],
+        params,
       );
       return res.rows;
     });
   }
 
-  async getOutlet(orgId: string, outletId: string) {
+  async getOutlet(orgId: string, outletId: string, staffOutletId?: string) {
+    assertStaffOutletAccess(staffOutletId, outletId);
     return withTenantContextRaw(orgId, async (client) => {
       const res = await client.query(
-        `SELECT id, org_id, name, address, timezone, settings, is_active, created_at, updated_at
+        `SELECT id, org_id, name, address, timezone, settings, billing_mode, prebook_fire_mode,
+                prebook_fire_mode AS "prebookFireMode",
+                table_sharing_mode, table_sharing_mode AS "tableSharingMode",
+                COALESCE(kitchen_can_mark_served, FALSE) AS kitchen_can_mark_served,
+                COALESCE(kitchen_can_mark_served, FALSE) AS "kitchenCanMarkServed",
+                attention_threshold_minutes, bill_attention_threshold_minutes,
+                gst_regime, gst_mode, default_gst_rate_bps, gstin, fssai_number, upi_vpa, upi_merchant_name,
+                is_active, created_at, updated_at
          FROM outlets
          WHERE org_id = $1 AND id = $2`,
         [orgId, outletId],
@@ -552,19 +636,117 @@ export class StaffManagementService {
   async createOutlet(
     orgId: string,
     actorId: string,
-    input: { name: string; address?: string; timezone?: string; settings?: Record<string, unknown> },
+    input: {
+      name: string;
+      address?: string;
+      timezone?: string;
+      settings?: Record<string, unknown>;
+      billing_mode?: BillingMode;
+      billingMode?: BillingMode;
+      prebook_fire_mode?: PrebookFireMode;
+      prebookFireMode?: PrebookFireMode;
+      table_sharing_mode?: TableSharingMode;
+      tableSharingMode?: TableSharingMode;
+      kitchen_can_mark_served?: boolean;
+      kitchenCanMarkServed?: boolean;
+      attention_threshold_minutes?: number;
+      attentionThresholdMinutes?: number;
+      bill_attention_threshold_minutes?: number;
+      billAttentionThresholdMinutes?: number;
+      gst_regime?: string;
+      gstRegime?: string;
+      gst_mode?: string;
+      gstMode?: string;
+      default_gst_rate_bps?: number;
+      defaultGstRateBps?: number;
+      gstin?: string | null;
+      fssai_number?: string | null;
+      fssaiNumber?: string | null;
+      upi_vpa?: string | null;
+      upiVpa?: string | null;
+      upi_merchant_name?: string | null;
+      upiMerchantName?: string | null;
+    },
   ) {
     return withTenantContextRaw(orgId, async (client) => {
+      if (this.entitlementsService) {
+        const { rows: outletCountRows } = await client.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+           FROM outlets
+           WHERE org_id = $1 AND is_active = TRUE`,
+          [orgId],
+        );
+        await this.entitlementsService.assertQuotaAvailable(
+          orgId,
+          'outlets',
+          Number(outletCountRows[0]?.cnt ?? 0),
+          client,
+        );
+      }
+
+      const billingMode = input.billingMode ?? input.billing_mode ?? BillingMode.PAY_UPFRONT;
+      const prebookFireMode =
+        input.prebookFireMode ?? input.prebook_fire_mode ?? PrebookFireMode.AUTO_ON_TIME;
+      const tableSharingMode =
+        input.tableSharingMode ?? input.table_sharing_mode ?? TableSharingMode.PRIVATE_PARTY;
+      const kitchenCanMarkServed = Boolean(
+        input.kitchenCanMarkServed ?? input.kitchen_can_mark_served ?? false,
+      );
+      if (billingMode === BillingMode.PAY_AT_END && this.entitlementsService) {
+        await this.entitlementsService.assertFeatureEnabled(
+          orgId,
+          FeatureKey.PAY_AT_END_POSTPAID,
+          client,
+        );
+      }
+
+      const attentionThresholdMinutes =
+        input.attentionThresholdMinutes ?? input.attention_threshold_minutes ?? 45;
+      const billAttentionThresholdMinutes =
+        input.billAttentionThresholdMinutes ?? input.bill_attention_threshold_minutes ?? 15;
+      const gstRegime = input.gstRegime ?? input.gst_regime ?? 'REGULAR';
+      const gstMode = input.gstMode ?? input.gst_mode ?? 'EXCLUSIVE';
+      const defaultGstRateBps = input.defaultGstRateBps ?? input.default_gst_rate_bps ?? 500;
+      const gstin = input.gstin ? input.gstin.trim().toUpperCase() : null;
+      const fssaiNumber = (input.fssaiNumber ?? input.fssai_number)?.trim() || null;
+      const upiVpa = (input.upiVpa ?? input.upi_vpa)?.trim() || null;
+      const upiMerchantName = (input.upiMerchantName ?? input.upi_merchant_name)?.trim() || null;
+
       const res = await client.query(
-        `INSERT INTO outlets (org_id, name, address, timezone, settings, is_active)
-         VALUES ($1, $2, $3, $4, $5::jsonb, true)
-         RETURNING id, org_id, name, address, timezone, settings, is_active, created_at, updated_at`,
+        `INSERT INTO outlets (
+           org_id, name, address, timezone, settings, billing_mode, prebook_fire_mode, table_sharing_mode,
+           kitchen_can_mark_served, attention_threshold_minutes, bill_attention_threshold_minutes,
+           gst_regime, gst_mode, default_gst_rate_bps, gstin, fssai_number, upi_vpa, upi_merchant_name,
+           is_active
+         )
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, true)
+         RETURNING id, org_id, name, address, timezone, settings, billing_mode, prebook_fire_mode,
+                   prebook_fire_mode AS "prebookFireMode",
+                   table_sharing_mode, table_sharing_mode AS "tableSharingMode",
+                   COALESCE(kitchen_can_mark_served, FALSE) AS kitchen_can_mark_served,
+                   COALESCE(kitchen_can_mark_served, FALSE) AS "kitchenCanMarkServed",
+                   attention_threshold_minutes, bill_attention_threshold_minutes,
+                   gst_regime, gst_mode, default_gst_rate_bps, gstin, fssai_number, upi_vpa, upi_merchant_name,
+                   is_active, created_at, updated_at`,
         [
           orgId,
           input.name.trim(),
           input.address?.trim() || null,
           input.timezone || 'Asia/Kolkata',
           JSON.stringify(input.settings || {}),
+          billingMode,
+          prebookFireMode,
+          tableSharingMode,
+          kitchenCanMarkServed,
+          attentionThresholdMinutes,
+          billAttentionThresholdMinutes,
+          gstRegime,
+          gstMode,
+          defaultGstRateBps,
+          gstin,
+          fssaiNumber,
+          upiVpa,
+          upiMerchantName,
         ],
       );
       await client.query(
@@ -580,12 +762,83 @@ export class StaffManagementService {
     orgId: string,
     actorId: string,
     outletId: string,
-    input: { name?: string; address?: string; timezone?: string; settings?: Record<string, unknown>; isActive?: boolean },
+    input: {
+      name?: string;
+      address?: string;
+      timezone?: string;
+      settings?: Record<string, unknown>;
+      billing_mode?: BillingMode;
+      billingMode?: BillingMode;
+      prebook_fire_mode?: PrebookFireMode;
+      prebookFireMode?: PrebookFireMode;
+      table_sharing_mode?: TableSharingMode;
+      tableSharingMode?: TableSharingMode;
+      kitchen_can_mark_served?: boolean;
+      kitchenCanMarkServed?: boolean;
+      attention_threshold_minutes?: number;
+      attentionThresholdMinutes?: number;
+      bill_attention_threshold_minutes?: number;
+      billAttentionThresholdMinutes?: number;
+      gst_regime?: string;
+      gstRegime?: string;
+      gst_mode?: string;
+      gstMode?: string;
+      default_gst_rate_bps?: number;
+      defaultGstRateBps?: number;
+      gstin?: string | null;
+      fssai_number?: string | null;
+      fssaiNumber?: string | null;
+      upi_vpa?: string | null;
+      upiVpa?: string | null;
+      upi_merchant_name?: string | null;
+      upiMerchantName?: string | null;
+      isActive?: boolean;
+    },
+    actorRole?: string,
+    staffOutletId?: string,
   ) {
+    assertStaffOutletAccess(staffOutletId, outletId);
+    if (actorRole && actorRole !== 'OWNER' && actorRole !== 'SUPER_ADMIN') {
+      const touchesSensitiveBillingOrCompliance =
+        input.billingMode !== undefined ||
+        input.billing_mode !== undefined ||
+        input.gstRegime !== undefined ||
+        input.gst_regime !== undefined ||
+        input.gstMode !== undefined ||
+        input.gst_mode !== undefined ||
+        input.defaultGstRateBps !== undefined ||
+        input.default_gst_rate_bps !== undefined ||
+        input.gstin !== undefined ||
+        input.fssaiNumber !== undefined ||
+        input.fssai_number !== undefined ||
+        input.upiVpa !== undefined ||
+        input.upi_vpa !== undefined ||
+        input.upiMerchantName !== undefined ||
+        input.upi_merchant_name !== undefined ||
+        input.isActive !== undefined;
+      if (touchesSensitiveBillingOrCompliance) {
+        throw domainError(
+          ErrorCode.FORBIDDEN,
+          'Only organization owners may modify GST, FSSAI, payout UPI, billing mode, or outlet active status.',
+          403,
+        );
+      }
+    }
     return withTenantContextRaw(orgId, async (client) => {
       await this.getOutlet(orgId, outletId);
+      const requestedBillingMode = input.billingMode ?? input.billing_mode;
+      if (requestedBillingMode === BillingMode.PAY_AT_END && this.entitlementsService) {
+        await this.entitlementsService.assertFeatureEnabled(
+          orgId,
+          FeatureKey.PAY_AT_END_POSTPAID,
+          client,
+        );
+      }
+
       const sets: string[] = [];
       const params: unknown[] = [orgId, outletId];
+      let taxConfigChanged = false;
+      let serviceSettingChanged = false;
 
       if (input.name !== undefined) {
         params.push(input.name.trim());
@@ -603,6 +856,87 @@ export class StaffManagementService {
         params.push(JSON.stringify(input.settings));
         sets.push(`settings = $${params.length}::jsonb`);
       }
+      if (requestedBillingMode !== undefined) {
+        params.push(requestedBillingMode);
+        sets.push(`billing_mode = $${params.length}`);
+      }
+      const requestedPrebookFireMode = input.prebookFireMode ?? input.prebook_fire_mode;
+      if (requestedPrebookFireMode !== undefined) {
+        params.push(requestedPrebookFireMode);
+        sets.push(`prebook_fire_mode = $${params.length}`);
+      }
+      const requestedTableSharingMode = input.tableSharingMode ?? input.table_sharing_mode;
+      if (requestedTableSharingMode !== undefined) {
+        params.push(requestedTableSharingMode);
+        sets.push(`table_sharing_mode = $${params.length}`);
+        serviceSettingChanged = true;
+      }
+      const requestedKitchenCanMarkServed =
+        input.kitchenCanMarkServed ?? input.kitchen_can_mark_served;
+      if (requestedKitchenCanMarkServed !== undefined) {
+        params.push(Boolean(requestedKitchenCanMarkServed));
+        sets.push(`kitchen_can_mark_served = $${params.length}`);
+        serviceSettingChanged = true;
+      }
+      const requestedAttentionThreshold =
+        input.attentionThresholdMinutes ?? input.attention_threshold_minutes;
+      if (requestedAttentionThreshold !== undefined) {
+        params.push(requestedAttentionThreshold);
+        sets.push(`attention_threshold_minutes = $${params.length}`);
+      }
+      const requestedBillThreshold =
+        input.billAttentionThresholdMinutes ?? input.bill_attention_threshold_minutes;
+      if (requestedBillThreshold !== undefined) {
+        params.push(requestedBillThreshold);
+        sets.push(`bill_attention_threshold_minutes = $${params.length}`);
+      }
+      const requestedGstRegime = input.gstRegime ?? input.gst_regime;
+      if (requestedGstRegime !== undefined) {
+        params.push(requestedGstRegime);
+        sets.push(`gst_regime = $${params.length}`);
+        taxConfigChanged = true;
+      }
+      const requestedGstMode = input.gstMode ?? input.gst_mode;
+      if (requestedGstMode !== undefined) {
+        params.push(requestedGstMode);
+        sets.push(`gst_mode = $${params.length}`);
+        taxConfigChanged = true;
+      }
+      const requestedDefaultGstRateBps =
+        input.defaultGstRateBps ?? input.default_gst_rate_bps;
+      if (requestedDefaultGstRateBps !== undefined) {
+        params.push(requestedDefaultGstRateBps);
+        sets.push(`default_gst_rate_bps = $${params.length}`);
+        taxConfigChanged = true;
+      }
+      if (input.gstin !== undefined) {
+        params.push(input.gstin ? input.gstin.trim().toUpperCase() : null);
+        sets.push(`gstin = $${params.length}`);
+        taxConfigChanged = true;
+      }
+      const hasFssaiUpdate = input.fssaiNumber !== undefined || input.fssai_number !== undefined;
+      if (hasFssaiUpdate) {
+        const val = input.fssaiNumber !== undefined ? input.fssaiNumber : input.fssai_number;
+        params.push(val ? val.trim() : null);
+        sets.push(`fssai_number = $${params.length}`);
+        taxConfigChanged = true;
+      }
+      const hasUpiVpaUpdate = input.upiVpa !== undefined || input.upi_vpa !== undefined;
+      if (hasUpiVpaUpdate) {
+        const val = input.upiVpa !== undefined ? input.upiVpa : input.upi_vpa;
+        params.push(val ? val.trim() : null);
+        sets.push(`upi_vpa = $${params.length}`);
+        taxConfigChanged = true;
+      }
+      const hasUpiNameUpdate =
+        input.upiMerchantName !== undefined || input.upi_merchant_name !== undefined;
+      if (hasUpiNameUpdate) {
+        const val =
+          input.upiMerchantName !== undefined ? input.upiMerchantName : input.upi_merchant_name;
+        params.push(val ? val.trim() : null);
+        sets.push(`upi_merchant_name = $${params.length}`);
+        taxConfigChanged = true;
+      }
       if (input.isActive !== undefined) {
         params.push(input.isActive);
         sets.push(`is_active = $${params.length}`);
@@ -619,6 +953,20 @@ export class StaffManagementService {
            VALUES ($1, $2, 'staff', 'outlet.updated', 'outlet', $3, $4::jsonb)`,
           [orgId, actorId, outletId, JSON.stringify(input)],
         );
+        if (serviceSettingChanged) {
+          await client.query(
+            `INSERT INTO audit_logs (org_id, actor_id, actor_type, action, resource, resource_id, metadata)
+             VALUES ($1, $2, 'staff', 'OUTLET_SETTINGS_UPDATED', 'outlet', $3, $4::jsonb)`,
+            [orgId, actorId, outletId, JSON.stringify(input)],
+          );
+        }
+        if (taxConfigChanged) {
+          await client.query(
+            `INSERT INTO audit_logs (org_id, actor_id, actor_type, action, resource, resource_id, metadata)
+             VALUES ($1, $2, 'staff', 'OUTLET_TAX_CONFIG_UPDATED', 'outlet', $3, $4::jsonb)`,
+            [orgId, actorId, outletId, JSON.stringify(input)],
+          );
+        }
       }
       return this.getOutlet(orgId, outletId);
     });

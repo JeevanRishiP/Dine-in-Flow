@@ -16,6 +16,7 @@ import { Require } from '../../common/decorators/auth.decorators.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { StaffJwtPayload } from './token.service.js';
 import { StaffManagementService } from './staff-management.service.js';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 const ManagedRoleEnum = z.enum([
   'OWNER',
@@ -32,7 +33,7 @@ const CreateStaffSchema = z
     username: z.string().trim().min(2).max(64),
     password: z.string().min(4).max(128),
     role: ManagedRoleEnum,
-    outletId: z.string().uuid().nullable().optional(),
+    outletId: pgUuid().nullable().optional(),
     phone: z.string().trim().max(32).nullable().optional(),
     email: z.string().trim().email().nullable().optional(),
   })
@@ -44,7 +45,7 @@ const UpdateStaffSchema = z
     username: z.string().trim().min(2).max(64).optional(),
     password: z.string().min(4).max(128).optional(),
     role: ManagedRoleEnum.optional(),
-    outletId: z.string().uuid().nullable().optional(),
+    outletId: pgUuid().nullable().optional(),
     phone: z.string().trim().max(32).nullable().optional(),
     isActive: z.boolean().optional(),
   })
