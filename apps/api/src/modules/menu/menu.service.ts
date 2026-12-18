@@ -1,9 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { getPool, withTenantContext } from '../../db/client.js';
 import { getRedis } from '../../common/redis/redis.client.js';
 import { domainError } from '../../common/errors/domain-error.js';
-import { ErrorCode } from '@dineflow/contracts';
+import { assertStaffOutletAccess, resolveScopedOutletId } from '../../common/utils/outlet-scope.utils.js';
+import { ErrorCode, FeatureKey } from '@dineflow/contracts';
 import { MediaService } from './media.service.js';
+import { EntitlementsService } from '../entitlements/entitlements.service.js';
 import type {
   CreateCategoryDto,
   UpdateCategoryDto,
@@ -16,6 +18,8 @@ import type {
   CreateModifierDto,
   UpdateModifierDto,
   MenuQueryDto,
+  CreateKitchenStationDto,
+  UpdateKitchenStationDto,
 } from './menu.dto.js';
 import type { z } from 'zod';
 import type { ComboComponentInputSchema } from './menu.dto.js';
@@ -29,7 +33,252 @@ type ComboComponentInput = z.infer<typeof ComboComponentInputSchema>;
  */
 @Injectable()
 export class MenuService {
-  constructor(private readonly mediaService: MediaService) {}
+  constructor(
+    private readonly mediaService: MediaService,
+    @Optional() private readonly entitlementsService?: EntitlementsService,
+  ) {}
+
+  // ─── Kitchen Stations (Multi-Station KDS) ───────────────────────────────────
+
+  async listKitchenStations(
+    orgId: string,
+    outletId?: string,
+    includeInactive = false,
+  ) {
+    if (this.entitlementsService) {
+      const enabled = await this.entitlementsService.isFeatureEnabled(
+        orgId,
+        FeatureKey.MULTI_STATION_KDS,
+      );
+      if (!enabled) {
+        return [];
+      }
+    }
+
+    return withTenantContext(orgId, async (db) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const client = (db as any).session?.client ?? (db as any);
+      const params: unknown[] = [orgId];
+      const clauses = ['ks.org_id = $1'];
+      if (outletId) {
+        params.push(outletId);
+        clauses.push(`ks.outlet_id = $${params.length}`);
+      }
+      if (!includeInactive) {
+        clauses.push('ks.is_active = true');
+      }
+      const { rows } = await client.query(
+        `SELECT ks.id, ks.org_id, ks.outlet_id, ks.name, ks.code,
+                ks.color_hex, ks.color_hex AS "colorHex",
+                ks.sort_order, ks.sort_order AS "sortOrder",
+                ks.is_active, ks.is_active AS "isActive",
+                COUNT(mi.id) FILTER (WHERE mi.is_active = true)::int AS assigned_items_count,
+                ks.created_at, ks.updated_at
+         FROM kitchen_stations ks
+         LEFT JOIN menu_items mi ON mi.station_id = ks.id AND mi.org_id = ks.org_id
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY ks.id
+         ORDER BY ks.sort_order ASC, ks.name ASC`,
+        params,
+      );
+      return rows;
+    });
+  }
+
+  async createKitchenStation(
+    orgId: string,
+    dto: CreateKitchenStationDto,
+    actorId: string,
+    staffOutletId?: string,
+  ) {
+    const targetOutletId = resolveScopedOutletId(
+      staffOutletId,
+      dto.outlet_id ?? dto.outletId,
+    );
+    if (!targetOutletId) {
+      throw domainError(
+        ErrorCode.VALIDATION_ERROR,
+        'outlet_id is required to create a kitchen station.',
+        400,
+      );
+    }
+
+    const name = dto.name.trim();
+    const code = dto.code.trim().toUpperCase();
+    const colorHex = dto.color_hex ?? dto.colorHex ?? '#38bdf8';
+    const sortOrder = dto.sort_order ?? dto.sortOrder ?? 0;
+    const isActive = dto.is_active ?? dto.isActive ?? true;
+
+    return withTenantContext(orgId, async (db) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const client = (db as any).session?.client ?? (db as any);
+      const { rows: dupRows } = await client.query(
+        `SELECT id FROM kitchen_stations
+         WHERE org_id = $1 AND outlet_id = $2 AND LOWER(code) = LOWER($3)
+         LIMIT 1`,
+        [orgId, targetOutletId, code],
+      );
+      if (dupRows[0]) {
+        throw domainError(
+          ErrorCode.CONFLICT,
+          `Kitchen station with code '${code}' already exists for this outlet.`,
+          409,
+        );
+      }
+
+      const { rows } = await client.query(
+        `INSERT INTO kitchen_stations (org_id, outlet_id, name, code, color_hex, sort_order, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, org_id, outlet_id, name, code,
+                   color_hex, color_hex AS "colorHex",
+                   sort_order, sort_order AS "sortOrder",
+                   is_active, is_active AS "isActive",
+                   created_at, updated_at`,
+        [orgId, targetOutletId, name, code, colorHex, sortOrder, isActive],
+      );
+      const created = rows[0] as Record<string, unknown>;
+      await this._auditLog(client, orgId, actorId, 'kitchen_stations', String(created['id']), 'INSERT', null, created);
+      return created;
+    });
+  }
+
+  async updateKitchenStation(
+    orgId: string,
+    id: string,
+    dto: UpdateKitchenStationDto,
+    actorId: string,
+    staffOutletId?: string,
+  ) {
+    return withTenantContext(orgId, async (db) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const client = (db as any).session?.client ?? (db as any);
+      const { rows: curRows } = await client.query(
+        `SELECT id, org_id, outlet_id, name, code, color_hex, sort_order, is_active
+         FROM kitchen_stations
+         WHERE id = $1 AND org_id = $2`,
+        [id, orgId],
+      );
+      const current = curRows[0] as Record<string, unknown> | undefined;
+      if (!current) {
+        throw domainError(ErrorCode.NOT_FOUND, 'Kitchen station not found.', 404);
+      }
+      const stationOutletId = current['outlet_id'] as string;
+      assertStaffOutletAccess(staffOutletId, stationOutletId);
+
+      const nextCode = dto.code !== undefined ? dto.code.trim().toUpperCase() : undefined;
+      if (nextCode && nextCode.toLowerCase() !== String(current['code']).toLowerCase()) {
+        const { rows: dupRows } = await client.query(
+          `SELECT id FROM kitchen_stations
+           WHERE org_id = $1 AND outlet_id = $2 AND LOWER(code) = LOWER($3) AND id <> $4
+           LIMIT 1`,
+          [orgId, stationOutletId, nextCode, id],
+        );
+        if (dupRows[0]) {
+          throw domainError(
+            ErrorCode.CONFLICT,
+            `Kitchen station with code '${nextCode}' already exists for this outlet.`,
+            409,
+          );
+        }
+      }
+
+      const { rows } = await client.query(
+        `UPDATE kitchen_stations
+         SET name       = COALESCE($2, name),
+             code       = COALESCE($3, code),
+             color_hex  = COALESCE($4, color_hex),
+             sort_order = COALESCE($5, sort_order),
+             is_active  = COALESCE($6, is_active),
+             updated_at = now()
+         WHERE id = $1 AND org_id = $7
+         RETURNING id, org_id, outlet_id, name, code,
+                   color_hex, color_hex AS "colorHex",
+                   sort_order, sort_order AS "sortOrder",
+                   is_active, is_active AS "isActive",
+                   created_at, updated_at`,
+        [
+          id,
+          dto.name?.trim() ?? null,
+          nextCode ?? null,
+          dto.color_hex ?? dto.colorHex ?? null,
+          dto.sort_order ?? dto.sortOrder ?? null,
+          dto.is_active ?? dto.isActive ?? null,
+          orgId,
+        ],
+      );
+      const updated = rows[0] as Record<string, unknown>;
+      await this._bumpMenuVersion(client, orgId, stationOutletId);
+      await this._auditLog(client, orgId, actorId, 'kitchen_stations', id, 'UPDATE', current, updated);
+      return updated;
+    });
+  }
+
+  async deleteKitchenStation(
+    orgId: string,
+    id: string,
+    actorId: string,
+    staffOutletId?: string,
+  ) {
+    return withTenantContext(orgId, async (db) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const client = (db as any).session?.client ?? (db as any);
+      const { rows: curRows } = await client.query(
+        `SELECT id, outlet_id, name, code FROM kitchen_stations WHERE id = $1 AND org_id = $2`,
+        [id, orgId],
+      );
+      const current = curRows[0] as Record<string, unknown> | undefined;
+      if (!current) {
+        throw domainError(ErrorCode.NOT_FOUND, 'Kitchen station not found.', 404);
+      }
+      const stationOutletId = current['outlet_id'] as string;
+      assertStaffOutletAccess(staffOutletId, stationOutletId);
+
+      await client.query(
+        `UPDATE menu_items SET station_id = NULL, updated_at = now()
+         WHERE org_id = $1 AND station_id = $2`,
+        [orgId, id],
+      );
+      await client.query(
+        `UPDATE order_items SET station_id = NULL, updated_at = now()
+         WHERE org_id = $1 AND station_id = $2 AND status NOT IN ('SERVED', 'CANCELLED')`,
+        [orgId, id],
+      );
+      await client.query(
+        `DELETE FROM kitchen_stations WHERE id = $1 AND org_id = $2`,
+        [id, orgId],
+      );
+      await this._bumpMenuVersion(client, orgId, stationOutletId);
+      await this._auditLog(client, orgId, actorId, 'kitchen_stations', id, 'DELETE', current, null);
+      return { deleted: true, id };
+    });
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async _validateStationForOutlet(
+    client: any,
+    orgId: string,
+    stationId: string,
+    expectedOutletId?: string | null,
+  ) {
+    const { rows } = await client.query(
+      `SELECT id, outlet_id, is_active FROM kitchen_stations WHERE id = $1 AND org_id = $2`,
+      [stationId, orgId],
+    );
+    const st = rows[0] as { id: string; outlet_id: string; is_active: boolean } | undefined;
+    if (!st) {
+      throw domainError(ErrorCode.NOT_FOUND, 'Kitchen station not found.', 404);
+    }
+    if (!st.is_active) {
+      throw domainError(ErrorCode.CONFLICT, 'Kitchen station is inactive.', 409);
+    }
+    if (expectedOutletId && st.outlet_id !== expectedOutletId) {
+      throw domainError(
+        ErrorCode.VALIDATION_ERROR,
+        'Kitchen station belongs to a different outlet.',
+        400,
+      );
+    }
+  }
 
   async getPresignedUploadUrl(
     orgId: string, itemId: string,
@@ -46,13 +295,13 @@ export class MenuService {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- drizzle wraps pg client
       const client = (db as any).session?.client ?? (db as any);
       const sql = outletId
-        ? `SELECT id, name, name_i18n, outlet_id, sort_order, is_active, created_at
+        ? `SELECT id, name, name_i18n, outlet_id, sort_order, gst_rate_bps, is_active, created_at
            FROM menu_categories
            WHERE org_id = $1
              AND is_active = true
              AND (outlet_id IS NULL OR outlet_id = $2)
            ORDER BY sort_order, name`
-        : `SELECT id, name, name_i18n, outlet_id, sort_order, is_active, created_at
+        : `SELECT id, name, name_i18n, outlet_id, sort_order, gst_rate_bps, is_active, created_at
            FROM menu_categories
            WHERE org_id = $1
              AND is_active = true
@@ -67,15 +316,23 @@ export class MenuService {
     return withTenantContext(orgId, async (db) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const client = (db as any).session?.client ?? (db as any);
+      const gstRateBps = dto.gst_rate_bps !== undefined ? dto.gst_rate_bps : dto.gstRateBps;
       const { rows } = await client.query(
-        `INSERT INTO menu_categories (org_id, outlet_id, name, name_i18n, sort_order)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id`,
-        [orgId, dto.outlet_id ?? null, dto.name, JSON.stringify(dto.name_i18n ?? {}), dto.sort_order],
+        `INSERT INTO menu_categories (org_id, outlet_id, name, name_i18n, sort_order, gst_rate_bps)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, gst_rate_bps`,
+        [
+          orgId,
+          dto.outlet_id ?? null,
+          dto.name,
+          JSON.stringify(dto.name_i18n ?? {}),
+          dto.sort_order,
+          gstRateBps ?? null,
+        ],
       );
       await this._bumpMenuVersion(client, orgId, dto.outlet_id);
       await this._auditLog(client, orgId, actorId, 'menu_categories', (rows[0] as { id: string }).id, 'INSERT', null, dto);
-      return rows[0] as { id: string };
+      return rows[0] as { id: string; gst_rate_bps: number | null };
     });
   }
 
@@ -84,26 +341,32 @@ export class MenuService {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const client = (db as any).session?.client ?? (db as any);
       const existing = await this._findCategory(client, id);
+      const hasGstRateUpdate = dto.gst_rate_bps !== undefined || dto.gstRateBps !== undefined;
+      const requestedGstRateBps =
+        dto.gst_rate_bps !== undefined ? dto.gst_rate_bps : dto.gstRateBps;
       const { rows } = await client.query(
         `UPDATE menu_categories
          SET name = COALESCE($2, name),
              name_i18n = COALESCE($3::jsonb, name_i18n),
              sort_order = COALESCE($4, sort_order),
              is_active = COALESCE($5, is_active),
+             gst_rate_bps = CASE WHEN $6::boolean THEN $7 ELSE gst_rate_bps END,
              updated_at = now()
          WHERE id = $1
-         RETURNING id`,
+         RETURNING id, gst_rate_bps`,
         [
           id,
           dto.name ?? null,
           dto.name_i18n ? JSON.stringify(dto.name_i18n) : null,
           dto.sort_order ?? null,
           dto.is_active ?? null,
+          hasGstRateUpdate,
+          requestedGstRateBps ?? null,
         ],
       );
       await this._bumpMenuVersion(client, orgId, existing['outlet_id'] as string | undefined);
       await this._auditLog(client, orgId, actorId, 'menu_categories', id, 'UPDATE', existing, dto);
-      return rows[0] as { id: string };
+      return rows[0] as { id: string; gst_rate_bps: number | null };
     });
   }
 
@@ -164,7 +427,12 @@ export class MenuService {
                 mi.description_i18n, mi.price_paise, mi.veg_type, mi.allergens,
                 mi.is_available, mi.sort_order, mi.prep_time_min, mi.calories,
                 mi.spice_level, mi.rating, mi.orders_count, mi.allow_half_portion, mi.half_price_paise,
-                mi.is_combo, mi.combo_discount_bps,
+                mi.is_combo, mi.combo_discount_bps, mi.gst_rate_bps,
+                COALESCE(mi.default_serve_timing, 'IMMEDIATE') AS default_serve_timing,
+                COALESCE(mi.default_serve_timing, 'IMMEDIATE') AS "defaultServeTiming",
+                mi.station_id, mi.station_id AS "stationId",
+                ks.name AS station_name, ks.name AS "stationName",
+                ks.color_hex AS station_color, ks.color_hex AS "stationColor",
                 mi.image_url, mi.created_at,
                 COALESCE(
                   json_agg(
@@ -222,11 +490,12 @@ export class MenuService {
                   '[]'::jsonb
                 ) AS modifier_groups
          FROM menu_items mi
+         LEFT JOIN kitchen_stations ks ON ks.id = mi.station_id AND ks.org_id = mi.org_id AND ks.is_active = true
          LEFT JOIN item_media im ON im.item_id = mi.id
          LEFT JOIN item_modifier_groups img ON img.item_id = mi.id
          LEFT JOIN modifier_groups mg ON mg.id = img.group_id AND mg.is_active = true
          ${where}
-         GROUP BY mi.id
+         GROUP BY mi.id, ks.id
          ORDER BY mi.sort_order, mi.name`,
         params,
       );
@@ -243,15 +512,25 @@ export class MenuService {
       const category = await this._findCategory(client, dto.category_id);
       const catName = String(category['name'] ?? '');
       const isCombo = dto.is_combo ?? catName.toLowerCase().includes('combo');
+      const requestedStationId =
+        dto.station_id !== undefined ? dto.station_id : dto.stationId;
+      const requestedGstRateBps =
+        dto.gst_rate_bps !== undefined ? dto.gst_rate_bps : dto.gstRateBps;
+      const requestedServeTiming =
+        dto.default_serve_timing ?? dto.defaultServeTiming ?? 'IMMEDIATE';
+      const targetOutletId = dto.outlet_id ?? (category['outlet_id'] as string | null | undefined);
+      if (typeof requestedStationId === 'string' && requestedStationId.length > 0) {
+        await this._validateStationForOutlet(client, orgId, requestedStationId, targetOutletId);
+      }
 
       const { rows } = await client.query(
         `INSERT INTO menu_items
            (org_id, outlet_id, category_id, name, name_i18n, description_i18n,
             price_paise, veg_type, allergens, is_available, is_active, sort_order,
             prep_time_min, calories, spice_level, allow_half_portion, half_price_paise,
-            is_combo, combo_discount_bps, image_url)
-         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-         RETURNING id, image_url`,
+            is_combo, combo_discount_bps, image_url, station_id, gst_rate_bps, default_serve_timing)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+         RETURNING id, image_url, station_id, station_id AS "stationId", gst_rate_bps, default_serve_timing, default_serve_timing AS "defaultServeTiming"`,
         [
           orgId, dto.outlet_id ?? null, dto.category_id,
           dto.name, JSON.stringify(dto.name_i18n ?? {}), JSON.stringify(dto.description_i18n ?? {}),
@@ -261,9 +540,12 @@ export class MenuService {
           dto.allow_half_portion ?? false, dto.half_price_paise ?? null,
           isCombo, dto.combo_discount_bps ?? 1000,
           dto.image_url ?? null,
+          requestedStationId ?? null,
+          requestedGstRateBps ?? null,
+          requestedServeTiming,
         ],
       );
-      const created = rows[0] as { id: string; image_url?: string | null };
+      const created = rows[0] as { id: string; image_url?: string | null; station_id?: string | null };
       if (dto.combo_components !== undefined) {
         await this._replaceComboComponents(
           client,
@@ -289,6 +571,22 @@ export class MenuService {
       }
       const hasImageUrlUpdate = dto.image_url !== undefined;
       const hasHalfPriceUpdate = dto.half_price_paise !== undefined;
+      const requestedStationId =
+        dto.station_id !== undefined ? dto.station_id : dto.stationId;
+      const hasStationIdUpdate = dto.station_id !== undefined || dto.stationId !== undefined;
+      const hasGstRateUpdate = dto.gst_rate_bps !== undefined || dto.gstRateBps !== undefined;
+      const requestedGstRateBps =
+        dto.gst_rate_bps !== undefined ? dto.gst_rate_bps : dto.gstRateBps;
+      const requestedServeTiming =
+        dto.default_serve_timing !== undefined
+          ? dto.default_serve_timing
+          : dto.defaultServeTiming;
+      if (typeof requestedStationId === 'string' && requestedStationId.length > 0) {
+        const expectedOutletId =
+          dto.outlet_id ?? (existing['outlet_id'] as string | null | undefined);
+        await this._validateStationForOutlet(client, orgId, requestedStationId, expectedOutletId);
+      }
+
       const { rows } = await client.query(
         `UPDATE menu_items
          SET category_id        = COALESCE($2, category_id),
@@ -309,9 +607,12 @@ export class MenuService {
              image_url          = CASE WHEN $18::boolean THEN $19 ELSE image_url END,
              is_combo           = COALESCE($20, is_combo),
              combo_discount_bps = COALESCE($21, combo_discount_bps),
+             station_id         = CASE WHEN $22::boolean THEN $23 ELSE station_id END,
+             gst_rate_bps       = CASE WHEN $24::boolean THEN $25 ELSE gst_rate_bps END,
+             default_serve_timing = COALESCE($26, default_serve_timing),
              updated_at         = now()
          WHERE id = $1
-         RETURNING id, image_url`,
+         RETURNING id, image_url, station_id, station_id AS "stationId", gst_rate_bps, default_serve_timing, default_serve_timing AS "defaultServeTiming"`,
         [
           id,
           dto.category_id ?? null,
@@ -334,6 +635,11 @@ export class MenuService {
           dto.image_url ?? null,
           dto.is_combo ?? null,
           dto.combo_discount_bps ?? null,
+          hasStationIdUpdate,
+          requestedStationId ?? null,
+          hasGstRateUpdate,
+          requestedGstRateBps ?? null,
+          requestedServeTiming ?? null,
         ],
       );
       if (dto.combo_components !== undefined) {
@@ -886,6 +1192,8 @@ export class MenuService {
                 mi.sort_order, mi.prep_time_min, mi.spice_level, mi.rating, mi.orders_count,
                 mi.allow_half_portion, mi.half_price_paise,
                 mi.is_combo, mi.combo_discount_bps, mi.image_url,
+                COALESCE(mi.default_serve_timing, 'IMMEDIATE') AS default_serve_timing,
+                COALESCE(mi.default_serve_timing, 'IMMEDIATE') AS "defaultServeTiming",
                 COALESCE(
                   json_agg(
                     json_build_object('key', im.processed_key, 'thumb', im.thumbnail_key, 'type', im.media_type)

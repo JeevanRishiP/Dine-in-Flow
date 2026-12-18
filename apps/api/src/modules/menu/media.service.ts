@@ -7,9 +7,14 @@ import { domainError } from '../../common/errors/domain-error.js';
 import { ErrorCode } from '@dineflow/contracts';
 import crypto from 'node:crypto';
 
-/** Allowed content types for image uploads */
+/** Allowed content types for image uploads (SVG strictly forbidden — XSS vector) */
 const ALLOWED_IMAGE_TYPES = new Set([
   'image/jpeg', 'image/png', 'image/webp', 'image/avif',
+]);
+
+/** Allowed content types for video uploads */
+const ALLOWED_VIDEO_TYPES = new Set([
+  'video/mp4', 'video/quicktime', 'video/webm',
 ]);
 
 /** Max raw upload size: 20 MB */
@@ -61,10 +66,26 @@ export class MediaService {
     mediaType: 'IMAGE' | 'VIDEO',
     actorId: string,
   ): Promise<{ upload_url: string; media_id: string; expires_in: number }> {
+    if (contentType === 'image/svg+xml') {
+      throw domainError(
+        ErrorCode.VALIDATION_ERROR,
+        'SVG uploads are forbidden for security reasons.',
+        422,
+      );
+    }
+
     if (mediaType === 'IMAGE' && !ALLOWED_IMAGE_TYPES.has(contentType)) {
       throw domainError(
         ErrorCode.VALIDATION_ERROR,
         `Content type ${contentType} not allowed. Accepted: ${[...ALLOWED_IMAGE_TYPES].join(', ')}`,
+        422,
+      );
+    }
+
+    if (mediaType === 'VIDEO' && !ALLOWED_VIDEO_TYPES.has(contentType)) {
+      throw domainError(
+        ErrorCode.VALIDATION_ERROR,
+        `Video content type ${contentType} not allowed. Accepted: ${[...ALLOWED_VIDEO_TYPES].join(', ')}`,
         422,
       );
     }

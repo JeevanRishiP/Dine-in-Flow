@@ -14,6 +14,7 @@ import {
   UpdateMenuItemDto,
   SetComboComponentsDto,
   UploadMenuPhotoDto,
+  CreateMediaUploadUrlDto,
   StockUpdateDto,
   CreateModifierGroupDto,
   UpdateModifierGroupDto,
@@ -245,9 +246,9 @@ export class ConsoleMenuController {
   getUploadUrl(
     @CurrentUser() user: StaffJwtPayload,
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: { content_type: string; media_type: 'IMAGE' | 'VIDEO' },
+    @Body() dto: CreateMediaUploadUrlDto,
   ) {
-    return this.menuService.getPresignedUploadUrl(user.org, id, body.content_type, body.media_type, user.sub);
+    return this.menuService.getPresignedUploadUrl(user.org, id, dto.content_type, dto.media_type, user.sub);
   }
 
   /**
