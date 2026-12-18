@@ -32,24 +32,27 @@ describe('PaymentsService.reconcilePublicReturn', () => {
     poolQueryMock.mockResolvedValueOnce({
       rows: [{ payment_id: paymentId, org_id: orgId, status: 'CREATED' }],
     });
-    clientQueryMock
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            id: paymentId,
-            org_id: orgId,
-            order_id: orderId,
-            status: 'CREATED',
-            provider: 'phonepe',
-            provider_order_id: txId,
-            amount_paise: 59745,
-            session_id: 'sess-1',
-            customer_id: null,
-            session_customer_id: null,
-          },
-        ],
-      })
-      .mockResolvedValue({ rows: [] });
+    clientQueryMock.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM payments') && !sql.includes('SET status')) {
+        return {
+          rows: [
+            {
+              id: paymentId,
+              org_id: orgId,
+              order_id: orderId,
+              status: 'CREATED',
+              provider: 'phonepe',
+              provider_order_id: txId,
+              amount_paise: 59745,
+              session_id: 'sess-1',
+              customer_id: null,
+              session_customer_id: null,
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    });
 
     const fetchSpy = vi.spyOn(PhonePeAdapter, 'fetchPayment').mockResolvedValueOnce({
       providerOrderId: txId,

@@ -28,7 +28,16 @@ import { PaymentsService } from './payments.service.js';
 import {
   toCustomerAccessScope,
 } from '../../common/utils/ownership.utils.js';
-import { CreatePaymentDto, CreateRefundDto, ReconcileReturnQueryDto } from './payments.dto.js';
+import { resolveScopedOutletId } from '../../common/utils/outlet-scope.utils.js';
+import {
+  CreateBillSplitsDto,
+  CreatePaymentDto,
+  CreateRefundDto,
+  MergeBillsDto,
+  ReconcileReturnQueryDto,
+  SettleMultiTenderDto,
+  UpiQrQueryDto,
+} from './payments.dto.js';
 import {
   Require,
   CurrentUser,
@@ -37,7 +46,10 @@ import {
   type CustomerJwtPayload,
   type GuestSessionJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
-import { Permission } from '@dineflow/contracts';
+import { ErrorCode, FeatureKey, Permission } from '@dineflow/contracts';
+import { RequireFeature } from '../entitlements/require-feature.decorator.js';
+import { domainError } from '../../common/errors/domain-error.js';
+import { isCustomerPayAtCounterEnabled } from '../../config/config.js';
 
 // ──────────────────────────────────────────────────────────────
 // Console (Staff) Controller
@@ -61,7 +73,7 @@ export class ConsolePaymentsController {
     @CurrentUser() user: StaffJwtPayload,
     @Body() dto: CreatePaymentDto,
   ) {
-    return this.paymentsService.createPayment(user.org, dto, user.sub, 'STAFF');
+    return this.paymentsService.createPayment(user.org, dto, user.sub, 'STAFF', undefined, user.outletId ?? undefined);
   }
 
   /**
@@ -75,7 +87,7 @@ export class ConsolePaymentsController {
     @Query('outlet_id') outletId?: string,
     @Query('status') status?: string,
   ) {
-    const scopedOutlet = outletId || user.outletId;
+    const scopedOutlet = resolveScopedOutletId(user.outletId, outletId);
     return this.paymentsService.listPayments(user.org, scopedOutlet, status);
   }
 
@@ -89,7 +101,7 @@ export class ConsolePaymentsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query('outlet_id') outletId?: string,
   ) {
-    const scopedOutlet = outletId || user.outletId;
+    const scopedOutlet = resolveScopedOutletId(user.outletId, outletId);
     return this.paymentsService.listInvoices(user.org, scopedOutlet);
   }
 
@@ -103,7 +115,7 @@ export class ConsolePaymentsController {
     @CurrentUser() user: StaffJwtPayload,
     @Param('id') id: string,
   ) {
-    return this.paymentsService.getInvoice(user.org, id);
+    return this.paymentsService.getInvoice(user.org, id, user.outletId ?? undefined);
   }
 
   /**
@@ -117,7 +129,8 @@ export class ConsolePaymentsController {
     @Query('outlet_id') outletId?: string,
     @Query('status') status?: string,
   ) {
-    return this.paymentsService.listReconciliationFlags(user.org, outletId || user.outletId, status);
+    const scopedOutlet = resolveScopedOutletId(user.outletId, outletId);
+    return this.paymentsService.listReconciliationFlags(user.org, scopedOutlet, status);
   }
 
   /**
@@ -131,16 +144,113 @@ export class ConsolePaymentsController {
     @CurrentUser() user: StaffJwtPayload,
     @Param('id') id: string,
   ) {
-    return this.paymentsService.resolveReconciliationFlag(user.org, id, user.sub);
+    return this.paymentsService.resolveReconciliationFlag(user.org, id, user.sub, user.outletId ?? undefined);
+  }
+
+  /**
+   * GET /console/payments/sessions/:sessionId/bill
+   * Consolidated session bill with server GST breakdown, active splits, and tenders.
+   */
+  @Get('sessions/:sessionId/bill')
+  @Require(Permission.PAYMENT_READ)
+  getSessionBill(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('sessionId') sessionId: string,
+  ) {
+    return this.paymentsService.getSessionBill(
+      user.org,
+      sessionId,
+      user.outletId ?? undefined,
+    );
+  }
+
+  /**
+   * POST /console/payments/sessions/:sessionId/splits
+   * Create EQUAL, BY_ITEMS, or CUSTOM_AMOUNT bill splits summing strictly to remaining payable balance.
+   */
+  @Post('sessions/:sessionId/splits')
+  @Require(Permission.PAYMENT_MARK_PAID)
+  @RequireFeature(FeatureKey.SPLIT_MERGE_BILLING)
+  @HttpCode(HttpStatus.OK)
+  createSessionBillSplits(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Body() dto: CreateBillSplitsDto,
+  ) {
+    return this.paymentsService.createSessionBillSplits(
+      user.org,
+      sessionId,
+      user.sub,
+      dto,
+      user.outletId ?? undefined,
+    );
+  }
+
+  /**
+   * POST /console/payments/sessions/:sessionId/merge-bills
+   * Consolidates open orders from one or more source table sessions into the target session.
+   */
+  @Post('sessions/:sessionId/merge-bills')
+  @Require(Permission.PAYMENT_MARK_PAID)
+  @RequireFeature(FeatureKey.SPLIT_MERGE_BILLING)
+  @HttpCode(HttpStatus.OK)
+  mergeSessionBills(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Body() dto: MergeBillsDto,
+  ) {
+    return this.paymentsService.mergeSessionBills(
+      user.org,
+      sessionId,
+      user.sub,
+      dto,
+      user.outletId ?? undefined,
+    );
+  }
+
+  /**
+   * POST /console/payments/settle-multi-tender
+   * Records split/multi-tender counter payments with strict integer-paise equality.
+   */
+  @Post('settle-multi-tender')
+  @Require(Permission.PAYMENT_MARK_PAID)
+  @HttpCode(HttpStatus.OK)
+  settleMultiTender(
+    @CurrentUser() user: StaffJwtPayload,
+    @Body() dto: SettleMultiTenderDto,
+  ) {
+    return this.paymentsService.settleMultiTender(
+      user.org,
+      user.sub,
+      dto,
+      user.outletId ?? undefined,
+    );
+  }
+
+  /**
+   * GET /console/payments/upi-qr
+   * Generates an exact-amount Counter POS UPI QR URI using the outlet's DB-configured upi_vpa.
+   */
+  @Get('upi-qr')
+  @Require(Permission.PAYMENT_MARK_PAID)
+  generateCounterUpiQr(
+    @CurrentUser() user: StaffJwtPayload,
+    @Query() query: UpiQrQueryDto,
+  ) {
+    return this.paymentsService.generateCounterUpiQr(
+      user.org,
+      query,
+      user.outletId ?? undefined,
+    );
   }
 
   /**
    * GET /console/payments/:id
    */
   @Get(':id')
-  @Require(Permission.ORDER_READ)
+  @Require(Permission.PAYMENT_READ)
   getPayment(@CurrentUser() user: StaffJwtPayload, @Param('id') id: string) {
-    return this.paymentsService.getPayment(user.org, id);
+    return this.paymentsService.getPayment(user.org, id, undefined, user.outletId ?? undefined);
   }
 
   /**
@@ -157,7 +267,7 @@ export class ConsolePaymentsController {
     @Param('id') paymentId: string,
     @Body() dto: CreateRefundDto,
   ) {
-    return this.paymentsService.createRefund(user.org, paymentId, dto, user.sub);
+    return this.paymentsService.createRefund(user.org, paymentId, dto, user.sub, user.outletId ?? undefined);
   }
 }
 
@@ -234,10 +344,20 @@ export class CustomerPaymentsController {
   @Post()
   @Require(Permission.GUEST_SESSION)
   @HttpCode(HttpStatus.CREATED)
-  createPayment(
+  async createPayment(
     @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
     @Body() dto: CreatePaymentDto,
   ) {
+    if (
+      !isCustomerPayAtCounterEnabled() &&
+      ['CASH', 'DIRECT_UPI_STAFF', 'PAY_AT_COUNTER'].includes(dto.method)
+    ) {
+      throw domainError(
+        ErrorCode.FORBIDDEN,
+        'Pay Cash at Counter / Pay Later is coming soon. Please pay online via UPI.',
+        403,
+      );
+    }
     return this.paymentsService.createPayment(
       user.org,
       dto,

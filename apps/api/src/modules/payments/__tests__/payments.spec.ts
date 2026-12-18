@@ -479,4 +479,145 @@ describe('PaymentsService Webhook Processing & Concurrency', () => {
     expect(invoiceCall![1]).toContain(104); // invoiceNo
     expect(invoiceCall![1]).toContain('29AAAAA0000A1Z5'); // seller_gstin
   });
+
+  it('propagates outlet_id and outletId in PAYMENT_CAPTURED and INVOICE_GENERATED outbox events on webhook capture', async () => {
+    const { rawBody, base64 } = buildPhonePeWebhookPayload(txId, 'provider_pay_outlet_1', 'COMPLETED', 50000);
+    const xVerify = signPhonePeWebhook(base64, PHONEPE_SALT_KEY, 1);
+
+    clientQueryMock.mockImplementation(async (sql: string) => {
+      if (sql.includes('INSERT INTO webhook_inbox')) {
+        return { rows: [{ id: inboxId, status: 'RECEIVED' }] };
+      }
+      if (sql.includes('resolve_payment_by_provider_order')) {
+        return { rows: [{ id: paymentId, org_id: orgId, order_id: orderId, amount_paise: 50000, status: 'PENDING' }] };
+      }
+      if (sql.includes('FROM outlets')) {
+        return { rows: [] };
+      }
+      return { rows: [] };
+    });
+
+    tenantClientQueryMock.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM payments') && sql.includes('FOR UPDATE')) {
+        return {
+          rows: [
+            {
+              id: paymentId,
+              org_id: orgId,
+              order_id: orderId,
+              status: 'PENDING',
+              amount_paise: 50000,
+              method: 'UPI',
+              provider_order_id: txId,
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM orders') && sql.includes('FOR UPDATE')) {
+        return {
+          rows: [
+            {
+              id: orderId,
+              outlet_id: outletId,
+              order_number: 'ORD-0201',
+              table_id: null,
+              payment_status: 'AWAITING_PAYMENT',
+              status: 'AWAITING_PAYMENT',
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM invoices') && sql.includes('WHERE order_id')) {
+        return { rows: [] };
+      }
+      if (sql.includes('FROM orders o') && sql.includes('JOIN outlets ou')) {
+        return {
+          rows: [
+            {
+              id: orderId,
+              outlet_id: outletId,
+              subtotal_paise: 47619,
+              tax_paise: 2381,
+              discount_paise: 0,
+              total_paise: 50000,
+              taxable_paise: 47619,
+              cgst_paise: 1190,
+              sgst_paise: 1191,
+              gst_mode: 'EXCLUSIVE',
+              gst_regime: 'REGULAR',
+              customer_id: null,
+              buyer_name: null,
+              outlet_gstin: '29AAAAA0000A1Z5',
+              fssai_number: null,
+              outlet_settings: {},
+              org_settings: {},
+            },
+          ],
+        };
+      }
+      if (sql.includes('INSERT INTO invoice_counters')) {
+        return { rows: [{ last_no: 201 }] };
+      }
+      if (sql.includes('INSERT INTO invoices')) {
+        return { rows: [{ id: 'inv_201', invoice_ref: 'INV-201' }] };
+      }
+      return { rows: [] };
+    });
+
+    await service.handleWebhook('phonepe', rawBody, { 'x-verify': xVerify });
+
+    const outboxInserts = tenantClientQueryMock.mock.calls.filter((c) =>
+      String(c[0]).includes('INSERT INTO outbox_events'),
+    );
+    expect(outboxInserts.length).toBeGreaterThanOrEqual(2);
+
+    const paymentCapturedCall = outboxInserts.find((c) => String(c[0]).includes('PAYMENT_CAPTURED'));
+    expect(paymentCapturedCall).toBeDefined();
+    const capturedPayload = JSON.parse(String(paymentCapturedCall![1][2])) as Record<string, unknown>;
+    expect(capturedPayload.outlet_id).toBe(outletId);
+    expect(capturedPayload.outletId).toBe(outletId);
+
+    const invoiceGeneratedCall = outboxInserts.find((c) => String(c[0]).includes('INVOICE_GENERATED'));
+    expect(invoiceGeneratedCall).toBeDefined();
+    const invoicePayload = JSON.parse(String(invoiceGeneratedCall![1][2])) as Record<string, unknown>;
+    expect(invoicePayload.outlet_id).toBe(outletId);
+    expect(invoicePayload.outletId).toBe(outletId);
+  });
+
+  it('PhonePeAdapter retries automatically on transient 500/429 gateway error before succeeding', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 500,
+        json: async () => ({ success: false, code: 'INTERNAL_SERVER_ERROR', message: 'Transient hiccup' }),
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            instrumentResponse: {
+              redirectInfo: { url: 'https://mercury-uat.phonepe.com/transact/pg_retry_ok' },
+            },
+          },
+        }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const result = await PhonePeAdapter.createPayment({
+        orderId: '99999999-0000-4000-8000-000000000001',
+        idempotencyKey: '88888888-0000-4000-8000-000000000001',
+        amountPaise: 149000,
+        currency: 'INR',
+        method: 'UPI',
+        returnUrl: 'http://localhost:3003/payment/phonepe/return',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.checkoutPayload.redirectUrl).toBe('https://mercury-uat.phonepe.com/transact/pg_retry_ok');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
