@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 // ─── Create Coupon ────────────────────────────────────────────────────────────
 
@@ -21,7 +22,7 @@ export const CreateCouponSchema = z
     usageLimitTotal: z.number().int().min(1).optional(),
     usageLimitPerCustomer: z.number().int().min(1).default(1),
     stackable: z.boolean().default(false),
-    outlets: z.array(z.string().uuid()).default([]),
+    outlets: z.array(pgUuid()).max(100).default([]),
     isActive: z.boolean().default(true),
   })
   .strict()
@@ -44,7 +45,7 @@ export const UpdateCouponSchema = z
     usageLimitTotal: z.number().int().min(1).optional(),
     usageLimitPerCustomer: z.number().int().min(1).optional(),
     stackable: z.boolean().optional(),
-    outlets: z.array(z.string().uuid()).optional(),
+    outlets: z.array(pgUuid()).max(100).optional(),
     isActive: z.boolean().optional(),
   })
   .strict();
@@ -57,8 +58,8 @@ export const ValidateCouponSchema = z
   .object({
     code: z.string().min(1).transform((c) => c.toUpperCase()),
     subtotalPaise: z.number().int().min(1),
-    outletId: z.string().uuid(),
-    customerId: z.string().uuid().optional(),
+    outletId: pgUuid(),
+    customerId: pgUuid().optional(),
   })
   .strict();
 

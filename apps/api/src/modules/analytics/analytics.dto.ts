@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -11,7 +12,7 @@ export const DateRangeQuerySchema = z
   .object({
     from: z.string().regex(ISO_DATE_REGEX, { message: 'from must be YYYY-MM-DD' }),
     to: z.string().regex(ISO_DATE_REGEX, { message: 'to must be YYYY-MM-DD' }),
-    outletId: z.string().uuid().optional(),
+    outletId: pgUuid().optional(),
     comparison: z.enum(['previous_period', 'previous_year', 'none']).optional().default('previous_period'),
   })
   .strict()
@@ -29,7 +30,7 @@ export const ItemsQuerySchema = z
   .object({
     from: z.string().regex(ISO_DATE_REGEX, { message: 'from must be YYYY-MM-DD' }),
     to: z.string().regex(ISO_DATE_REGEX, { message: 'to must be YYYY-MM-DD' }),
-    outletId: z.string().uuid().optional(),
+    outletId: pgUuid().optional(),
     limit: z.coerce.number().int().min(1).max(100).optional().default(10),
   })
   .strict()
@@ -47,7 +48,7 @@ export const CreateExportSchema = z
   .object({
     exportType: z.enum(['SALES', 'ITEMS', 'PAYMENTS', 'ORDERS']),
     format: z.enum(['CSV', 'JSON']),
-    outletId: z.string().uuid().optional(),
+    outletId: pgUuid().optional(),
     dateFrom: z.string().regex(ISO_DATE_REGEX, { message: 'dateFrom must be YYYY-MM-DD' }),
     dateTo: z.string().regex(ISO_DATE_REGEX, { message: 'dateTo must be YYYY-MM-DD' }),
   })
@@ -64,7 +65,7 @@ export class CreateExportDto extends createZodDto(CreateExportSchema) {}
  */
 export const TriggerRollupSchema = z
   .object({
-    outletId: z.string().uuid(),
+    outletId: pgUuid(),
     date: z.string().regex(ISO_DATE_REGEX, { message: 'date must be YYYY-MM-DD' }),
   })
   .strict();

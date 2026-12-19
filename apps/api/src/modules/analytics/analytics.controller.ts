@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { Permission } from '@dineflow/contracts';
 import { Require, CurrentUser, type StaffJwtPayload } from '../../common/decorators/auth.decorators.js';
+import { resolveScopedOutletId } from '../../common/utils/outlet-scope.utils.js';
 import { AnalyticsService } from './analytics.service.js';
 import { AnalyticsRollupService } from './analytics-rollup.service.js';
 import {
@@ -50,7 +51,8 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query() query: DateRangeQueryDto,
   ) {
-    return this.analyticsService.getOverview(user.org, query);
+    const outletId = resolveScopedOutletId(user.outletId, query.outletId);
+    return this.analyticsService.getOverview(user.org, { ...query, outletId });
   }
 
   @Get('sales')
@@ -59,7 +61,8 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query() query: DateRangeQueryDto,
   ) {
-    return this.analyticsService.getSales(user.org, query);
+    const outletId = resolveScopedOutletId(user.outletId, query.outletId);
+    return this.analyticsService.getSales(user.org, { ...query, outletId });
   }
 
   @Get('items')
@@ -68,7 +71,8 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query() query: ItemsQueryDto,
   ) {
-    return this.analyticsService.getItems(user.org, query);
+    const outletId = resolveScopedOutletId(user.outletId, query.outletId);
+    return this.analyticsService.getItems(user.org, { ...query, outletId });
   }
 
   @Get('heatmap')
@@ -77,7 +81,8 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query() query: DateRangeQueryDto,
   ) {
-    return this.analyticsService.getHeatmap(user.org, query);
+    const outletId = resolveScopedOutletId(user.outletId, query.outletId);
+    return this.analyticsService.getHeatmap(user.org, { ...query, outletId });
   }
 
   @Get('payment-mix')
@@ -86,7 +91,8 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query() query: DateRangeQueryDto,
   ) {
-    return this.analyticsService.getPaymentMix(user.org, query);
+    const outletId = resolveScopedOutletId(user.outletId, query.outletId);
+    return this.analyticsService.getPaymentMix(user.org, { ...query, outletId });
   }
 
   @Get('customers')
@@ -95,7 +101,8 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Query() query: DateRangeQueryDto,
   ) {
-    return this.analyticsService.getCustomers(user.org, query);
+    const outletId = resolveScopedOutletId(user.outletId, query.outletId);
+    return this.analyticsService.getCustomers(user.org, { ...query, outletId });
   }
 
   @Post('export')
@@ -105,13 +112,14 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Body() dto: CreateExportDto,
   ) {
-    return this.analyticsService.createExport(user.org, user.sub, dto);
+    const outletId = resolveScopedOutletId(user.outletId, dto.outletId);
+    return this.analyticsService.createExport(user.org, user.sub, { ...dto, outletId });
   }
 
   @Get('exports')
   @Require(Permission.ANALYTICS_VIEW)
   listExports(@CurrentUser() user: StaffJwtPayload) {
-    return this.analyticsService.listExports(user.org);
+    return this.analyticsService.listExports(user.org, user.outletId ?? undefined);
   }
 
   @Get('exports/:id')
@@ -120,7 +128,7 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Param('id') id: string,
   ) {
-    return this.analyticsService.getExport(user.org, id);
+    return this.analyticsService.getExport(user.org, id, user.outletId ?? undefined);
   }
 
   @Post('rollups/trigger')
@@ -130,6 +138,7 @@ export class AnalyticsController {
     @CurrentUser() user: StaffJwtPayload,
     @Body() dto: TriggerRollupDto,
   ) {
-    return this.rollupService.recomputeOutletDay(user.org, dto.outletId, dto.date);
+    const outletId = resolveScopedOutletId(user.outletId, dto.outletId) ?? dto.outletId;
+    return this.rollupService.recomputeOutletDay(user.org, outletId, dto.date);
   }
 }

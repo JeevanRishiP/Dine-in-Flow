@@ -41,10 +41,11 @@ describe('Privacy Controllers Dispatching & RBAC (Phase 11)', () => {
 
   describe('CustomerPrivacyController', () => {
     it('dispatches exportMyData with authenticated customer identity', async () => {
-      const user: CustomerJwtPayload = {
+      const user: CustomerJwtPayload & { type: 'customer_access' } = {
         sub: customerId,
         org: orgId,
         phone: '+919876543210',
+        type: 'customer_access',
       };
 
       const result = await customerController.exportMyData(user);
@@ -54,10 +55,11 @@ describe('Privacy Controllers Dispatching & RBAC (Phase 11)', () => {
     });
 
     it('dispatches deleteMyData for customer self-service erasure', async () => {
-      const user: CustomerJwtPayload = {
+      const user: CustomerJwtPayload & { type: 'customer_access' } = {
         sub: customerId,
         org: orgId,
         phone: '+919876543210',
+        type: 'customer_access',
       };
 
       const body = { reason: 'No longer dining here' };

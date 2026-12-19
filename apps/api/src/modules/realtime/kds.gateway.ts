@@ -34,7 +34,7 @@ import {
 import type { Server, Socket } from 'socket.io';
 import { Logger } from '@nestjs/common';
 import { RealtimeService, type OutboxMessage } from './realtime.service.js';
-import { getConfig } from '../../config/config.js';
+import { getConfig, resolveAllowedCorsOrigins } from '../../config/config.js';
 import { verifyJwt } from '../../common/utils/jwt.utils.js';
 
 const MAX_CONNECTIONS_PER_ORG = 100;
@@ -43,13 +43,14 @@ const orgConnectionCount = new Map<string, number>();
 @WebSocketGateway({
   namespace: '/kds',
   cors: {
-    origin:
-      process.env['NODE_ENV'] === 'production'
-        ? (process.env['ALLOWED_CORS_ORIGINS'] ?? 'https://console.dineflow.in')
-            .split(',')
-            .map((o) => o.trim())
-            .filter(Boolean)
-        : true,
+    origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+      if (process.env['NODE_ENV'] !== 'production') {
+        callback(null, true);
+        return;
+      }
+      const allowed = resolveAllowedCorsOrigins(getConfig());
+      callback(null, Boolean(origin && allowed.includes(origin.replace(/\/+$/, ''))));
+    },
     credentials: true,
   },
   transports: ['websocket'],
@@ -79,7 +80,7 @@ export class KdsGateway implements OnGatewayInit, OnGatewayConnection, OnGateway
     }
 
     const config = getConfig();
-    const payload = verifyJwt(token, config.JWT_SECRET);
+    const payload = verifyJwt(token, config.JWT_SECRET, 'staff');
     if (!payload || payload.type !== 'staff_access') {
       socket.emit('error', { message: 'Invalid or expired token.' });
       socket.disconnect(true);

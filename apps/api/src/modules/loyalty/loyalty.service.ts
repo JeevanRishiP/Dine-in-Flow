@@ -112,9 +112,14 @@ export class LoyaltyService {
 
       const c = couponRes.rows[0]!;
 
-      // 2. Fetch usage counts
+      // 2. Fetch usage counts (excluding cancelled and payment-failed/expired orders)
       const usageRes = await client.query<{ count: string }>(
-        `SELECT count(*)::text as count FROM coupon_redemptions WHERE org_id = $1 AND coupon_id = $2`,
+        `SELECT count(*)::text as count
+         FROM coupon_redemptions cr
+         LEFT JOIN orders o ON o.id = cr.order_id AND o.org_id = cr.org_id
+         WHERE cr.org_id = $1
+           AND cr.coupon_id = $2
+           AND (o.id IS NULL OR (o.status != 'CANCELLED' AND COALESCE(o.payment_status, '') NOT IN ('PAYMENT_FAILED', 'PAYMENT_EXPIRED')))`,
         [orgId, c.id],
       );
       const totalUsageCount = parseInt(usageRes.rows[0]?.count ?? '0', 10);
@@ -124,13 +129,24 @@ export class LoyaltyService {
 
       if (dto.customerId) {
         const custUsageRes = await client.query<{ count: string }>(
-          `SELECT count(*)::text as count FROM coupon_redemptions WHERE org_id = $1 AND coupon_id = $2 AND customer_id = $3`,
+          `SELECT count(*)::text as count
+           FROM coupon_redemptions cr
+           LEFT JOIN orders o ON o.id = cr.order_id AND o.org_id = cr.org_id
+           WHERE cr.org_id = $1
+             AND cr.coupon_id = $2
+             AND cr.customer_id = $3
+             AND (o.id IS NULL OR (o.status != 'CANCELLED' AND COALESCE(o.payment_status, '') NOT IN ('PAYMENT_FAILED', 'PAYMENT_EXPIRED')))`,
           [orgId, c.id, dto.customerId],
         );
         customerUsageCount = parseInt(custUsageRes.rows[0]?.count ?? '0', 10);
 
         const ordersRes = await client.query<{ count: string }>(
-          `SELECT count(*)::text as count FROM orders WHERE org_id = $1 AND customer_id = $2 AND status != 'CANCELLED'`,
+          `SELECT count(*)::text as count
+           FROM orders
+           WHERE org_id = $1
+             AND customer_id = $2
+             AND status != 'CANCELLED'
+             AND COALESCE(payment_status, '') NOT IN ('PAYMENT_FAILED', 'PAYMENT_EXPIRED')`,
           [orgId, dto.customerId],
         );
         customerOrderCount = parseInt(ordersRes.rows[0]?.count ?? '0', 10);
@@ -184,6 +200,52 @@ export class LoyaltyService {
     client: PoolClient,
   ) {
     try {
+      const couponRes = await client.query<{
+        id: string;
+        usage_limit_total: number | null;
+        usage_limit_per_customer: number | null;
+      }>(
+        `SELECT id, usage_limit_total, usage_limit_per_customer
+         FROM coupons
+         WHERE org_id = $1 AND id = $2
+         FOR UPDATE`,
+        [orgId, couponId],
+      );
+      const coupon = couponRes?.rows?.[0];
+      if (coupon) {
+        if (coupon.usage_limit_total != null) {
+          const totalRes = await client.query<{ count: string }>(
+            `SELECT count(*)::text AS count
+             FROM coupon_redemptions cr
+             LEFT JOIN orders o ON o.id = cr.order_id AND o.org_id = cr.org_id
+             WHERE cr.org_id = $1
+               AND cr.coupon_id = $2
+               AND (o.id IS NULL OR (o.status != 'CANCELLED' AND COALESCE(o.payment_status, '') NOT IN ('PAYMENT_FAILED', 'PAYMENT_EXPIRED')))`,
+            [orgId, couponId],
+          );
+          const totalUsed = parseInt(totalRes?.rows?.[0]?.count ?? '0', 10);
+          if (totalUsed >= coupon.usage_limit_total) {
+            throw new ConflictException('Coupon usage limit has been reached.');
+          }
+        }
+        if (customerId && coupon.usage_limit_per_customer != null) {
+          const custRes = await client.query<{ count: string }>(
+            `SELECT count(*)::text AS count
+             FROM coupon_redemptions cr
+             LEFT JOIN orders o ON o.id = cr.order_id AND o.org_id = cr.org_id
+             WHERE cr.org_id = $1
+               AND cr.coupon_id = $2
+               AND cr.customer_id = $3
+               AND (o.id IS NULL OR (o.status != 'CANCELLED' AND COALESCE(o.payment_status, '') NOT IN ('PAYMENT_FAILED', 'PAYMENT_EXPIRED')))`,
+            [orgId, couponId, customerId],
+          );
+          const custUsed = parseInt(custRes?.rows?.[0]?.count ?? '0', 10);
+          if (custUsed >= coupon.usage_limit_per_customer) {
+            throw new ConflictException('You have reached the usage limit for this coupon.');
+          }
+        }
+      }
+
       await client.query(
         `INSERT INTO coupon_redemptions (org_id, coupon_id, order_id, customer_id, discount_paise)
          VALUES ($1, $2, $3, $4, $5)`,
@@ -350,6 +412,7 @@ export class LoyaltyService {
     orderId: string,
     refundAmountPaise: bigint,
     client: PoolClient,
+    refundId?: string,
   ) {
     const orderRes = await client.query<{
       customer_id: string | null;
@@ -373,15 +436,42 @@ export class LoyaltyService {
     if (redeemRes.rowCount && redeemRes.rowCount > 0) {
       const redeemedPaise = -BigInt(redeemRes.rows[0]!.amount_paise);
       const reversalPaise = calculateRefundWalletReversal(totalPaise, refundAmountPaise, redeemedPaise);
+      const effectiveRefId = refundId ?? orderId;
 
-      if (reversalPaise > 0n) {
+      const priorReversalRes = await client.query<{ reversed_paise: string }>(
+        `SELECT COALESCE(SUM(l.amount_paise), 0)::text AS reversed_paise
+         FROM loyalty_ledger l
+         WHERE l.org_id = $1
+           AND l.customer_id = $2
+           AND l.ref_type = 'REFUND'
+           AND l.entry_type = 'REVERSAL'
+           AND (
+             l.ref_id = $3
+             OR EXISTS (
+               SELECT 1
+               FROM refunds r
+               JOIN payments p ON p.id = r.payment_id AND p.org_id = r.org_id
+               WHERE r.id = l.ref_id
+                 AND r.org_id = l.org_id
+                 AND (p.order_id = $3 OR p.raw_response::jsonb->'settled_order_ids' ? $3::text)
+             )
+           )`,
+        [orgId, customerId, orderId],
+      );
+      const alreadyReversedPaise = BigInt(priorReversalRes?.rows?.[0]?.reversed_paise ?? '0');
+      const remainingReversiblePaise =
+        redeemedPaise > alreadyReversedPaise ? redeemedPaise - alreadyReversedPaise : 0n;
+      const cappedReversalPaise =
+        reversalPaise > remainingReversiblePaise ? remainingReversiblePaise : reversalPaise;
+
+      if (cappedReversalPaise > 0n) {
         await client.query(
           `INSERT INTO loyalty_ledger (org_id, customer_id, entry_type, amount_paise, reason, ref_type, ref_id)
            VALUES ($1, $2, 'REVERSAL', $3, 'Refund reversal: store credit returned', 'REFUND', $4)
            ON CONFLICT (org_id, ref_type, ref_id, entry_type) DO NOTHING`,
-          [orgId, customerId, reversalPaise.toString(), orderId],
+          [orgId, customerId, cappedReversalPaise.toString(), effectiveRefId],
         );
-        this.logger.log(`[LOYALTY] Returned ₹${Number(reversalPaise) / 100} credit on order ${orderId} refund`);
+        this.logger.log(`[LOYALTY] Returned ₹${Number(cappedReversalPaise) / 100} credit on order ${orderId} refund`);
       }
     }
   }
@@ -569,7 +659,17 @@ export class LoyaltyService {
                 c.max_discount_paise, c.min_order_paise, c.audience,
                 c.valid_from, c.valid_to, c.usage_limit_total, c.usage_limit_per_customer,
                 c.stackable, c.outlets, c.is_active,
-                COALESCE(c.redemption_count, (SELECT COUNT(*)::int FROM coupon_redemptions cr WHERE cr.coupon_id = c.id), 0) AS redemption_count,
+                COALESCE(
+                  (
+                    SELECT COUNT(*)::int
+                    FROM coupon_redemptions cr
+                    LEFT JOIN orders o ON o.id = cr.order_id AND o.org_id = cr.org_id
+                    WHERE cr.coupon_id = c.id
+                      AND cr.org_id = c.org_id
+                      AND (o.id IS NULL OR (o.status != 'CANCELLED' AND COALESCE(o.payment_status, '') NOT IN ('PAYMENT_FAILED', 'PAYMENT_EXPIRED')))
+                  ),
+                  0
+                ) AS redemption_count,
                 c.created_at, c.updated_at
          FROM coupons c
          WHERE ${conditions.join(' AND ')}

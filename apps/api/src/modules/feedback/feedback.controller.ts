@@ -4,6 +4,7 @@ import {
   Post,
   Body,
   Param,
+  ParseUUIDPipe,
   Query,
   HttpCode,
   HttpStatus,
@@ -16,7 +17,10 @@ import {
   type CustomerJwtPayload,
   type GuestSessionJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
-import { toCustomerAccessScope } from '../../common/utils/ownership.utils.js';
+import {
+  assertCustomerAccountPrincipal,
+  toCustomerAccessScope,
+} from '../../common/utils/ownership.utils.js';
 import { resolveScopedOutletId } from '../../common/utils/outlet-scope.utils.js';
 import { FeedbackService } from './feedback.service.js';
 import {
@@ -139,6 +143,7 @@ export class CustomerFeedbackController {
     @CurrentUser() user: CustomerJwtPayload,
     @Body() dto: SubmitFeedbackDto,
   ) {
+    assertCustomerAccountPrincipal(user);
     return this.feedbackService.submitFeedback(user.org, user.sub, dto, {
       scope: toCustomerAccessScope(user),
     });
@@ -171,6 +176,7 @@ export class CustomerFeedbackController {
     @CurrentUser() user: CustomerJwtPayload,
     @Body() dto: SubmitDishReviewsDto,
   ) {
+    assertCustomerAccountPrincipal(user);
     return this.feedbackService.submitDishReviews(user.org, user.sub, dto, {
       scope: toCustomerAccessScope(user),
     });
@@ -182,6 +188,7 @@ export class CustomerFeedbackController {
   @Get('me/dish-reviews')
   @Require(Permission.CUSTOMER_READ)
   getMyDishReviews(@CurrentUser() user: CustomerJwtPayload) {
+    assertCustomerAccountPrincipal(user);
     return this.feedbackService.getCustomerDishReviews(user.org, user.sub);
   }
 
@@ -208,8 +215,10 @@ export class CustomerFeedbackController {
   @Require(Permission.GUEST_SESSION)
   getOrderDishReviews(
     @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
-    @Query('orderId') orderId: string,
+    @Query('orderId', ParseUUIDPipe) orderId: string,
   ) {
-    return this.feedbackService.getOrderDishReviews(user.org, orderId);
+    return this.feedbackService.getOrderDishReviews(user.org, orderId, {
+      scope: toCustomerAccessScope(user),
+    });
   }
 }

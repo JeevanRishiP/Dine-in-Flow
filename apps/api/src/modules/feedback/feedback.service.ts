@@ -118,11 +118,17 @@ export class FeedbackService {
         customer_id: string | null;
         session_id?: string | null;
         session_customer_id?: string | null;
+        temp_customer_id?: string | null;
+        session_temp_customer_id?: string | null;
+        table_sharing_mode?: string | null;
       }>(
         `SELECT o.id, o.outlet_id, o.customer_id, o.session_id,
-                ts.customer_id AS session_customer_id
+                ts.customer_id AS session_customer_id,
+                o.temp_customer_id, ts.temp_customer_id AS session_temp_customer_id,
+                ou.table_sharing_mode
          FROM orders o
          LEFT JOIN table_sessions ts ON ts.id = o.session_id AND ts.org_id = o.org_id
+         LEFT JOIN outlets ou ON ou.id = o.outlet_id AND ou.org_id = o.org_id
          WHERE o.org_id = $1 AND o.id = $2`,
         [orgId, dto.orderId],
       );
@@ -245,11 +251,17 @@ export class FeedbackService {
         customer_id: string | null;
         session_id?: string | null;
         session_customer_id?: string | null;
+        temp_customer_id?: string | null;
+        session_temp_customer_id?: string | null;
+        table_sharing_mode?: string | null;
       }>(
         `SELECT o.id, o.outlet_id, o.customer_id, o.session_id,
-                ts.customer_id AS session_customer_id
+                ts.customer_id AS session_customer_id,
+                o.temp_customer_id, ts.temp_customer_id AS session_temp_customer_id,
+                ou.table_sharing_mode
          FROM orders o
          LEFT JOIN table_sessions ts ON ts.id = o.session_id AND ts.org_id = o.org_id
+         LEFT JOIN outlets ou ON ou.id = o.outlet_id AND ou.org_id = o.org_id
          WHERE o.org_id = $1 AND o.id = $2`,
         [orgId, dto.orderId],
       );
@@ -346,9 +358,39 @@ export class FeedbackService {
     });
   }
 
-  async getOrderDishReviews(orgId: string, orderId: string) {
+  async getOrderDishReviews(
+    orgId: string,
+    orderId: string,
+    options?: { scope?: CustomerAccessScope },
+  ) {
     if (!orgId) throw domainError(ErrorCode.UNAUTHORIZED, 'Tenant context required.', 401);
     return withTenantContextRaw(orgId, async (client) => {
+      const orderRes = await client.query<{
+        id: string;
+        customer_id: string | null;
+        session_id: string | null;
+        session_customer_id: string | null;
+        temp_customer_id: string | null;
+        session_temp_customer_id: string | null;
+        table_sharing_mode: string | null;
+      }>(
+        `SELECT o.id, o.customer_id, o.session_id,
+                ts.customer_id AS session_customer_id,
+                o.temp_customer_id, ts.temp_customer_id AS session_temp_customer_id,
+                ou.table_sharing_mode
+         FROM orders o
+         LEFT JOIN table_sessions ts ON ts.id = o.session_id AND ts.org_id = o.org_id
+         LEFT JOIN outlets ou ON ou.id = o.outlet_id AND ou.org_id = o.org_id
+         WHERE o.org_id = $1 AND o.id = $2`,
+        [orgId, orderId],
+      );
+      const order = orderRes.rows[0];
+      if (!order) {
+        throw domainError(ErrorCode.NOT_FOUND, `Order ${orderId} not found`, 404);
+      }
+      if (options?.scope) {
+        assertCustomerAccessScope(options.scope, order);
+      }
       const res = await client.query<DishReviewRow>(
         `SELECT * FROM dish_reviews WHERE org_id = $1 AND order_id = $2 ORDER BY created_at ASC`,
         [orgId, orderId],

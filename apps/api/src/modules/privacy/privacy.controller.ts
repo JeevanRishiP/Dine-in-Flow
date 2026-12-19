@@ -12,11 +12,15 @@ import {
   type StaffJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
 import type { CustomerJwtPayload } from '../auth/token.service.js';
+import { assertCustomerAccountPrincipal } from '../../common/utils/ownership.utils.js';
 import { PrivacyService } from './privacy.service.js';
 import {
   CustomerAnonymizeSchema,
   StaffAnonymizeSchema,
   StaffExportSchema,
+  CustomerAnonymizeDto,
+  StaffAnonymizeDto,
+  StaffExportDto,
 } from './privacy.dto.js';
 
 /**
@@ -35,6 +39,7 @@ export class CustomerPrivacyController {
   @Require(Permission.CUSTOMER_READ)
   @HttpCode(HttpStatus.OK)
   async exportMyData(@CurrentUser() user: CustomerJwtPayload) {
+    assertCustomerAccountPrincipal(user);
     return this.privacyService.exportCustomerData(user.org, user.sub, 'CUSTOMER');
   }
 
@@ -47,8 +52,9 @@ export class CustomerPrivacyController {
   @HttpCode(HttpStatus.OK)
   async deleteMyData(
     @CurrentUser() user: CustomerJwtPayload,
-    @Body() body: unknown,
+    @Body() body: CustomerAnonymizeDto,
   ) {
+    assertCustomerAccountPrincipal(user);
     const dto = CustomerAnonymizeSchema.parse(body || {});
     return this.privacyService.anonymizeCustomer(user.org, user.sub, 'CUSTOMER', dto.reason);
   }
@@ -71,7 +77,7 @@ export class ConsolePrivacyController {
   @HttpCode(HttpStatus.OK)
   async exportCustomerData(
     @CurrentUser() user: StaffJwtPayload,
-    @Body() body: unknown,
+    @Body() body: StaffExportDto,
   ) {
     const dto = StaffExportSchema.parse(body);
     return this.privacyService.exportCustomerData(user.org, dto.customerId, 'STAFF');
@@ -85,7 +91,7 @@ export class ConsolePrivacyController {
   @HttpCode(HttpStatus.OK)
   async anonymizeCustomer(
     @CurrentUser() user: StaffJwtPayload,
-    @Body() body: unknown,
+    @Body() body: StaffAnonymizeDto,
   ) {
     const dto = StaffAnonymizeSchema.parse(body);
     return this.privacyService.anonymizeCustomer(user.org, dto.customerId, 'STAFF', dto.reason);

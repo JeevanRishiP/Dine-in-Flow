@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 export const SendMessageSchema = z
   .object({
@@ -12,8 +13,8 @@ export const SendMessageSchema = z
       }),
     templateName: z.string().min(1).max(100),
     language: z.string().min(2).max(10).default('en'),
-    params: z.record(z.string()),
-    customerId: z.string().uuid().optional(),
+    params: z.record(z.string(), z.string()),
+    customerId: pgUuid().optional(),
     idempotencyKey: z.string().max(100).optional(),
   })
   .strict();

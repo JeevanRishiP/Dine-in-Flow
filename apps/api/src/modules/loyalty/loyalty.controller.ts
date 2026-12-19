@@ -7,10 +7,14 @@ import {
   Body,
   Param,
   Query,
+  Req,
+  Optional,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { Permission, ErrorCode } from '@dineflow/contracts';
+import type { FastifyRequest } from 'fastify';
+import { Permission, ErrorCode, FeatureKey } from '@dineflow/contracts';
+import { RequireFeature } from '../entitlements/require-feature.decorator.js';
 import { domainError } from '../../common/errors/domain-error.js';
 import {
   Require,
@@ -18,7 +22,8 @@ import {
   CurrentUser,
   type StaffJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
-import type { CustomerJwtPayload } from '../auth/token.service.js';
+import { TokenService, type CustomerJwtPayload } from '../auth/token.service.js';
+import { assertCustomerAccountPrincipal } from '../../common/utils/ownership.utils.js';
 import { LoyaltyService } from './loyalty.service.js';
 import {
   CreateCouponDto,
@@ -32,6 +37,7 @@ import {
  * Console (Staff / Owner) Controller for Coupons and Loyalty Settings.
  */
 @Controller('console')
+@RequireFeature(FeatureKey.COUPONS_LOYALTY)
 export class ConsoleLoyaltyController {
   constructor(private readonly loyaltyService: LoyaltyService) {}
 
@@ -102,12 +108,35 @@ export class ConsoleLoyaltyController {
   }
 }
 
+function resolveVerifiedCustomerIdFromRequest(
+  req?: FastifyRequest,
+  tokenService?: TokenService,
+): { customerId?: string; orgId?: string } {
+  const auth = req?.headers?.authorization;
+  if (!auth || !auth.startsWith('Bearer ') || !tokenService) {
+    return {};
+  }
+  const payload = tokenService.verifyAccessToken(auth.slice(7));
+  if (!payload) return {};
+  if (payload.type === 'customer_access') {
+    return { customerId: payload.sub, orgId: payload.org };
+  }
+  if (payload.type === 'guest_session' && payload.customerId) {
+    return { customerId: payload.customerId, orgId: payload.org };
+  }
+  return {};
+}
+
 /**
  * Public & Customer Controller for Coupon validation, Wallet, and Referrals.
  */
 @Controller()
+@RequireFeature(FeatureKey.COUPONS_LOYALTY)
 export class CustomerLoyaltyController {
-  constructor(private readonly loyaltyService: LoyaltyService) {}
+  constructor(
+    private readonly loyaltyService: LoyaltyService,
+    @Optional() private readonly tokenService?: TokenService,
+  ) {}
 
   /**
    * Public list: allows diners to view active promotional coupons.
@@ -135,9 +164,14 @@ export class CustomerLoyaltyController {
   @Post('public/coupons/validate')
   @Public()
   @HttpCode(HttpStatus.OK)
-  async validateCoupon(@Body() dto: ValidateCouponDto) {
-    const orgId = await this.loyaltyService.resolveOrgIdByOutlet(dto.outletId);
-    return this.loyaltyService.validateCoupon(orgId, dto);
+  async validateCoupon(@Body() dto: ValidateCouponDto, @Req() req?: FastifyRequest) {
+    const verified = resolveVerifiedCustomerIdFromRequest(req, this.tokenService);
+    const orgId = verified.orgId || (await this.loyaltyService.resolveOrgIdByOutlet(dto.outletId));
+    if (verified.customerId) {
+      return this.loyaltyService.validateCoupon(orgId, { ...dto, customerId: verified.customerId });
+    }
+    const { customerId: _ignored, ...anonymousDto } = dto;
+    return this.loyaltyService.validateCoupon(orgId, anonymousDto);
   }
 
   /**
@@ -151,9 +185,7 @@ export class CustomerLoyaltyController {
     @CurrentUser() user: CustomerJwtPayload,
     @Body() dto: ValidateCouponDto,
   ) {
-    if (!user?.sub) {
-      throw domainError(ErrorCode.UNAUTHORIZED, 'Please log in or sign up to apply coupons', 401);
-    }
+    assertCustomerAccountPrincipal(user);
     const orgId = user.org || (await this.loyaltyService.resolveOrgIdByOutlet(dto.outletId));
     return this.loyaltyService.validateCoupon(orgId, { ...dto, customerId: user.sub });
   }
@@ -161,12 +193,13 @@ export class CustomerLoyaltyController {
   @Post('public/coupons/apply')
   @Public()
   @HttpCode(HttpStatus.OK)
-  async applyCouponPublic(@Body() dto: ValidateCouponDto) {
-    if (!dto.customerId) {
+  async applyCouponPublic(@Body() dto: ValidateCouponDto, @Req() req?: FastifyRequest) {
+    const verified = resolveVerifiedCustomerIdFromRequest(req, this.tokenService);
+    if (!verified.customerId) {
       throw domainError(ErrorCode.UNAUTHORIZED, 'Please log in or sign up to apply coupons', 401);
     }
-    const orgId = await this.loyaltyService.resolveOrgIdByOutlet(dto.outletId);
-    return this.loyaltyService.validateCoupon(orgId, dto);
+    const orgId = verified.orgId || (await this.loyaltyService.resolveOrgIdByOutlet(dto.outletId));
+    return this.loyaltyService.validateCoupon(orgId, { ...dto, customerId: verified.customerId });
   }
 
   /**
@@ -175,6 +208,7 @@ export class CustomerLoyaltyController {
   @Get('me/wallet')
   @Require(Permission.CUSTOMER_READ)
   getWallet(@CurrentUser() user: CustomerJwtPayload) {
+    assertCustomerAccountPrincipal(user);
     return this.loyaltyService.getWallet(user.org, user.sub);
   }
 
@@ -188,6 +222,7 @@ export class CustomerLoyaltyController {
     @CurrentUser() user: CustomerJwtPayload,
     @Body() dto: ClaimReferralDto,
   ) {
+    assertCustomerAccountPrincipal(user);
     return this.loyaltyService.claimReferral(user.org, user.sub, dto);
   }
 }

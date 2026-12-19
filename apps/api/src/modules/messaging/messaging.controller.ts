@@ -20,6 +20,7 @@ import {
   type StaffJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
 import { domainError } from '../../common/errors/domain-error.js';
+import { assertCustomerAccountPrincipal } from '../../common/utils/ownership.utils.js';
 import type { CustomerJwtPayload } from '../auth/token.service.js';
 import { MessagingService } from './messaging.service.js';
 import { verifyMetaWebhookSignature } from './whatsapp-cloud.adapter.js';
@@ -84,6 +85,7 @@ export class CustomerConsentController {
     @CurrentUser() user: CustomerJwtPayload,
     @Body() dto: RecordConsentDto,
   ) {
+    assertCustomerAccountPrincipal(user);
     const reqDigits = dto.phone.replace(/\D/g, '');
     const userDigits = (user.phone || '').replace(/\D/g, '');
     if (!userDigits || reqDigits !== userDigits) {

@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { withTenantContextRaw } from '../../db/client.js';
+import { assertStaffOutletAccess } from '../../common/utils/outlet-scope.utils.js';
 import {
   calculateOverviewMetrics,
   buildTimeSeries,
@@ -403,24 +404,30 @@ export class AnalyticsService {
     });
   }
 
-  async listExports(orgId: string) {
+  async listExports(orgId: string, staffOutletId?: string) {
     return withTenantContextRaw(orgId, async (client) => {
+      const params: unknown[] = [orgId];
+      let outletClause = '';
+      if (staffOutletId) {
+        params.push(staffOutletId);
+        outletClause = `AND outlet_id = $${params.length}`;
+      }
       const res = await client.query(
         `SELECT id, outlet_id, export_type, format, status, file_size_bytes,
                 row_count, date_from, date_to, created_at, completed_at
          FROM analytics_exports
-         WHERE org_id = $1
+         WHERE org_id = $1 ${outletClause}
          ORDER BY created_at DESC
          LIMIT 20`,
-        [orgId],
+        params,
       );
       return res.rows;
     });
   }
 
-  async getExport(orgId: string, exportId: string) {
+  async getExport(orgId: string, exportId: string, staffOutletId?: string) {
     return withTenantContextRaw(orgId, async (client) => {
-      const res = await client.query(
+      const res = await client.query<{ outlet_id: string | null } & Record<string, unknown>>(
         `SELECT id, outlet_id, export_type, format, status, file_size_bytes,
                 row_count, date_from, date_to, created_at, completed_at
          FROM analytics_exports
@@ -430,6 +437,7 @@ export class AnalyticsService {
       if (res.rowCount === 0) {
         throw new NotFoundException(`Export ${exportId} not found`);
       }
+      assertStaffOutletAccess(staffOutletId, res.rows[0]!.outlet_id);
       return res.rows[0];
     });
   }

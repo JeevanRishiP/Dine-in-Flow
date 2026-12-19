@@ -125,7 +125,11 @@ export class RealtimeService implements OnApplicationBootstrap, OnApplicationShu
         : {};
     const msgOutletId =
       msg.outlet_id ??
-      (typeof msgPayload['outlet_id'] === 'string' ? msgPayload['outlet_id'] : undefined);
+      (typeof msgPayload['outlet_id'] === 'string'
+        ? msgPayload['outlet_id']
+        : typeof msgPayload['outletId'] === 'string'
+          ? msgPayload['outletId']
+          : undefined);
 
     if (msgOutletId) {
       const outletEmitters = this.wsEmitters.get(`${msg.org_id}:${msgOutletId}`);

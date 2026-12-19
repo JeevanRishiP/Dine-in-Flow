@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 // ─── Submit Feedback (Private order feedback) ────────────────────────────────
 
 export const SubmitFeedbackSchema = z
   .object({
-    orderId: z.string().uuid(),
+    orderId: pgUuid(),
     rating: z.number().int().min(1).max(5),
     tags: z.array(z.string().min(1).max(50)).default([]),
     comment: z.string().max(1000).optional(),
@@ -18,7 +19,7 @@ export class SubmitFeedbackDto extends createZodDto(SubmitFeedbackSchema) {}
 
 export const DishReviewItemSchema = z
   .object({
-    menuItemId: z.string().uuid(),
+    menuItemId: pgUuid(),
     dishName: z.string().min(1).max(255),
     rating: z.number().int().min(1).max(5),
     review: z.string().max(1000).optional(),
@@ -27,7 +28,7 @@ export const DishReviewItemSchema = z
 
 export const SubmitDishReviewsSchema = z
   .object({
-    orderId: z.string().uuid(),
+    orderId: pgUuid(),
     overallRating: z.number().int().min(1).max(5).optional(),
     overallComment: z.string().max(1000).optional(),
     tags: z.array(z.string().min(1).max(50)).default([]),
@@ -41,7 +42,7 @@ export class SubmitDishReviewsDto extends createZodDto(SubmitDishReviewsSchema) 
 
 export const FeedbackQuerySchema = z
   .object({
-    outletId: z.string().uuid().optional(),
+    outletId: pgUuid().optional(),
     rating: z.coerce.number().int().min(1).max(5).optional(),
     from: z.string().datetime().optional(),
     to: z.string().datetime().optional(),
@@ -56,7 +57,7 @@ export class FeedbackQueryDto extends createZodDto(FeedbackQuerySchema) {}
 
 export const ConnectGbpSchema = z
   .object({
-    outletId: z.string().uuid(),
+    outletId: pgUuid(),
     googleAccountRef: z.string().min(1).max(255),
     locationRef: z.string().min(1).max(255),
     refreshToken: z.string().min(1).max(4096),
@@ -80,7 +81,7 @@ export const SyncReviewItemSchema = z
 
 export const SyncReviewsSchema = z
   .object({
-    outletId: z.string().uuid(),
+    outletId: pgUuid(),
     reviews: z.array(SyncReviewItemSchema).min(1).max(200),
   })
   .strict();
@@ -91,7 +92,7 @@ export class SyncReviewsDto extends createZodDto(SyncReviewsSchema) {}
 
 export const ReviewListQuerySchema = z
   .object({
-    outletId: z.string().uuid().optional(),
+    outletId: pgUuid().optional(),
     rating: z.coerce.number().int().min(1).max(5).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
     offset: z.coerce.number().int().min(0).default(0),

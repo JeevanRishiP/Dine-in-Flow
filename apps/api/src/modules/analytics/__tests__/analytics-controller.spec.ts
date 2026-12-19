@@ -165,7 +165,7 @@ describe('AnalyticsController & RBAC Guard Validation', () => {
       });
       expect(parsed.success).toBe(false);
       if (!parsed.success) {
-        expect(parsed.error.errors[0]?.message).toContain('from date must be before or equal to to date');
+        expect(parsed.error.issues[0]?.message).toContain('from date must be before or equal to to date');
       }
     });
 
