@@ -1,6 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import type { AiProvider, ChatMessage, RetrievedMenuItem, AiChatResponse, ProposedCartItem, CustomerAiHistory } from './ai.provider.js';
-import { applyGuardrails, MANDATORY_ALLERGEN_DISCLAIMER } from './ai-guardrails.js';
+import {
+  applyGuardrails,
+  detectServiceCallIntent,
+  isStandaloneGreetingOrIdentityQuery,
+  MANDATORY_ALLERGEN_DISCLAIMER,
+} from './ai-guardrails.js';
 
 @Injectable()
 export class MockAiAdapter implements AiProvider {
@@ -76,12 +81,24 @@ export class MockAiAdapter implements AiProvider {
       });
     }
 
-    // 2b. Identity / greeting queries
-    if (lowerQuery.includes('are you ai') || lowerQuery.includes('who are you') || /^(hi|hello|hey|namaste)\b/.test(lowerQuery.trim())) {
+    // 2b. Standalone identity / greeting queries only
+    if (isStandaloneGreetingOrIdentityQuery(query)) {
       return applyGuardrails(query, {
         answer: `Yes! I'm Chef AI, your menu assistant. Ask me about dishes, spice levels, vegetarian options, or pairings on our menu.`,
         callWaiterSuggested: false,
         tokensUsed: 40,
+      });
+    }
+
+    // 2b-ii. Read-only table service-call proposals (e.g., "call the waiter", "bring water")
+    const serviceCallProposal = detectServiceCallIntent(query);
+    if (serviceCallProposal) {
+      const noteSuffix = serviceCallProposal.note ? ` (${serviceCallProposal.note})` : '';
+      return applyGuardrails(query, {
+        answer: `I've prepared a ${serviceCallProposal.label}${noteSuffix} request for your table. Tap "Send Request" below to notify your server right away!`,
+        proposedServiceCall: serviceCallProposal,
+        callWaiterSuggested: true,
+        tokensUsed: 45,
       });
     }
 

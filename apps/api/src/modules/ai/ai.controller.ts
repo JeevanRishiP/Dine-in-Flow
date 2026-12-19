@@ -4,8 +4,10 @@ import {
   Body,
   HttpCode,
   HttpStatus,
+  Inject,
 } from '@nestjs/common';
-import { Permission } from '@dineflow/contracts';
+import { Permission, FeatureKey } from '@dineflow/contracts';
+import { RequireFeature } from '../entitlements/require-feature.decorator.js';
 import {
   Require,
   CurrentUser,
@@ -14,8 +16,18 @@ import {
   type GuestSessionJwtPayload,
 } from '../../common/decorators/auth.decorators.js';
 import { resolveScopedOutletId } from '../../common/utils/outlet-scope.utils.js';
+import { assertCustomerAccountPrincipal } from '../../common/utils/ownership.utils.js';
 import { AiService } from './ai.service.js';
-import { AiChatSchema, AiReindexSchema, type AiChatDto } from './ai.dto.js';
+import {
+  AiChatSchema,
+  AiChatPublicSchema,
+  AiChatAuthSchema,
+  AiReindexSchema,
+  AiChatPublicDto,
+  AiChatAuthDto,
+  AiReindexDto,
+  type AiChatDto,
+} from './ai.dto.js';
 
 /**
  * Public & Customer AI Menu Assistant Controller.
@@ -24,8 +36,9 @@ import { AiChatSchema, AiReindexSchema, type AiChatDto } from './ai.dto.js';
  * Reference: ARCH §21
  */
 @Controller()
+@RequireFeature(FeatureKey.CHEF_AI_ASSISTANT)
 export class CustomerAiController {
-  constructor(private readonly aiService: AiService) {}
+  constructor(@Inject(AiService) private readonly aiService: AiService) {}
 
   /**
    * Table-session chat endpoint for guest diners at tables.
@@ -35,24 +48,24 @@ export class CustomerAiController {
   @HttpCode(HttpStatus.OK)
   async chatPublic(
     @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
-    @Body() body: Record<string, unknown>,
+    @Body() body: AiChatPublicDto,
   ) {
-    const raw = body || {};
+    const raw = AiChatPublicSchema.parse(body);
     const normalized: Record<string, unknown> = {
-      message: raw['message'],
+      message: raw.message,
       orgId: user.org,
-      outletId: user.type === 'guest_session' ? user.outlet : (raw['outletId'] || raw['outlet_id']),
+      outletId: user.type === 'guest_session' ? user.outlet : (raw.outletId || raw.outlet_id),
     };
     if (user.type === 'guest_session') {
       normalized['tableSessionId'] = user.sessionId;
-    } else if (raw['tableSessionId'] || raw['table_session_id']) {
-      normalized['tableSessionId'] = raw['tableSessionId'] || raw['table_session_id'];
+    } else if (raw.tableSessionId || raw.table_session_id) {
+      normalized['tableSessionId'] = raw.tableSessionId || raw.table_session_id;
     }
-    if (raw['sessionId'] || raw['session_id']) {
-      normalized['sessionId'] = raw['sessionId'] || raw['session_id'];
+    if (raw.sessionId || raw.session_id) {
+      normalized['sessionId'] = raw.sessionId || raw.session_id;
     }
-    if (Array.isArray(raw['wishlistDishNames'])) {
-      normalized['wishlistDishNames'] = raw['wishlistDishNames'];
+    if (raw.wishlistDishNames) {
+      normalized['wishlistDishNames'] = raw.wishlistDishNames;
     }
     const dto = AiChatSchema.parse(normalized);
     const customerId = user.type === 'customer_access' ? user.sub : (user.customerId ?? null);
@@ -67,9 +80,10 @@ export class CustomerAiController {
   @HttpCode(HttpStatus.OK)
   async chatAuth(
     @CurrentUser() user: CustomerJwtPayload,
-    @Body() body: unknown,
+    @Body() body: AiChatAuthDto,
   ) {
-    const parsed = AiChatSchema.parse(body);
+    assertCustomerAccountPrincipal(user);
+    const parsed = AiChatAuthSchema.parse(body);
     const dto: AiChatDto = { ...parsed, orgId: user.org };
     return this.aiService.chat(dto, user.sub);
   }
@@ -80,8 +94,9 @@ export class CustomerAiController {
  * Allows managers/owners to reindex menu embeddings.
  */
 @Controller('console/ai')
+@RequireFeature(FeatureKey.CHEF_AI_ASSISTANT)
 export class ConsoleAiController {
-  constructor(private readonly aiService: AiService) {}
+  constructor(@Inject(AiService) private readonly aiService: AiService) {}
 
   /**
    * Trigger semantic menu embeddings reindex for an outlet.
@@ -91,7 +106,7 @@ export class ConsoleAiController {
   @HttpCode(HttpStatus.OK)
   async reindexOutletMenu(
     @CurrentUser() user: StaffJwtPayload,
-    @Body() body: unknown,
+    @Body() body: AiReindexDto,
   ) {
     const dto = AiReindexSchema.parse(body);
     const scopedOutlet = resolveScopedOutletId(user.outletId, dto.outletId) ?? dto.outletId;

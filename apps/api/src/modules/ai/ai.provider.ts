@@ -29,6 +29,19 @@ export interface ProposedCartItem {
   notes?: string;
 }
 
+export type ProposedServiceCallReason =
+  | 'WATER'
+  | 'CUTLERY'
+  | 'NAPKINS'
+  | 'CLEAN_TABLE'
+  | 'ASSISTANCE';
+
+export interface ProposedServiceCall {
+  reasons: ProposedServiceCallReason[];
+  label: string;
+  note?: string;
+}
+
 export interface CustomerAiHistory {
   isLoggedIn: boolean;
   wishlistDishes?: string[];
@@ -51,6 +64,7 @@ export interface CustomerAiHistory {
 export interface AiChatResponse {
   answer: string;
   proposedCartItems?: ProposedCartItem[];
+  proposedServiceCall?: ProposedServiceCall;
   tokensUsed: number;
   callWaiterSuggested?: boolean;
 }

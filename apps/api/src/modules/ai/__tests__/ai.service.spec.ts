@@ -437,5 +437,102 @@ describe('AiService (Phase 10)', () => {
       expect(res.proposedCartItems?.[0]?.notes).toContain('less sugar');
       expect(res.answer).toContain('customisation');
     });
+
+    it('detects read-only service-call intents ("call the waiter", "can we get water") without writing to DB or Q&A cache', async () => {
+      mockClient.query.mockImplementation(async (sql: string) => {
+        if (sql.includes('INSERT INTO ai_sessions')) {
+          return {
+            rowCount: 1,
+            rows: [{ id: sessionId, org_id: orgId, outlet_id: outletId, message_count: 0, tokens_used: 0 }],
+          };
+        }
+        return { rowCount: 0, rows: [] };
+      });
+      vi.spyOn(retrievalService, 'hybridSearch').mockResolvedValue([]);
+
+      const waiterRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'call the waiter',
+      });
+      expect(waiterRes.proposedServiceCall).toEqual({
+        reasons: ['ASSISTANCE'],
+        label: 'Call Captain',
+      });
+      expect(waiterRes.callWaiterSuggested).toBe(true);
+
+      const waterRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'can we get water',
+      });
+      expect(waterRes.proposedServiceCall).toEqual({
+        reasons: ['WATER'],
+        label: 'Water',
+      });
+
+      const cutleryRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'need extra cutlery please',
+      });
+      expect(cutleryRes.proposedServiceCall).toEqual({
+        reasons: ['CUTLERY'],
+        label: 'Extra Cutlery',
+      });
+
+      const napkinRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'extra napkins please',
+      });
+      expect(napkinRes.proposedServiceCall).toEqual({
+        reasons: ['NAPKINS'],
+        label: 'Napkins',
+      });
+
+      const cleanRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'please clean table',
+      });
+      expect(cleanRes.proposedServiceCall).toEqual({
+        reasons: ['CLEAN_TABLE'],
+        label: 'Clean Table',
+      });
+
+      const multiRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'please bring napkin and warm water',
+      });
+      expect(multiRes.proposedServiceCall).toEqual({
+        reasons: ['NAPKINS', 'WATER'],
+        label: 'Napkins & Water',
+        note: 'Warm water',
+      });
+
+      const customAskRes = await service.chat({
+        orgId,
+        outletId,
+        message: 'ask waiter for a baby chair',
+      });
+      expect(customAskRes.proposedServiceCall).toEqual({
+        reasons: ['ASSISTANCE'],
+        label: 'Call Captain',
+        note: 'Baby chair',
+      });
+
+      // Must NEVER write directly to service_calls or cache service-call proposals
+      const serviceCallInserts = mockClient.query.mock.calls.filter(
+        (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('service_calls'),
+      );
+      expect(serviceCallInserts).toHaveLength(0);
+
+      const cacheQueries = mockClient.query.mock.calls.filter(
+        (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('ai_qa_cache'),
+      );
+      expect(cacheQueries).toHaveLength(0);
+    });
   });
 });

@@ -8,7 +8,12 @@ import type { AiProvider, ChatMessage, AiChatResponse, CustomerAiHistory } from 
 import { GeminiAdapter } from './gemini.adapter.js';
 import { MockAiAdapter } from './mock-ai.adapter.js';
 import { MenuRetrievalService } from './menu-retrieval.service.js';
-import { redactPii, applyGuardrails, MANDATORY_ALLERGEN_DISCLAIMER } from './ai-guardrails.js';
+import {
+  redactPii,
+  applyGuardrails,
+  detectServiceCallIntent,
+  MANDATORY_ALLERGEN_DISCLAIMER,
+} from './ai-guardrails.js';
 import { getRedis } from '../../common/redis/redis.client.js';
 import type { AiChatDto } from './ai.dto.js';
 
@@ -112,6 +117,22 @@ export class AiService {
 
         session = sessionRes.rows[0] as AiSessionRow;
 
+        // Enforce caller ownership on existing ai_sessions (S3/S5B)
+        if (session.outlet_id !== outletId) {
+          throw domainError(ErrorCode.FORBIDDEN, 'Access denied for this AI session.', 403);
+        }
+        if (session.customer_id) {
+          if (!customerId || customerId !== session.customer_id) {
+            throw domainError(ErrorCode.FORBIDDEN, 'Access denied for this AI session.', 403);
+          }
+        } else if (session.table_session_id) {
+          if (!dto.tableSessionId || dto.tableSessionId !== session.table_session_id) {
+            throw domainError(ErrorCode.FORBIDDEN, 'Access denied for this AI session.', 403);
+          }
+        } else if (customerId || dto.tableSessionId) {
+          throw domainError(ErrorCode.FORBIDDEN, 'Access denied for this AI session.', 403);
+        }
+
         if (session.message_count >= MAX_SESSION_MESSAGES || session.tokens_used >= MAX_SESSION_TOKENS) {
           throw domainError(
             ErrorCode.AI_BUDGET_EXCEEDED,
@@ -130,65 +151,7 @@ export class AiService {
         sessionId = session.id;
       }
 
-      const cacheRes = await client.query(
-        `SELECT answer, tool_proposals
-         FROM ai_qa_cache
-         WHERE org_id = $1 AND outlet_id = $2 AND question_hash = $3 AND expires_at > now();`,
-        [orgId, outletId, questionHash],
-      );
-
-      if (cacheRes.rowCount && cacheRes.rowCount > 0) {
-        const cached = cacheRes.rows[0] as QaCacheRow;
-
-        await client.query(
-          `INSERT INTO ai_chat_transcripts (org_id, session_id, role, content_redacted)
-           VALUES ($1, $2, 'user', $3);`,
-          [orgId, sessionId, cleanUserMessage],
-        );
-
-        await client.query(
-          `INSERT INTO ai_chat_transcripts (org_id, session_id, role, content_redacted, tool_calls)
-           VALUES ($1, $2, 'model', $3, $4);`,
-          [orgId, sessionId, cached.answer, cached.tool_proposals ? JSON.stringify(cached.tool_proposals) : null],
-        );
-
-        await client.query(
-          `UPDATE ai_sessions
-           SET message_count = message_count + 1, updated_at = now()
-           WHERE id = $1 AND org_id = $2;`,
-          [sessionId, orgId],
-        );
-
-        return {
-          hit: true as const,
-          response: {
-            sessionId,
-            answer: cached.answer,
-            proposedCartItems: cached.tool_proposals as AiChatResponse['proposedCartItems'],
-            tokensUsed: 0,
-            callWaiterSuggested: false,
-          },
-        };
-      }
-
-      const historyRes = await client.query(
-        `SELECT role, content_redacted
-         FROM ai_chat_transcripts
-         WHERE org_id = $1 AND session_id = $2
-         ORDER BY created_at DESC
-         LIMIT 10;`,
-        [orgId, sessionId],
-      );
-
-      const pastMessages: ChatMessage[] = (historyRes.rows as Array<{ role: string; content_redacted: string }>)
-        .reverse()
-        .map((r) => ({
-          role: r.role as 'user' | 'model',
-          content: r.content_redacted,
-        }));
-      pastMessages.push({ role: 'user', content: cleanUserMessage });
-
-      // Resolve effective customer ID
+      // Resolve effective customer ID before cache lookup so personalized queries never hit shared Q&A cache
       let effectiveCustomerId = customerId;
       if (!effectiveCustomerId && dto.tableSessionId) {
         const tsRes = await client.query<{ customer_id: string | null }>(
@@ -200,10 +163,29 @@ export class AiService {
         }
       }
 
-      // Fetch customer past history if authenticated
+      // Validate client-supplied wishlist dish names against live outlet menu items
+      let validatedWishlistDishes: string[] = [];
+      if (dto.wishlistDishNames && dto.wishlistDishNames.length > 0) {
+        const normalizedNames = Array.from(
+          new Set(dto.wishlistDishNames.map((n) => n.trim().toLowerCase()).filter(Boolean)),
+        );
+        if (normalizedNames.length > 0) {
+          const wishlistRes = await client.query<{ name: string }>(
+            `SELECT name
+             FROM menu_items
+             WHERE org_id = $1
+               AND (outlet_id = $2 OR outlet_id IS NULL)
+               AND LOWER(name) = ANY($3::text[])
+             LIMIT 50;`,
+            [orgId, outletId, normalizedNames],
+          );
+          validatedWishlistDishes = (wishlistRes.rows || []).map((r) => r.name);
+        }
+      }
+
       let customerContext: CustomerAiHistory = {
         isLoggedIn: Boolean(effectiveCustomerId),
-        wishlistDishes: dto.wishlistDishNames || [],
+        wishlistDishes: validatedWishlistDishes,
       };
 
       if (effectiveCustomerId) {
@@ -258,7 +240,7 @@ export class AiService {
 
         customerContext = {
           isLoggedIn: true,
-          wishlistDishes: dto.wishlistDishNames || [],
+          wishlistDishes: validatedWishlistDishes,
           pastOrders: ordersRes.rows.map((r) => ({
             date: new Date(r.created_at).toLocaleDateString('en-IN', {
               day: 'numeric',
@@ -280,14 +262,81 @@ export class AiService {
         };
       }
 
-      return { hit: false as const, sessionId, pastMessages, customerContext };
+      const isServiceCallProposalQuery = Boolean(detectServiceCallIntent(cleanUserMessage));
+      const isPersonalizedContext =
+        Boolean(customerContext.isLoggedIn) ||
+        validatedWishlistDishes.length > 0 ||
+        (dto.wishlistDishNames?.length ?? 0) > 0 ||
+        (customerContext.pastOrders?.length ?? 0) > 0;
+
+      if (!isPersonalizedContext && !isServiceCallProposalQuery) {
+        const cacheRes = await client.query(
+          `SELECT answer, tool_proposals
+           FROM ai_qa_cache
+           WHERE org_id = $1 AND outlet_id = $2 AND question_hash = $3 AND expires_at > now();`,
+          [orgId, outletId, questionHash],
+        );
+
+        if (cacheRes.rowCount && cacheRes.rowCount > 0) {
+          const cached = cacheRes.rows[0] as QaCacheRow;
+
+          await client.query(
+            `INSERT INTO ai_chat_transcripts (org_id, session_id, role, content_redacted)
+             VALUES ($1, $2, 'user', $3);`,
+            [orgId, sessionId, cleanUserMessage],
+          );
+
+          await client.query(
+            `INSERT INTO ai_chat_transcripts (org_id, session_id, role, content_redacted, tool_calls)
+             VALUES ($1, $2, 'model', $3, $4);`,
+            [orgId, sessionId, cached.answer, cached.tool_proposals ? JSON.stringify(cached.tool_proposals) : null],
+          );
+
+          await client.query(
+            `UPDATE ai_sessions
+             SET message_count = message_count + 1, updated_at = now()
+             WHERE id = $1 AND org_id = $2;`,
+            [sessionId, orgId],
+          );
+
+          return {
+            hit: true as const,
+            response: {
+              sessionId,
+              answer: cached.answer,
+              proposedCartItems: cached.tool_proposals as AiChatResponse['proposedCartItems'],
+              tokensUsed: 0,
+              callWaiterSuggested: false,
+            },
+          };
+        }
+      }
+
+      const historyRes = await client.query(
+        `SELECT role, content_redacted
+         FROM ai_chat_transcripts
+         WHERE org_id = $1 AND session_id = $2
+         ORDER BY created_at DESC
+         LIMIT 10;`,
+        [orgId, sessionId],
+      );
+
+      const pastMessages: ChatMessage[] = (historyRes.rows as Array<{ role: string; content_redacted: string }>)
+        .reverse()
+        .map((r) => ({
+          role: r.role as 'user' | 'model',
+          content: r.content_redacted,
+        }));
+      pastMessages.push({ role: 'user', content: cleanUserMessage });
+
+      return { hit: false as const, sessionId, pastMessages, customerContext, isPersonalizedContext };
     });
 
     if (prePhase.hit) {
       return prePhase.response;
     }
 
-    const { sessionId, pastMessages, customerContext } = prePhase;
+    const { sessionId, pastMessages, customerContext, isPersonalizedContext } = prePhase;
 
     // ── Phase B & C (No DB lock held across external HTTP calls!) ──────────────
     let queryEmbedding: number[] | undefined;
@@ -374,9 +423,11 @@ export class AiService {
       );
 
       if (
+        !isPersonalizedContext &&
         !usedFallback &&
         pastMessages.length === 1 &&
         !finalResult.callWaiterSuggested &&
+        !finalResult.proposedServiceCall &&
         !finalResult.answer.includes('I cannot comply') &&
         normalizedQ.split(/\s+/).length >= 3
       ) {

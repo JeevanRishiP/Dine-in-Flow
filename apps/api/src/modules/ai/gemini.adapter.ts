@@ -1,6 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { AiProvider, ChatMessage, RetrievedMenuItem, AiChatResponse, CustomerAiHistory } from './ai.provider.js';
-import { buildSystemPrompt, applyGuardrails, MANDATORY_ALLERGEN_DISCLAIMER } from './ai-guardrails.js';
+import {
+  buildSystemPrompt,
+  applyGuardrails,
+  sanitizePromptDelimiters,
+  sanitizeProposedServiceCall,
+  MANDATORY_ALLERGEN_DISCLAIMER,
+} from './ai-guardrails.js';
 
 interface GeminiEmbedResponse {
   embedding?: {
@@ -107,13 +113,28 @@ export class GeminiAdapter implements AiProvider {
 
     const systemPrompt = buildSystemPrompt(contextItems, customerContext);
     const lastUserMessage = messages.filter((m) => m.role === 'user').pop();
-    const query = lastUserMessage?.content || '';
+    const query = sanitizePromptDelimiters(lastUserMessage?.content || '');
+    const customerContextJson = JSON.stringify(
+      customerContext?.isLoggedIn
+        ? {
+            isLoggedIn: true,
+            wishlistDishes: (customerContext.wishlistDishes || []).map((w) => sanitizePromptDelimiters(w)),
+            pastOrders: customerContext.pastOrders || [],
+            likedDishes: customerContext.likedDishes || [],
+            overallFeedback: customerContext.overallFeedback || [],
+          }
+        : { isLoggedIn: false },
+    ).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 
     const demarcatedPrompt = `Here is the conversation history:
 ${messages
   .filter((m) => m.role !== 'system')
-  .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
+  .map((m) => `${m.role.toUpperCase()}: ${sanitizePromptDelimiters(m.content)}`)
   .join('\n')}
+
+<customer_context_json>
+${customerContextJson}
+</customer_context_json>
 
 <user_query>
 ${query}
@@ -196,6 +217,7 @@ ${query}
         proposedCartItems: Array.isArray(parsed['proposedCartItems'])
           ? (parsed['proposedCartItems'] as any)
           : undefined,
+        proposedServiceCall: sanitizeProposedServiceCall(parsed['proposedServiceCall']),
         tokensUsed,
         callWaiterSuggested: Boolean(parsed['callWaiterSuggested']),
       };
