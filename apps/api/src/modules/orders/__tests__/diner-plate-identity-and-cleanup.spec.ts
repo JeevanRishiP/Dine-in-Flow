@@ -63,6 +63,8 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
       };
 
       queryMock
+        // 0. pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rows: [] })
         // 1. Idempotency check
         .mockResolvedValueOnce({ rows: [] })
         // 2. Session lookup
@@ -86,9 +88,14 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
         .mockResolvedValueOnce({ rows: [] })
         // 5. Order counter sequence
         .mockResolvedValueOnce({ rows: [{ last_seq: 101 }] })
-        // 6. Customer name lookup
-        .mockResolvedValueOnce({ rows: [{ name: 'Aarav Sharma' }] })
-        // 7. Insert orders
+        // 6. Customer display_name lookup
+        .mockResolvedValueOnce({ rows: [{ display_name: 'Aarav Sharma' }] })
+        // 7. Session participant lock + lookup + next_num + insert
+        .mockResolvedValueOnce({ rows: [{ id: sessionId }] })
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [{ next_num: 1 }] })
+        .mockResolvedValueOnce({ rows: [{ guest_number: 1, display_label: 'Aarav Sharma' }] })
+        // 8. Insert orders
         .mockResolvedValueOnce({ rows: [{ id: orderId }] })
         // 8. Course sequence and prep time lookup
         .mockResolvedValueOnce({
@@ -178,33 +185,36 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
       };
 
       queryMock
+        // 0. pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rows: [] })
         // 1. Idempotency check
         .mockResolvedValueOnce({ rows: [] })
         // 2. Session lookup
         .mockResolvedValueOnce({ rows: [sessionRow1] })
         // 3. Menu items
         .mockResolvedValueOnce({
-          rows: [{ id: 'item-1', price_paise: 10000, is_available: true }],
+          rows: [{ id: 'item-1', price_paise: 10000, is_available: true, is_active: true, outlet_id: outletId }],
         })
-        // 4. Modifier groups
+        // 4. item_availability
         .mockResolvedValueOnce({ rows: [] })
-        // 5. Tax rates
-        .mockResolvedValueOnce({ rows: [] })
-        // 6. Order counter sequence
+        // 5. Order counter sequence
         .mockResolvedValueOnce({ rows: [{ last_seq: 102 }] })
-        // 7. Existing label lookup for this diner_id -> none yet
+        // 6. Session participant lock + existing lookup + next_num + insert -> Guest 1
+        .mockResolvedValueOnce({ rows: [{ id: sessionId }] })
         .mockResolvedValueOnce({ rows: [] })
-        // 8. Other distinct diners count -> 0!
-        .mockResolvedValueOnce({ rows: [{ count: '0' }] })
-        // 9. Insert orders
+        .mockResolvedValueOnce({ rows: [{ next_num: 1 }] })
+        .mockResolvedValueOnce({ rows: [{ guest_number: 1, display_label: 'Guest 1' }] })
+        // 7. Insert orders
         .mockResolvedValueOnce({ rows: [{ id: orderId }] })
-        // 10. Insert order_items
+        // 8. Menu metadata (course_sequence, prep_time_minutes, station_id)
+        .mockResolvedValueOnce({ rows: [{ id: 'item-1', course_sequence: 2, prep_time_minutes: 10 }] })
+        // 9. Insert order_items
         .mockResolvedValueOnce({ rowCount: 1 })
-        // 11. linkTempCustomerTables lookup
+        // 10. linkTempCustomerTables lookup/upsert
         .mockResolvedValueOnce({ rows: [{ id: 'tct-1', status: 'ACTIVE' }] })
-        // 12. Insert order_events
+        // 11. Insert order_events
         .mockResolvedValueOnce({ rowCount: 1 })
-        // 13. getOrderInTx orders
+        // 12. getOrderInTx orders
         .mockResolvedValueOnce({
           rows: [
             {
@@ -226,7 +236,7 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
             },
           ],
         })
-        // 14. getOrderInTx items
+        // 13. getOrderInTx items
         .mockResolvedValueOnce({
           rows: [
             {
@@ -268,6 +278,8 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
       );
 
       queryMockGuest2
+        // 0. pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rows: [] })
         // 1. Idempotency check
         .mockResolvedValueOnce({ rows: [] })
         // 2. Session lookup
@@ -276,27 +288,28 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
         })
         // 3. Menu items
         .mockResolvedValueOnce({
-          rows: [{ id: 'item-1', price_paise: 10000, is_available: true }],
+          rows: [{ id: 'item-1', price_paise: 10000, is_available: true, is_active: true, outlet_id: outletId }],
         })
-        // 4. Modifier groups
+        // 4. item_availability
         .mockResolvedValueOnce({ rows: [] })
-        // 5. Tax rates
-        .mockResolvedValueOnce({ rows: [] })
-        // 6. Order counter sequence
+        // 5. Order counter sequence
         .mockResolvedValueOnce({ rows: [{ last_seq: 103 }] })
-        // 7. Existing label lookup for tempCustomer2 -> none yet
+        // 6. Session participant lock + existing lookup + next_num + insert -> Guest 2
+        .mockResolvedValueOnce({ rows: [{ id: sessionId }] })
         .mockResolvedValueOnce({ rows: [] })
-        // 8. Other distinct diners count -> 1 other diner exists!
-        .mockResolvedValueOnce({ rows: [{ count: '1' }] })
-        // 9. Insert orders
+        .mockResolvedValueOnce({ rows: [{ next_num: 2 }] })
+        .mockResolvedValueOnce({ rows: [{ guest_number: 2, display_label: 'Guest 2' }] })
+        // 7. Insert orders
         .mockResolvedValueOnce({ rows: [{ id: 'order-2' }] })
-        // 10. Insert order_items
+        // 8. Menu metadata
+        .mockResolvedValueOnce({ rows: [{ id: 'item-1', course_sequence: 2, prep_time_minutes: 10 }] })
+        // 9. Insert order_items
         .mockResolvedValueOnce({ rowCount: 1 })
-        // 11. linkTempCustomerTables lookup
+        // 10. linkTempCustomerTables lookup
         .mockResolvedValueOnce({ rows: [{ id: 'tct-2', status: 'ACTIVE' }] })
-        // 12. Insert order_events
+        // 11. Insert order_events
         .mockResolvedValueOnce({ rowCount: 1 })
-        // 13. getOrderInTx orders
+        // 12. getOrderInTx orders
         .mockResolvedValueOnce({
           rows: [
             {
@@ -318,7 +331,7 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
             },
           ],
         })
-        // 14. getOrderInTx items
+        // 13. getOrderInTx items
         .mockResolvedValueOnce({
           rows: [
             {
@@ -616,12 +629,16 @@ describe('Diner Plate Identity, Display ID Unification, Serve-Later Release & Ta
 
   describe('4. Table Cleanup Ghost Item Prevention', () => {
     it('cleanTableAndDissolve closes sessions, marks unserved items CANCELLED, ready items SERVED, and parent orders BILLED', async () => {
-      // 1. getTableInTx
+      // 1. getTableInTx + canonical table/session locks
       queryMock
         .mockResolvedValueOnce({
           rows: [{ id: tableId, org_id: orgId, table_number: 'T04', outlet_id: outletId }],
         })
-        // 2. linked temp customers
+        .mockResolvedValueOnce({ rows: [{ id: tableId }] }) // tables FOR UPDATE
+        .mockResolvedValueOnce({ rows: [{ id: sessionId }] }) // table_sessions FOR UPDATE
+        // 2. Unpaid POSTPAID_OPEN guard check -> none unpaid
+        .mockResolvedValueOnce({ rows: [] })
+        // 3. linked temp customers
         .mockResolvedValueOnce({
           rows: [{ temp_customer_id: tempCustomer1 }],
         })

@@ -81,12 +81,10 @@ describe('Part 4: Production Concurrency & Financial Hardening', () => {
       );
 
       vi.spyOn(RazorpayAdapter, 'fetchPayment').mockResolvedValue({
-        id: 'pay_rzp_1',
-        orderId: 'order_rzp_1',
-        amount: 50000,
+        providerOrderId: 'order_rzp_1',
+        amountPaise: 50000,
         currency: 'INR',
         status: 'PAID',
-        method: 'card',
       });
 
       queryMock.mockImplementation((sql: string, params?: unknown[]) => {
@@ -317,10 +315,10 @@ describe('Part 4: Production Concurrency & Financial Hardening', () => {
 
       let activeSlotCount = 0;
 
-      // Mock pool query for outlet lookup
+      // Mock pool query for SECURITY DEFINER outlet org resolution
       poolQueryMock.mockImplementation((sql: string) => {
-        if (sql.includes('FROM outlets')) {
-          return Promise.resolve({ rows: [{ org_id: orgId }] });
+        if (sql.includes('resolve_outlet_org') || sql.includes('FROM outlets')) {
+          return Promise.resolve({ rows: [{ resolve_outlet_org: orgId, org_id: orgId }] });
         }
         return Promise.resolve({ rows: [] });
       });

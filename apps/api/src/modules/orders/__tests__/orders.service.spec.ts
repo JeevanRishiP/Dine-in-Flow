@@ -113,6 +113,76 @@ describe('OrdersService', () => {
       expect(itemQuery).toContain('created_at');
       expect(itemQuery).toContain('FROM order_items');
     });
+
+    it('enforces per-device privacy in getMyOrders without sessionId broadcast and preserves PAID payment status precedence', async () => {
+      const custId = '20000000-0000-4000-8000-000000000066';
+      const sessId = '30000000-0000-4000-8000-000000000077';
+      queryMock
+        .mockResolvedValueOnce({ rows: [{ id: orderId, status: 'CONFIRMED', payment_status: 'PAID' }] })
+        .mockResolvedValueOnce({ rows: [] });
+
+      const orders = await service.getMyOrders(orgId, { customerId: custId, sessionId: sessId });
+      expect(orders).toHaveLength(1);
+      const sql = String(queryMock.mock.calls[0]?.[0] ?? '');
+      const params = queryMock.mock.calls[0]?.[1] as unknown[];
+      expect(sql).toContain('o.customer_id = $2');
+      expect(sql).not.toContain('o.session_id =');
+      expect(sql).toContain("WHEN o.payment_status::text = 'PAID' THEN 'PAID'");
+      expect(sql).toContain("ORDER BY (p.status = 'PAID') DESC, p.created_at DESC");
+      expect(params).toEqual([orgId, custId]);
+    });
+
+    it('queries display_name (never nonexistent name) on customers during logged-in placeOrder', async () => {
+      const custId = '20000000-0000-4000-8000-000000000066';
+      const sessId = '30000000-0000-4000-8000-000000000077';
+      const tableId = '40000000-0000-4000-8000-000000000088';
+      const outletId = '50000000-0000-4000-8000-000000000099';
+      const menuId = '60000000-0000-4000-8000-000000000011';
+      const idemKey = '70000000-0000-4000-8000-000000000022';
+
+      queryMock
+        .mockResolvedValueOnce({ rows: [] }) // pg_advisory_xact_lock
+        .mockResolvedValueOnce({ rows: [] }) // idempotency check
+        .mockResolvedValueOnce({
+          rows: [{ id: sessId, table_id: tableId, outlet_id: outletId, status: 'OPEN', customer_id: custId }],
+        }) // table_sessions
+        .mockResolvedValueOnce({
+          rows: [{ id: menuId, name: 'Paneer Tikka', price_paise: 32000, is_available: true, is_active: true, outlet_id: outletId }],
+        }) // menu_items
+        .mockResolvedValueOnce({ rows: [] }) // item_availability
+        .mockResolvedValueOnce({ rows: [{ last_seq: 1 }] }) // order_counters
+        .mockResolvedValueOnce({ rows: [{ display_name: 'Aarav Sharma' }] }) // customers.display_name
+        .mockResolvedValueOnce({ rows: [{ id: sessId }] }) // participant lockSession
+        .mockResolvedValueOnce({ rows: [] }) // participant lookup
+        .mockResolvedValueOnce({ rows: [{ next_num: 1 }] }) // participant max guest_number
+        .mockResolvedValueOnce({ rows: [{ guest_number: 1, display_label: 'Aarav Sharma' }] }) // participant insert
+        .mockResolvedValueOnce({ rows: [{ id: orderId }] }) // insert orders
+        .mockResolvedValueOnce({ rows: [{ id: menuId, course_sequence: 1, prep_time_minutes: 15 }] }) // menu_items meta
+        .mockResolvedValueOnce({ rows: [] }) // insert order_items
+        .mockResolvedValueOnce({ rows: [] }) // insert order_events
+        .mockResolvedValueOnce({ rows: [{ id: orderId, status: 'AWAITING_PAYMENT', diner_label: 'Aarav Sharma' }] }) // getOrderInTx order
+        .mockResolvedValueOnce({ rows: [] }); // getOrderInTx items
+
+      const placed = await service.placeOrder(
+        orgId,
+        {
+          session_id: sessId,
+          idempotency_key: idemKey,
+          items: [{ menu_item_id: menuId, quantity: 1, modifiers: [], portion: 'FULL' }],
+          order_type: 'DINE_IN',
+        } as never,
+        custId,
+        'CUSTOMER',
+        { customerId: custId, sessionId: sessId },
+      );
+
+      expect(placed.id).toBe(orderId);
+      const custQuery = queryMock.mock.calls.find(
+        (c) => typeof c[0] === 'string' && c[0].includes('FROM customers'),
+      )?.[0] as string;
+      expect(custQuery).toContain('SELECT display_name FROM customers');
+      expect(custQuery).not.toContain('SELECT name FROM customers');
+    });
   });
 });
 

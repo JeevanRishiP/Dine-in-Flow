@@ -506,8 +506,9 @@ describe('Payment Security Gate & Smart Kitchen Orchestrator', () => {
     it('proves table availability check combines tables when single table is insufficient', async () => {
       const reservedFor = new Date('2026-11-18T19:00:00.000Z');
 
-      // checkAvailability calls pool.query for tables and conflicting reservations
-      poolQueryMock
+      poolQueryMock.mockResolvedValueOnce({ rows: [{ resolve_outlet_org: orgId }] });
+      // checkAvailability calls client.query inside withTenantContextRaw for tables and conflicting reservations
+      queryMock
         .mockResolvedValueOnce({
           rows: [
             { id: '11111111-0000-0000-0000-000000000001', table_number: 'T01', capacity: 4, section: 'INDOOR' },
@@ -537,7 +538,8 @@ describe('Payment Security Gate & Smart Kitchen Orchestrator', () => {
     it('proves table availability returns unavailable when all matching tables are booked', async () => {
       const reservedFor = new Date('2026-11-18T19:00:00.000Z');
 
-      poolQueryMock
+      poolQueryMock.mockResolvedValueOnce({ rows: [{ resolve_outlet_org: orgId }] });
+      queryMock
         .mockResolvedValueOnce({
           rows: [{ id: '11111111-0000-0000-0000-000000000001', table_number: 'T01', capacity: 2, section: 'INDOOR' }],
         })
@@ -560,6 +562,7 @@ describe('Payment Security Gate & Smart Kitchen Orchestrator', () => {
 
     it('proves snoozeServeLater postpones the auto-prompt by 10 minutes', async () => {
       queryMock
+        .mockResolvedValueOnce({ rows: [{ id: orderId1, outlet_id: outletId }] }) // FOR UPDATE OF o ownership check
         .mockResolvedValueOnce({ rows: [{ id: orderId1 }] }) // UPDATE orders RETURNING id
         .mockResolvedValueOnce({ rows: [] }); // INSERT order_events
 
@@ -567,7 +570,10 @@ describe('Payment Security Gate & Smart Kitchen Orchestrator', () => {
 
       expect(res.success).toBe(true);
       expect(queryMock).toHaveBeenCalled();
-      const executedSql = queryMock.mock.calls[0]?.[0] as string;
+      const updateCall = queryMock.mock.calls.find(
+        ([sql]: [string]) => typeof sql === 'string' && sql.includes('UPDATE orders'),
+      );
+      const executedSql = updateCall?.[0] as string;
       expect(executedSql).toContain('UPDATE orders');
       expect(executedSql).toContain('main_course_served_at');
     });

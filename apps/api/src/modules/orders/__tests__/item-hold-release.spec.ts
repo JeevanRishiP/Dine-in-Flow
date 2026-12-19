@@ -197,13 +197,13 @@ describe('Customer Serve Later -> Kitchen Now Item Release', () => {
             outlet_id: outletId,
             table_id: 'table-uuid',
             session_id: 'other-session-uuid',
-            customer_id: 'other-customer-uuid',
+            customer_id: null,
             status: 'PREPARING',
           },
         ],
       })
       .mockResolvedValueOnce({
-        rows: [{ customer_id: 'other-customer-uuid', temp_customer_id: null }],
+        rows: [{ customer_id: null, temp_customer_id: null }],
       });
 
     await expect(
@@ -212,5 +212,79 @@ describe('Customer Serve Later -> Kitchen Now Item Release', () => {
         sessionId,
       }),
     ).rejects.toThrow('Access denied for this table session.');
+  });
+
+  it('allows POSTPAID_OPEN DINE_IN release on PAY_AT_END outlets and blocks unpaid PAY_UPFRONT orders', async () => {
+    poolQueryMock.mockResolvedValueOnce({ rows: [{ resolve_order_org: orgId }] });
+    queryMock
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: orderId,
+            outlet_id: outletId,
+            table_id: 'table-uuid',
+            session_id: sessionId,
+            customer_id: customerId,
+            status: 'CONFIRMED',
+            payment_status: 'POSTPAID_OPEN',
+            order_type: 'DINE_IN',
+            billing_mode: 'PAY_AT_END',
+            display_id: 'ORD-0002',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [{ customer_id: customerId, temp_customer_id: null }] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: itemId,
+            order_id: orderId,
+            name_snapshot: 'Rasmalai',
+            notes: null,
+            status: 'CONFIRMED',
+            hold_status: 'SERVE_LATER_HOLD',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rowCount: 1 })
+      .mockResolvedValueOnce({ rowCount: 1 })
+      .mockResolvedValueOnce({ rowCount: 1 })
+      .mockResolvedValueOnce({ rowCount: 1 });
+
+    const okResult = await ordersService.releaseItemHold(
+      orgId,
+      orderId,
+      itemId,
+      customerId,
+      { customerId, sessionId },
+    );
+    expect(okResult.hold_status).toBe('RELEASED');
+
+    // Unpaid PAY_UPFRONT POSTPAID_OPEN must still be blocked cleanly
+    poolQueryMock.mockResolvedValueOnce({ rows: [{ resolve_order_org: orgId }] });
+    queryMock
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: orderId,
+            outlet_id: outletId,
+            table_id: 'table-uuid',
+            session_id: sessionId,
+            customer_id: customerId,
+            status: 'AWAITING_PAYMENT',
+            payment_status: 'PENDING',
+            order_type: 'DINE_IN',
+            billing_mode: 'PAY_UPFRONT',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [{ customer_id: customerId, temp_customer_id: null }] });
+
+    await expect(
+      ordersService.releaseItemHold(orgId, orderId, itemId, customerId, {
+        customerId,
+        sessionId,
+      }),
+    ).rejects.toThrow('Cannot prepare an unpaid order');
   });
 });

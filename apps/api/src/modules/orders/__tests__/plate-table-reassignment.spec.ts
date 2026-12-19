@@ -55,23 +55,56 @@ describe('Manual Table Lookup & Per-Plate Table Reassignment', () => {
         ],
       });
 
-    queryMock
-      .mockResolvedValueOnce({ rows: [{ qr_token_version: 1 }] })
-      .mockResolvedValueOnce({ rows: [{ id: tempCustId }] }) // insert temp_customers
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            id: sessionId,
-            org_id: orgId,
-            outlet_id: outletId,
-            table_id: table4Id,
-            status: 'OPEN',
-            pax: 2,
-            opened_at: '2026-11-12T00:00:00Z',
-            temp_customer_id: tempCustId,
-          },
-        ],
-      });
+    queryMock.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT qr_token_version, id')) {
+        return {
+          rows: [
+            {
+              id: table4Id,
+              org_id: orgId,
+              outlet_id: outletId,
+              table_number: 'T04',
+              qr_token_version: 1,
+              active_session_id: null,
+              merged_into_table_id: null,
+            },
+          ],
+        };
+      }
+      if (sql.includes('SELECT qr_token_version')) {
+        return { rows: [{ qr_token_version: 1 }] };
+      }
+      if (sql.includes('INSERT INTO temp_customers')) {
+        return { rows: [{ id: tempCustId }] };
+      }
+      if (sql.includes('INSERT INTO table_sessions')) {
+        return {
+          rows: [
+            {
+              id: sessionId,
+              org_id: orgId,
+              outlet_id: outletId,
+              table_id: table4Id,
+              status: 'OPEN',
+              pax: 2,
+              opened_at: '2026-11-12T00:00:00Z',
+              temp_customer_id: tempCustId,
+              join_code: '4829',
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM table_sessions')) {
+        return { rows: [] };
+      }
+      if (sql.includes('MAX(guest_number)')) {
+        return { rows: [{ next_num: 1 }] };
+      }
+      if (sql.includes('INSERT INTO table_session_participants')) {
+        return { rows: [{ guest_number: 1, display_label: 'Guest 1' }] };
+      }
+      return { rows: [], rowCount: 1 };
+    });
 
     const session = await tablesService.openManualSession({
       outlet_id: outletId,
@@ -208,6 +241,9 @@ describe('Manual Table Lookup & Per-Plate Table Reassignment', () => {
     // 1. Captain cleans Table 5, while Table 4 is still ACTIVE for tempCustId -> NOT dissolved
     queryMock
       .mockResolvedValueOnce({ rows: [{ id: table5Id, org_id: orgId, outlet_id: outletId, table_number: 'T05' }] })
+      .mockResolvedValueOnce({ rows: [{ id: table5Id }] }) // tables FOR UPDATE
+      .mockResolvedValueOnce({ rows: [] }) // table_sessions FOR UPDATE
+      .mockResolvedValueOnce({ rows: [] }) // unpaid POSTPAID_OPEN guard check
       .mockResolvedValueOnce({ rows: [{ temp_customer_id: tempCustId }] }) // linked temp customers
       .mockResolvedValueOnce({ rows: [] }) // update temp_customer_tables
       .mockResolvedValueOnce({ rows: [] }) // close sessions on table 5
@@ -222,6 +258,9 @@ describe('Manual Table Lookup & Per-Plate Table Reassignment', () => {
     queryMock.mockReset();
     queryMock
       .mockResolvedValueOnce({ rows: [{ id: table4Id, org_id: orgId, outlet_id: outletId, table_number: 'T04' }] })
+      .mockResolvedValueOnce({ rows: [{ id: table4Id }] }) // tables FOR UPDATE
+      .mockResolvedValueOnce({ rows: [] }) // table_sessions FOR UPDATE
+      .mockResolvedValueOnce({ rows: [] }) // unpaid POSTPAID_OPEN guard check
       .mockResolvedValueOnce({ rows: [{ temp_customer_id: tempCustId }] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
