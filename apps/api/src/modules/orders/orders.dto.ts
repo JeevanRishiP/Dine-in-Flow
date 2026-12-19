@@ -1,40 +1,45 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
+import { pgUuid } from '../../common/utils/zod.utils.js';
 
 // ─── Order Item (line in a cart/order) ───────────────────────────────────────
 
 const OrderModifierSchema = z.object({
-  modifier_id: z.string().uuid(),
+  modifier_id: pgUuid(),
   // NOTE: name + price are intentionally NOT accepted from the client.
   // The server derives them from the DB. This prevents price tampering (AGENTS §2 rule 2).
 }).strict();
 
 const ComboSelectionPlateSchema = z.object({
   portion: z.enum(['FULL', 'HALF']).optional().default('FULL'),
-  modifier_ids: z.array(z.string().uuid()).max(30).default([]),
+  modifier_ids: z.array(pgUuid()).max(30).default([]),
   notes: z.string().max(300).optional(),
-  diner_profile_id: z.string().uuid().optional().nullable(),
+  diner_profile_id: pgUuid().optional().nullable(),
   diner_label: z.string().max(100).optional(),
+  target_table_id: pgUuid().optional().nullable(),
 }).strict();
 
 const ComboComponentSelectionSchema = z.object({
-  component_item_id: z.string().uuid(),
+  component_item_id: pgUuid(),
   quantity: z.number().int().min(0).max(50),
   portion: z.enum(['FULL', 'HALF']).optional().default('FULL'),
-  modifier_ids: z.array(z.string().uuid()).max(30).default([]),
+  modifier_ids: z.array(pgUuid()).max(30).default([]),
+  target_table_id: pgUuid().optional().nullable(),
   plates: z.array(ComboSelectionPlateSchema).max(50).optional(),
 }).strict();
 
 const OrderLineSchema = z.object({
-  menu_item_id: z.string().uuid(),
+  menu_item_id: pgUuid(),
   quantity: z.number().int().min(1).max(100),
-  modifiers: z.array(OrderModifierSchema).default([]),
+  modifiers: z.array(OrderModifierSchema).max(30).default([]),
   portion: z.enum(['FULL', 'HALF']).optional().default('FULL'),
-  notes: z.string().max(500).optional(),
-  target_table_id: z.string().uuid().optional(),
+  notes: z.string().max(2000).optional(),
+  target_table_id: pgUuid().optional(),
   diner_id: z.string().optional(),
   diner_label: z.string().max(100).optional(),
-  diner_profile_id: z.string().uuid().optional().nullable(),
+  diner_profile_id: pgUuid().optional().nullable(),
+  serve_timing: z.enum(['IMMEDIATE', 'SERVE_LATER']).optional(),
+  serveTiming: z.enum(['IMMEDIATE', 'SERVE_LATER']).optional(),
   combo_selections: z.array(ComboComponentSelectionSchema).max(30).optional(),
   comboSelections: z.array(ComboComponentSelectionSchema).max(30).optional(),
 }).strict();
@@ -49,7 +54,7 @@ const OrderLineSchema = z.object({
  * with a fresh quote so the customer can confirm before proceeding.
  */
 export const QuoteOrderSchema = z.object({
-  session_id: z.string().uuid(),
+  session_id: pgUuid(),
   items: z.array(OrderLineSchema).min(1).max(50),
   tip_paise: z.number().int().min(0).optional().default(0),
 }).strict();
@@ -71,8 +76,8 @@ export class QuoteOrderDto extends createZodDto(QuoteOrderSchema) {}
  *     quote so the customer can confirm before proceeding.
  */
 export const PlaceOrderSchema = z.object({
-  session_id: z.string().uuid(),
-  idempotency_key: z.string().uuid(),    // client generates a v4 UUID
+  session_id: pgUuid(),
+  idempotency_key: pgUuid(),    // client generates a v4 UUID
   items: z.array(OrderLineSchema).min(1).max(50),
   /** Fingerprint from the last /quote response — detects stale prices */
   price_fingerprint: z.string().optional(),
@@ -81,10 +86,12 @@ export const PlaceOrderSchema = z.object({
   order_type: z.enum(['DINE_IN', 'PRE_BOOK_DINE_IN', 'TAKEAWAY']).optional().default('DINE_IN'),
   scheduled_for: z.string().datetime().optional().nullable(),
   guest_count: z.number().int().min(1).max(100).optional().nullable(),
-  reservation_id: z.string().uuid().optional().nullable(),
+  reservation_id: pgUuid().optional().nullable(),
   diner_id: z.string().optional(),
   diner_label: z.string().max(100).optional(),
-  diner_profile_id: z.string().uuid().optional().nullable(),
+  guest_name: z.string().trim().min(1).max(40).optional(),
+  guestName: z.string().trim().min(1).max(40).optional(),
+  diner_profile_id: pgUuid().optional().nullable(),
   save_preferences_to_profile: z.boolean().optional(),
   savePreferencesToProfile: z.boolean().optional(),
 }).strict();
@@ -115,7 +122,7 @@ export class UpdateItemStatusDto extends createZodDto(UpdateItemStatusSchema) {}
 
 export const ReassignItemTableSchema = z
   .object({
-    target_table_id: z.string().uuid().optional(),
+    target_table_id: pgUuid().optional(),
     target_table_number: z.string().trim().min(1).max(20).regex(/^(?:T)?0*[0-9]{1,4}$/i, {
       message: 'Enter a numeric table number (digits only).',
     }).optional(),
@@ -132,9 +139,9 @@ export class ReassignItemTableDto extends createZodDto(ReassignItemTableSchema) 
 
 export const ReleaseHoldSchema = z
   .object({
-    plate_keys: z.array(z.string().min(1)).optional(),
-    item_id: z.string().uuid().optional(),
-    itemId: z.string().uuid().optional(),
+    plate_keys: z.array(z.string().min(1).max(120)).max(100).optional(),
+    item_id: pgUuid().optional(),
+    itemId: pgUuid().optional(),
   })
   .strict();
 
@@ -143,7 +150,7 @@ export class ReleaseHoldDto extends createZodDto(ReleaseHoldSchema) {}
 // ─── Query ────────────────────────────────────────────────────────────────────
 
 export const OrderQuerySchema = z.object({
-  outlet_id: z.string().uuid().optional(),
+  outlet_id: pgUuid().optional(),
   status: z.enum([
     'AWAITING_PAYMENT',
     'PENDING',
@@ -158,7 +165,7 @@ export const OrderQuerySchema = z.object({
     'PAYMENT_CANCELLED',
     'PAYMENT_EXPIRED',
   ]).optional(),
-  session_id: z.string().uuid().optional(),
+  session_id: pgUuid().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
 }).strict();
@@ -168,8 +175,8 @@ export class OrderQueryDto extends createZodDto(OrderQuerySchema) {}
 // ─── Check Availability (Reservations) ────────────────────────────────────────
 
 export const CheckAvailabilitySchema = z.object({
-  outlet_id: z.string().uuid().optional(),
-  outletId: z.string().uuid().optional(),
+  outlet_id: pgUuid().optional(),
+  outletId: pgUuid().optional(),
   guest_count: z.coerce.number().int().min(1).max(100).optional(),
   guestCount: z.coerce.number().int().min(1).max(100).optional(),
   reserved_for: z.string().optional(),
@@ -194,15 +201,15 @@ export class CheckAvailabilityDto extends createZodDto(CheckAvailabilitySchema) 
 // ─── Create Table Reservation ────────────────────────────────────────────────
 
 export const CreateReservationSchema = z.object({
-  outlet_id: z.string().uuid().optional(),
-  outletId: z.string().uuid().optional(),
+  outlet_id: pgUuid().optional(),
+  outletId: pgUuid().optional(),
   guest_count: z.coerce.number().int().min(1).max(100).optional(),
   guestCount: z.coerce.number().int().min(1).max(100).optional(),
   reserved_for: z.string().optional(),
   reservedFor: z.string().optional(),
   duration_minutes: z.coerce.number().int().min(15).max(360).optional(),
   durationMinutes: z.coerce.number().int().min(15).max(360).optional(),
-  table_ids: z.array(z.string().uuid()).optional(),
+  table_ids: z.array(pgUuid()).max(50).optional(),
   customer_name: z.string().max(100).optional(),
   customer_phone: z.string().max(20).optional(),
 }).strict().transform((d) => {
@@ -235,6 +242,30 @@ export const SnoozeServeLaterSchema = z.object({
 }).strict();
 
 export class SnoozeServeLaterDto extends createZodDto(SnoozeServeLaterSchema) {}
+
+export const RequestBillSchema = z.object({
+  notes: z.string().trim().max(300).optional(),
+}).strict();
+
+export class RequestBillDto extends createZodDto(RequestBillSchema) {}
+
+// ─── KDS Recall & Post-Fire Void ─────────────────────────────────────────────
+
+export const RecallItemSchema = z.object({
+  reason: z.string().trim().max(300).optional(),
+}).strict();
+
+export class RecallItemDto extends createZodDto(RecallItemSchema) {}
+
+export const VoidItemSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, 'Void reason must be at least 5 characters.')
+    .max(300),
+}).strict();
+
+export class VoidItemDto extends createZodDto(VoidItemSchema) {}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

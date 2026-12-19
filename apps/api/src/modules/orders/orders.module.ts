@@ -4,6 +4,7 @@ import {
   ConsoleOrdersController,
   CustomerOrdersController,
   CustomerReservationsController,
+  CustomerSessionsController,
 } from './orders.controller.js';
 import { OutboxRelayService } from './outbox-relay.service.js';
 import { KitchenSchedulerService } from './kitchen-scheduler.service.js';
@@ -20,6 +21,7 @@ import { PaymentExpiryCleanupService } from './payment-expiry-cleanup.service.js
     ConsoleOrdersController,
     CustomerOrdersController,
     CustomerReservationsController,
+    CustomerSessionsController,
   ],
   exports: [OrdersService, KitchenSchedulerService],
 })

@@ -94,10 +94,16 @@ export class OutboxRelayService implements OnApplicationBootstrap, OnApplication
         row.payload && typeof row.payload === 'object'
           ? (row.payload as Record<string, unknown>)
           : {};
+      const msgOutletId =
+        typeof payloadObj['outlet_id'] === 'string'
+          ? payloadObj['outlet_id']
+          : typeof payloadObj['outletId'] === 'string'
+            ? payloadObj['outletId']
+            : undefined;
       const message = JSON.stringify({
         id:           row.id,
         org_id:       row.org_id,
-        outlet_id:    typeof payloadObj['outlet_id'] === 'string' ? payloadObj['outlet_id'] : undefined,
+        outlet_id:    msgOutletId,
         aggregate:    row.aggregate,
         aggregateId:  row.aggregate_id,
         eventType:    row.event_type,

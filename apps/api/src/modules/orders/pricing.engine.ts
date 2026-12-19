@@ -33,12 +33,31 @@ export interface ComboPlateSelectionInput {
   notes?: string | null;
   diner_profile_id?: string | null;
   diner_label?: string | null;
+  target_table_id?: string | null;
 }
 
 export interface ComboComponentSelectionInput {
   component_item_id: string;
   quantity: number;
+  target_table_id?: string | null;
   plates: ComboPlateSelectionInput[];
+}
+
+export interface DecomposedComboItemRowSpec {
+  menu_item_id: string;
+  combo_component_item_id: string;
+  parent_combo_item_id: string;
+  combo_name: string;
+  name_snapshot: string;
+  portion: 'FULL' | 'HALF';
+  quantity: number;
+  unit_price_paise: number;
+  line_total_paise: number;
+  modifiers: Array<{ modifier_id: string; name: string; price_paise: number }>;
+  notes: string | null;
+  target_table_id: string | null;
+  diner_profile_id: string | null;
+  diner_label: string | null;
 }
 
 export interface ComboPricingBreakdown {
@@ -63,6 +82,36 @@ export interface PriceLineInput {
   }>;
   notes?: string | null;
   combo_fingerprint_parts?: Array<{ id: string; q: number; u: number }>;
+  /** Explicit item-level GST rate override in bps (e.g. 500 = 5%, 1800 = 18%). */
+  item_gst_rate_bps?: number | null;
+  /** Category-level GST rate fallback in bps when item override is null. */
+  category_gst_rate_bps?: number | null;
+}
+
+export interface IndianGstConfigInput {
+  gstRegime: string;
+  gstMode: string;
+  defaultGstRateBps: number;
+}
+
+export interface IndianGstSlabBreakdown {
+  rate_bps: number;
+  taxable_paise: number;
+  cgst_paise: number;
+  sgst_paise: number;
+  tax_paise: number;
+  gross_paise: number;
+}
+
+export interface IndianGstBreakdownResult {
+  gst_regime: string;
+  gst_mode: string;
+  taxable_paise: number;
+  cgst_paise: number;
+  sgst_paise: number;
+  tax_paise: number;
+  gross_after_discount_paise: number;
+  slabs: IndianGstSlabBreakdown[];
 }
 
 export interface TaxConfig {
@@ -93,6 +142,8 @@ export interface QuoteLine {
   modifiers: Array<{ modifier_id: string; name: string; price_paise: number }>;
   notes?: string | null;
   combo_fingerprint_parts?: Array<{ id: string; q: number; u: number }>;
+  item_gst_rate_bps?: number | null;
+  category_gst_rate_bps?: number | null;
 }
 
 export interface TaxLine {
@@ -106,6 +157,11 @@ export interface OrderQuote {
   subtotal_paise: number;
   tax_lines: TaxLine[];
   tax_paise: number;
+  taxable_paise: number;
+  cgst_paise: number;
+  sgst_paise: number;
+  gst_mode: string;
+  gst_regime: string;
   discount_paise: number;
   discount_description: string | null;
   tip_paise: number;
@@ -147,6 +203,126 @@ export function bankersRound(n: number): number {
 }
 
 // ─── Tax computation ──────────────────────────────────────────────────────────
+
+export interface IndianGstLineInput {
+  line_total_paise: number;
+  item_gst_rate_bps?: number | null;
+  category_gst_rate_bps?: number | null;
+}
+
+export function resolveEffectiveGstRateBps(
+  line: Pick<IndianGstLineInput, 'item_gst_rate_bps' | 'category_gst_rate_bps'>,
+  defaultGstRateBps: number,
+): number {
+  const raw =
+    line.item_gst_rate_bps !== undefined && line.item_gst_rate_bps !== null
+      ? Number(line.item_gst_rate_bps)
+      : line.category_gst_rate_bps !== undefined && line.category_gst_rate_bps !== null
+        ? Number(line.category_gst_rate_bps)
+        : Number(defaultGstRateBps);
+  if (!Number.isFinite(raw) || raw < 0) return 0;
+  return Math.min(2800, Math.round(raw));
+}
+
+export function computeIndianGstBreakdown(params: {
+  lines: IndianGstLineInput[];
+  discountPaise?: number;
+  config: IndianGstConfigInput;
+}): IndianGstBreakdownResult {
+  const gstRegime = (params.config.gstRegime || 'REGULAR').toUpperCase();
+  const gstMode = (params.config.gstMode || 'EXCLUSIVE').toUpperCase();
+  const defaultRateBps = Number.isFinite(params.config.defaultGstRateBps)
+    ? Math.max(0, Math.min(2800, Math.round(params.config.defaultGstRateBps)))
+    : 500;
+
+  const lineBases = params.lines.map((l) => Math.max(0, Math.round(Number(l.line_total_paise || 0))));
+  const grossSubtotalPaise = lineBases.reduce((sum, v) => sum + v, 0);
+  const effectiveDiscount = Math.min(
+    Math.max(0, Math.round(Number(params.discountPaise || 0))),
+    grossSubtotalPaise,
+  );
+
+  // Allocate cart discount proportionally in integer paise; assign rounding remainder to largest line.
+  const lineDiscounts = lineBases.map(() => 0);
+  if (effectiveDiscount > 0 && grossSubtotalPaise > 0 && lineBases.length > 0) {
+    let allocatedSum = 0;
+    let maxIdx = 0;
+    for (let i = 0; i < lineBases.length; i++) {
+      if (lineBases[i]! > lineBases[maxIdx]!) maxIdx = i;
+      const alloc = Math.floor((effectiveDiscount * lineBases[i]!) / grossSubtotalPaise);
+      lineDiscounts[i] = alloc;
+      allocatedSum += alloc;
+    }
+    lineDiscounts[maxIdx] = (lineDiscounts[maxIdx] ?? 0) + (effectiveDiscount - allocatedSum);
+  }
+
+  // Group net line amounts by resolved GST slab; COMPOSITION / UNREGISTERED legally charge 0 tax.
+  const isTaxExemptRegime = gstRegime === 'COMPOSITION' || gstRegime === 'UNREGISTERED';
+  const slabTotals = new Map<number, number>();
+  for (let i = 0; i < params.lines.length; i++) {
+    const netAmountPaise = Math.max(0, lineBases[i]! - (lineDiscounts[i] ?? 0));
+    const rateBps = isTaxExemptRegime
+      ? 0
+      : resolveEffectiveGstRateBps(params.lines[i]!, defaultRateBps);
+    slabTotals.set(rateBps, (slabTotals.get(rateBps) ?? 0) + netAmountPaise);
+  }
+
+  const slabs: IndianGstSlabBreakdown[] = [];
+  let totalTaxablePaise = 0;
+  let totalCgstPaise = 0;
+  let totalSgstPaise = 0;
+  let totalTaxPaise = 0;
+  let totalGrossPaise = 0;
+
+  const sortedRates = Array.from(slabTotals.keys()).sort((a, b) => a - b);
+  for (const rateBps of sortedRates) {
+    const amountPaise = slabTotals.get(rateBps) ?? 0;
+    let taxablePaise = amountPaise;
+    let taxPaise = 0;
+    let grossPaise = amountPaise;
+
+    if (!isTaxExemptRegime && rateBps > 0 && amountPaise > 0) {
+      if (gstMode === 'INCLUSIVE') {
+        taxablePaise = Math.round((amountPaise * 10000) / (10000 + rateBps));
+        taxPaise = amountPaise - taxablePaise;
+        grossPaise = amountPaise;
+      } else {
+        taxablePaise = amountPaise;
+        taxPaise = Math.round((taxablePaise * rateBps) / 10000);
+        grossPaise = taxablePaise + taxPaise;
+      }
+    }
+
+    const cgstPaise = Math.floor(taxPaise / 2);
+    const sgstPaise = taxPaise - cgstPaise;
+
+    slabs.push({
+      rate_bps: rateBps,
+      taxable_paise: taxablePaise,
+      cgst_paise: cgstPaise,
+      sgst_paise: sgstPaise,
+      tax_paise: taxPaise,
+      gross_paise: grossPaise,
+    });
+
+    totalTaxablePaise += taxablePaise;
+    totalCgstPaise += cgstPaise;
+    totalSgstPaise += sgstPaise;
+    totalTaxPaise += taxPaise;
+    totalGrossPaise += grossPaise;
+  }
+
+  return {
+    gst_regime: gstRegime,
+    gst_mode: gstMode,
+    taxable_paise: totalTaxablePaise,
+    cgst_paise: totalCgstPaise,
+    sgst_paise: totalSgstPaise,
+    tax_paise: totalTaxPaise,
+    gross_after_discount_paise: totalGrossPaise,
+    slabs,
+  };
+}
 
 export function computeTax(subtotalPaise: number, config: TaxConfig): {
   taxLines: TaxLine[];
@@ -366,11 +542,296 @@ export function computeComboUnitPricePaise(opts: {
   };
 }
 
+export interface PaiseAllocationBucketInput<T = unknown> {
+  quantity: number;
+  weight_paise: number;
+  payload: T;
+}
+
+export interface AllocatedPaiseBucket<T = unknown> {
+  quantity: number;
+  unit_price_paise: number;
+  line_total_paise: number;
+  payload: T;
+}
+
+/**
+ * Exact integer-paise proportional allocation across variable-quantity rows using BigInt math.
+ * Invariants guaranteed for all positive integer inputs:
+ *  - unit_price_paise * quantity === line_total_paise (every output row)
+ *  - SUM(line_total_paise) === totalTargetPaise
+ */
+export function allocatePaiseBucketsExact<T>(
+  totalTargetPaise: number,
+  buckets: PaiseAllocationBucketInput<T>[],
+): AllocatedPaiseBucket<T>[] {
+  if (!Number.isInteger(totalTargetPaise) || totalTargetPaise < 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Target paise total must be a non-negative integer.');
+  }
+  if (buckets.length === 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Cannot allocate paise across zero buckets.');
+  }
+
+  const sanitized = buckets.map((b) => {
+    if (!Number.isInteger(b.quantity) || b.quantity <= 0) {
+      throw new PricingValidationError('VALIDATION_ERROR', 'Bucket quantity must be a positive integer.');
+    }
+    const safeWeight = Number.isInteger(b.weight_paise) && b.weight_paise > 0 ? b.weight_paise : 1;
+    return {
+      quantity: b.quantity,
+      weightPaise: BigInt(safeWeight),
+      payload: b.payload,
+    };
+  });
+
+  const totalWeight = sanitized.reduce((acc, b) => acc + b.weightPaise, 0n);
+  const targetBig = BigInt(totalTargetPaise);
+
+  const states = sanitized.map((b, idx) => {
+    const qtyBig = BigInt(b.quantity);
+    const denom = totalWeight * qtyBig;
+    const num = targetBig * b.weightPaise;
+    const unitBase = Number(num / denom);
+    const unitRemScaled = Number(((num % denom) * 1_000_000n) / denom);
+    return {
+      idx,
+      quantity: b.quantity,
+      unitPricePaise: unitBase,
+      unitRemScaled,
+      payload: b.payload,
+    };
+  });
+
+  let distributed = states.reduce((acc, s) => acc + s.unitPricePaise * s.quantity, 0);
+  let remaining = totalTargetPaise - distributed;
+
+  const ranked = [...states].sort((a, b) => b.unitRemScaled - a.unitRemScaled || a.idx - b.idx);
+  const out = states.map((s) => ({
+    quantity: s.quantity,
+    unit_price_paise: s.unitPricePaise,
+    line_total_paise: s.unitPricePaise * s.quantity,
+    payload: s.payload,
+  }));
+
+  // First pass: bump whole buckets whose quantity fits cleanly inside remaining paise
+  for (const candidate of ranked) {
+    if (remaining <= 0) break;
+    if (candidate.quantity <= remaining) {
+      const targetRow = out[candidate.idx]!;
+      targetRow.unit_price_paise += 1;
+      targetRow.line_total_paise = targetRow.unit_price_paise * targetRow.quantity;
+      remaining -= candidate.quantity;
+    }
+  }
+
+  // Second pass (rare case where remaining < every candidate.quantity, e.g. 2x + 2x with rem=1):
+  // split one highest-remainder bucket cleanly so unit_price_paise * quantity === line_total_paise stays exact.
+  if (remaining > 0) {
+    const splitCandidate = ranked.find((c) => c.quantity > remaining);
+    if (splitCandidate) {
+      const row = out[splitCandidate.idx]!;
+      const highQty = remaining;
+      const lowQty = row.quantity - remaining;
+      const baseUnit = row.unit_price_paise;
+      out.splice(
+        splitCandidate.idx,
+        1,
+        {
+          quantity: highQty,
+          unit_price_paise: baseUnit + 1,
+          line_total_paise: (baseUnit + 1) * highQty,
+          payload: row.payload,
+        },
+        {
+          quantity: lowQty,
+          unit_price_paise: baseUnit,
+          line_total_paise: baseUnit * lowQty,
+          payload: row.payload,
+        },
+      );
+      remaining = 0;
+    }
+  }
+
+  distributed = out.reduce((acc, r) => acc + r.line_total_paise, 0);
+  if (distributed !== totalTargetPaise) {
+    throw new PricingValidationError(
+      'VALIDATION_ERROR',
+      `Combo paise allocation invariant mismatch (${distributed} !== ${totalTargetPaise}).`,
+    );
+  }
+
+  return out;
+}
+
+/**
+ * Expands a validated combo order line into individual component order_items specs,
+ * preserving component portion sizes (FULL/HALF), per-component modifiers/notes/table targets,
+ * and exact integer-paise subtotal equality.
+ */
+export function decomposeComboLineIntoOrderItems(opts: {
+  parentComboItemId: string;
+  comboName: string;
+  comboQuantity: number;
+  comboUnitPricePaise: number;
+  comboDiscountBps: number;
+  components: ComboComponentConfigInput[];
+  selections: ComboComponentSelectionInput[];
+  comboTopModifiers?: Array<{ modifier_id: string; name: string; price_paise: number }>;
+  fallbackTargetTableId?: string | null;
+  fallbackNotes?: string | null;
+}): DecomposedComboItemRowSpec[] {
+  const {
+    parentComboItemId,
+    comboName,
+    comboQuantity,
+    comboUnitPricePaise,
+    comboDiscountBps,
+    components,
+    selections,
+    comboTopModifiers = [],
+    fallbackTargetTableId = null,
+    fallbackNotes = null,
+  } = opts;
+
+  if (!Number.isInteger(comboQuantity) || comboQuantity <= 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Combo quantity must be a positive integer.');
+  }
+
+  const selMap = new Map(selections.map((s) => [s.component_item_id, s]));
+  const buckets = new Map<
+    string,
+    {
+      component_item_id: string;
+      comp_name: string;
+      portion: 'FULL' | 'HALF';
+      modifiers: Array<{ modifier_id: string; name: string; price_paise: number }>;
+      notes: string | null;
+      target_table_id: string | null;
+      diner_profile_id: string | null;
+      diner_label: string | null;
+      quantity: number;
+      weight_paise: number;
+    }
+  >();
+
+  for (const comp of components) {
+    const sel = selMap.get(comp.component_item_id);
+    const chosenQty = sel ? sel.quantity : comp.default_quantity;
+    if (chosenQty <= 0) continue;
+
+    const F = comp.full_price_paise;
+    const F_combo = bankersRound((F * (10_000 - comboDiscountBps)) / 10_000);
+    const H = comp.half_price_paise ?? Math.round((F * 0.62) / 1000) * 1000;
+
+    const plates: ComboPlateSelectionInput[] = sel
+      ? sel.plates
+      : Array.from({ length: chosenQty }, () => ({ portion: 'FULL' as const, modifiers: [] }));
+
+    for (let idx = 0; idx < chosenQty; idx++) {
+      const plate = plates[idx]!;
+      const isIncludedUnit = idx < comp.default_quantity;
+      const baseUnitWeight = isIncludedUnit
+        ? plate.portion === 'HALF'
+          ? H
+          : F_combo
+        : plate.portion === 'HALF'
+        ? H
+        : F;
+      const modsWeight = plate.modifiers.reduce((s, m) => s + m.price_paise, 0);
+      const unitWeightPerBox = Math.max(1, baseUnitWeight + modsWeight);
+      const resolvedTableId = plate.target_table_id ?? sel?.target_table_id ?? fallbackTargetTableId ?? null;
+      const sortedMods = [...plate.modifiers].sort((a, b) => a.modifier_id.localeCompare(b.modifier_id));
+      const trimmedPlateNotes = plate.notes?.trim() || null;
+
+      const key = JSON.stringify([
+        comp.component_item_id,
+        plate.portion,
+        sortedMods.map((m) => m.modifier_id),
+        trimmedPlateNotes,
+        resolvedTableId,
+        plate.diner_profile_id ?? null,
+        plate.diner_label ?? null,
+      ]);
+
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.quantity += comboQuantity;
+        existing.weight_paise += unitWeightPerBox * comboQuantity;
+      } else {
+        buckets.set(key, {
+          component_item_id: comp.component_item_id,
+          comp_name: comp.name,
+          portion: plate.portion,
+          modifiers: sortedMods,
+          notes: trimmedPlateNotes,
+          target_table_id: resolvedTableId,
+          diner_profile_id: plate.diner_profile_id ?? null,
+          diner_label: plate.diner_label ?? null,
+          quantity: comboQuantity,
+          weight_paise: unitWeightPerBox * comboQuantity,
+        });
+      }
+    }
+  }
+
+  const bucketList = Array.from(buckets.values());
+  if (bucketList.length === 0) {
+    throw new PricingValidationError('VALIDATION_ERROR', 'Combo must contain at least one selected item.');
+  }
+
+  // Attach any top-level combo modifiers/notes cleanly onto the first component item row
+  if (comboTopModifiers.length > 0 && bucketList[0]) {
+    bucketList[0].modifiers = [...bucketList[0].modifiers, ...comboTopModifiers];
+    bucketList[0].weight_paise +=
+      comboTopModifiers.reduce((s, m) => s + m.price_paise, 0) * comboQuantity;
+  }
+
+  const allocated = allocatePaiseBucketsExact(
+    comboUnitPricePaise * comboQuantity,
+    bucketList.map((b) => ({
+      quantity: b.quantity,
+      weight_paise: b.weight_paise,
+      payload: b,
+    })),
+  );
+
+  return allocated.map((row, idx) => {
+    const b = row.payload;
+    const isHalf = b.portion === 'HALF';
+    const nameSnapshot = isHalf ? `${b.comp_name} (Half)` : b.comp_name;
+    const extraFallbackNote =
+      idx === 0 && fallbackNotes && !fallbackNotes.includes('||') ? fallbackNotes.trim() : '';
+    const composedNote = [b.notes ? b.notes.trim() : '', extraFallbackNote]
+      .filter(Boolean)
+      .join(' · ');
+
+    return {
+      menu_item_id: b.component_item_id,
+      combo_component_item_id: b.component_item_id,
+      parent_combo_item_id: parentComboItemId,
+      combo_name: comboName,
+      name_snapshot: nameSnapshot,
+      portion: b.portion,
+      quantity: row.quantity,
+      unit_price_paise: row.unit_price_paise,
+      line_total_paise: row.line_total_paise,
+      modifiers: b.modifiers,
+      notes: composedNote || null,
+      target_table_id: b.target_table_id,
+      diner_profile_id: b.diner_profile_id,
+      diner_label: b.diner_label,
+    };
+  });
+}
+
 // ─── Main engine ──────────────────────────────────────────────────────────────
 
 export interface ComputeQuoteOptions {
   lines: PriceLineInput[];
   taxConfig: TaxConfig;
+  /** Optional outlet-specific Indian GST configuration from outlets table. */
+  indianGstConfig?: IndianGstConfigInput;
   /** Phase 7 hook: pass NoopDiscount until loyalty/coupons are implemented */
   discountHook?: DiscountHookResult;
   /** Tip in paise; must be ≥ 0 */
@@ -379,7 +840,7 @@ export interface ComputeQuoteOptions {
 }
 
 export function computeQuote(opts: ComputeQuoteOptions): OrderQuote {
-  const { lines, taxConfig, discountHook, tipPaise = 0, currency = 'INR' } = opts;
+  const { lines, taxConfig, indianGstConfig, discountHook, tipPaise = 0, currency = 'INR' } = opts;
 
   // ── 1. Validate caps ────────────────────────────────────────────────────────
   if (lines.length === 0) throw new PricingValidationError('CART_EMPTY', 'Order must have at least one item.');
@@ -416,30 +877,74 @@ export function computeQuote(opts: ComputeQuoteOptions): OrderQuote {
     ...(l.combo_fingerprint_parts ? { combo_fingerprint_parts: l.combo_fingerprint_parts } : {}),
   }));
 
-  // ── 3. Subtotal ─────────────────────────────────────────────────────────────
+  // ── 3. Subtotal & discount ──────────────────────────────────────────────────
   const subtotalPaise = quoteLines.reduce((s, l) => s + l.line_total_paise, 0);
-
-  // ── 4. Tax ──────────────────────────────────────────────────────────────────
-  const { taxLines, totalTaxPaise } = computeTax(subtotalPaise, taxConfig);
-
-  // ── 5. Discount ─────────────────────────────────────────────────────────────
   const discountPaise = discountHook?.discount_paise ?? 0;
   const discountDescription = discountHook?.description ?? null;
 
-  // ── 6. Total ────────────────────────────────────────────────────────────────
-  // In INCLUSIVE mode, tax is already embedded inside subtotalPaise — never double-add totalTaxPaise.
-  const preTipTax = taxConfig.mode === 'INCLUSIVE' ? 0 : totalTaxPaise;
+  // ── 4. Tax (Indian GST engine when configured; legacy TaxConfig fallback) ───
+  let taxLines: TaxLine[];
+  let totalTaxPaise: number;
+  let taxablePaise: number;
+  let cgstPaise: number;
+  let sgstPaise: number;
+  let gstMode: string;
+  let gstRegime: string;
+
+  if (indianGstConfig) {
+    const breakdown = computeIndianGstBreakdown({
+      lines: lines.map((l) => ({
+        line_total_paise: l.unit_price_paise * l.quantity,
+        item_gst_rate_bps: l.item_gst_rate_bps,
+        category_gst_rate_bps: l.category_gst_rate_bps,
+      })),
+      discountPaise,
+      config: indianGstConfig,
+    });
+    totalTaxPaise = breakdown.tax_paise;
+    taxablePaise = breakdown.taxable_paise;
+    cgstPaise = breakdown.cgst_paise;
+    sgstPaise = breakdown.sgst_paise;
+    gstMode = breakdown.gst_mode;
+    gstRegime = breakdown.gst_regime;
+    taxLines = [];
+    for (const slab of breakdown.slabs) {
+      if (slab.rate_bps > 0 && slab.tax_paise > 0) {
+        const cgstBps = Math.floor(slab.rate_bps / 2);
+        const sgstBps = slab.rate_bps - cgstBps;
+        taxLines.push({ label: 'CGST', rate_bps: cgstBps, amount_paise: slab.cgst_paise });
+        taxLines.push({ label: 'SGST', rate_bps: sgstBps, amount_paise: slab.sgst_paise });
+      }
+    }
+  } else {
+    const legacyTax = computeTax(subtotalPaise, taxConfig);
+    taxLines = legacyTax.taxLines;
+    totalTaxPaise = legacyTax.totalTaxPaise;
+    taxablePaise =
+      taxConfig.mode === 'INCLUSIVE' ? Math.max(0, subtotalPaise - totalTaxPaise) : subtotalPaise;
+    cgstPaise = Math.floor(totalTaxPaise / 2);
+    sgstPaise = totalTaxPaise - cgstPaise;
+    gstMode = taxConfig.mode;
+    gstRegime = 'REGULAR';
+  }
+
+  // ── 5. Total ────────────────────────────────────────────────────────────────
+  // In INCLUSIVE or tax-exempt modes, tax is never added on top of subtotalPaise.
+  const preTipTax =
+    gstMode === 'INCLUSIVE' || gstRegime === 'COMPOSITION' || gstRegime === 'UNREGISTERED'
+      ? 0
+      : totalTaxPaise;
   const rawTotal = subtotalPaise + preTipTax - discountPaise + tipPaise;
   if (rawTotal < 0) {
     throw new PricingValidationError('VALIDATION_ERROR', 'Total cannot be negative after discount.');
   }
   const totalPaise = Math.max(0, rawTotal);
 
-  // ── 7. Rounding adjustment (make sum exact) ─────────────────────────────────
+  // ── 6. Rounding adjustment (make sum exact) ─────────────────────────────────
   const computedSum = subtotalPaise + preTipTax - discountPaise + tipPaise;
   const roundingAdjustmentPaise = totalPaise - computedSum; // will be 0 for integer inputs
 
-  // ── 8. Fingerprint ──────────────────────────────────────────────────────────
+  // ── 7. Fingerprint ──────────────────────────────────────────────────────────
   const priceFingerprint = computePriceFingerprint(quoteLines);
 
   return {
@@ -447,6 +952,11 @@ export function computeQuote(opts: ComputeQuoteOptions): OrderQuote {
     subtotal_paise: subtotalPaise,
     tax_lines: taxLines,
     tax_paise: totalTaxPaise,
+    taxable_paise: taxablePaise,
+    cgst_paise: cgstPaise,
+    sgst_paise: sgstPaise,
+    gst_mode: gstMode,
+    gst_regime: gstRegime,
     discount_paise: discountPaise,
     discount_description: discountDescription,
     tip_paise: tipPaise,

@@ -46,52 +46,107 @@ export class PaymentExpiryCleanupService implements OnApplicationBootstrap, OnAp
 
   /**
    * One execution tick: claims & expires orders in AWAITING_PAYMENT older than threshold.
+   * Uses a transaction with FOR UPDATE SKIP LOCKED (+ advisory xact lock when pool.connect is available)
+   * so concurrent API replicas never double-expire orders or duplicate audit events.
    */
   async cleanupExpiredCheckouts(): Promise<number> {
     if (this.isRunning) return 0;
     this.isRunning = true;
     try {
       const pool = getPool();
-
-      // 1. Mark orders as PAYMENT_EXPIRED
-      const { rows: expiredOrders } = await pool.query<{
+      type ExpiredOrderRow = {
         id: string;
         org_id: string;
         reservation_id: string | null;
-      }>(
-        `UPDATE orders
+      };
+
+      const expirySql = `WITH expired_candidates AS (
+           SELECT id
+           FROM orders
+           WHERE status = 'AWAITING_PAYMENT'
+             AND created_at < now() - ($1 || ' minutes')::interval
+           ORDER BY id ASC
+           LIMIT 200
+           FOR UPDATE SKIP LOCKED
+         )
+         UPDATE orders o
          SET status = 'PAYMENT_EXPIRED', updated_at = now()
-         WHERE status = 'AWAITING_PAYMENT'
-           AND created_at < now() - ($1 || ' minutes')::interval
-         RETURNING id, org_id, reservation_id`,
-        [EXPIRY_THRESHOLD_MINUTES],
-      );
+         FROM expired_candidates ec
+         WHERE o.id = ec.id
+         RETURNING o.id, o.org_id, o.reservation_id`;
+
+      let expiredOrders: ExpiredOrderRow[] = [];
+
+      if (typeof (pool as { connect?: unknown }).connect === 'function') {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `SELECT pg_try_advisory_xact_lock(hashtext('dineflow_payment_expiry_cleanup'))`,
+          );
+          const { rows } = await client.query<ExpiredOrderRow>(expirySql, [EXPIRY_THRESHOLD_MINUTES]);
+          expiredOrders = rows;
+
+          const reservationIds = expiredOrders
+            .map((o) => o.reservation_id)
+            .filter((r): r is string => Boolean(r));
+
+          if (reservationIds.length > 0) {
+            await client.query(
+              `UPDATE table_reservations
+               SET status = 'CANCELLED'
+               WHERE id = ANY($1) AND status = 'PENDING_PAYMENT'`,
+              [reservationIds],
+            );
+            await client.query(
+              `UPDATE table_reservation_slots
+               SET status = 'CANCELLED'
+               WHERE reservation_id = ANY($1) AND status = 'PENDING_PAYMENT'`,
+              [reservationIds],
+            );
+          }
+
+          await client.query('COMMIT');
+        } catch (txErr) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } else {
+        // Fallback for unit mocks providing only pool.query
+        const { rows } = await pool.query<ExpiredOrderRow>(expirySql, [EXPIRY_THRESHOLD_MINUTES]);
+        expiredOrders = rows;
+
+        if (expiredOrders.length === 0) {
+          return 0;
+        }
+
+        const reservationIds = expiredOrders
+          .map((o) => o.reservation_id)
+          .filter((r): r is string => Boolean(r));
+
+        if (reservationIds.length > 0) {
+          await pool.query(
+            `UPDATE table_reservations
+             SET status = 'CANCELLED'
+             WHERE id = ANY($1) AND status = 'PENDING_PAYMENT'`,
+            [reservationIds],
+          );
+          await pool.query(
+            `UPDATE table_reservation_slots
+             SET status = 'CANCELLED'
+             WHERE reservation_id = ANY($1) AND status = 'PENDING_PAYMENT'`,
+            [reservationIds],
+          );
+        }
+      }
 
       if (expiredOrders.length === 0) {
         return 0;
       }
 
-      // 2. Release pending reservation locks for any expired orders
-      const reservationIds = expiredOrders
-        .map((o) => o.reservation_id)
-        .filter((r): r is string => Boolean(r));
-
-      if (reservationIds.length > 0) {
-        await pool.query(
-          `UPDATE table_reservations
-           SET status = 'CANCELLED'
-           WHERE id = ANY($1) AND status = 'PENDING_PAYMENT'`,
-          [reservationIds],
-        );
-        await pool.query(
-          `UPDATE table_reservation_slots
-           SET status = 'CANCELLED'
-           WHERE reservation_id = ANY($1) AND status = 'PENDING_PAYMENT'`,
-          [reservationIds],
-        );
-      }
-
-      // 3. Write audit events in tenant context
+      // Write audit events inside tenant context
       for (const ord of expiredOrders) {
         try {
           await withTenantContextRaw(ord.org_id, async (db) => {

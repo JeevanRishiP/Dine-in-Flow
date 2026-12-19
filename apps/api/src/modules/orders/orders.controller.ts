@@ -15,6 +15,9 @@ import {
   CreateReservationDto,
   SnoozeServeLaterDto,
   ReleaseHoldDto,
+  RequestBillDto,
+  RecallItemDto,
+  VoidItemDto,
 } from './orders.dto.js';
 
 import {
@@ -27,7 +30,8 @@ import {
 } from '../../common/decorators/auth.decorators.js';
 import { toCustomerAccessScope } from '../../common/utils/ownership.utils.js';
 import { resolveScopedOutletId } from '../../common/utils/outlet-scope.utils.js';
-import { Permission } from '@dineflow/contracts';
+import { Permission, FeatureKey } from '@dineflow/contracts';
+import { RequireFeature } from '../entitlements/require-feature.decorator.js';
 
 
 /**
@@ -74,6 +78,21 @@ export class ConsoleOrdersController {
     };
   }
 
+  /** Recently bumped items (READY/SERVED within 15 minutes) eligible for Ticket Recall. */
+  @Get('kds/recent-bumped')
+  @Require(Permission.ORDER_READ)
+  async getRecentBumpedKdsItems(
+    @CurrentUser() user: StaffJwtPayload,
+    @Query('outlet_id') outletId?: string,
+  ) {
+    const scopedOutlet = resolveScopedOutletId(user.outletId, outletId);
+    const items = await this.kitchenSchedulerService.getRecentBumpedItems(user.org, scopedOutlet);
+    return {
+      items,
+      serverTimestamp: new Date().toISOString(),
+    };
+  }
+
   /** Compute a server-side price quote (no side-effects). Returns price_fingerprint for PRICE_CHANGED detection. */
   @Post('quote')
   @Require(Permission.ORDER_READ)
@@ -90,7 +109,7 @@ export class ConsoleOrdersController {
 
   /** Staff (waiter) places an order on behalf of the table. */
   @Post()
-  @Require(Permission.ORDER_READ)
+  @Require(Permission.ORDER_UPDATE_STATUS)
   @HttpCode(HttpStatus.CREATED)
   placeOrder(@CurrentUser() user: StaffJwtPayload, @Body() dto: PlaceOrderDto) {
     return this.ordersService.placeOrder(user.org, dto, user.sub, 'STAFF', undefined, user.outletId);
@@ -104,7 +123,7 @@ export class ConsoleOrdersController {
     @Param('id') id: string,
     @Body() dto: UpdateOrderStatusDto,
   ) {
-    return this.ordersService.updateOrderStatus(user.org, id, dto, user.sub, 'STAFF', user.outletId);
+    return this.ordersService.updateOrderStatus(user.org, id, dto, user.sub, 'STAFF', user.outletId, user.role);
   }
 
   /** KDS: Update an individual item's status (PREPARING / READY / SERVED). */
@@ -116,7 +135,33 @@ export class ConsoleOrdersController {
     @Param('itemId') itemId: string,
     @Body() dto: UpdateItemStatusDto,
   ) {
-    return this.ordersService.updateItemStatus(user.org, orderId, itemId, dto, user.sub, user.outletId);
+    return this.ordersService.updateItemStatus(user.org, orderId, itemId, dto, user.sub, user.outletId, user.role);
+  }
+
+  /** KDS: Recall a READY/SERVED item back to PREPARING within 15 minutes of bumping. */
+  @Post(':id/items/:itemId/recall')
+  @Require(Permission.ORDER_UPDATE_STATUS)
+  @HttpCode(HttpStatus.OK)
+  recallOrderItem(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('id') orderId: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: RecallItemDto,
+  ) {
+    return this.ordersService.recallOrderItem(user.org, orderId, itemId, dto, user.sub, user.outletId);
+  }
+
+  /** KDS: Void an item with mandatory reason; recalculates POSTPAID_OPEN or flags PAID refund. */
+  @Post(':id/items/:itemId/void')
+  @Require(Permission.ORDER_UPDATE_STATUS)
+  @HttpCode(HttpStatus.OK)
+  voidOrderItem(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('id') orderId: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: VoidItemDto,
+  ) {
+    return this.ordersService.voidOrderItem(user.org, orderId, itemId, dto, user.sub, user.outletId);
   }
 
   /** Staff (Captain/Manager) releases held items for a paid order or single item */
@@ -154,6 +199,22 @@ export class ConsoleOrdersController {
       dto?.minutes ?? 10,
     );
   }
+
+  /** Staff (Host/Captain/Manager) marks a PRE_BOOK_DINE_IN party as arrived and fires kitchen items immediately */
+  @Post(':id/checkin-fire')
+  @Require(Permission.ORDER_UPDATE_STATUS)
+  @HttpCode(HttpStatus.OK)
+  checkinFireOrder(
+    @CurrentUser() user: StaffJwtPayload,
+    @Param('id') orderId: string,
+  ) {
+    return this.kitchenSchedulerService.checkinFireOrder(
+      user.org,
+      orderId,
+      user.sub,
+      user.outletId,
+    );
+  }
 }
 
 /**
@@ -167,6 +228,17 @@ export class CustomerOrdersController {
     private readonly ordersService: OrdersService,
     private readonly kitchenSchedulerService: KitchenSchedulerService,
   ) {}
+
+  /** Customer pre-checkout live quote refresh (returns authoritative total + price_fingerprint). */
+  @Post('quote')
+  @Require(Permission.GUEST_SESSION)
+  @HttpCode(HttpStatus.OK)
+  quoteCustomerOrder(
+    @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
+    @Body() dto: QuoteOrderDto,
+  ) {
+    return this.ordersService.quoteOrder(user.org, dto, toCustomerAccessScope(user));
+  }
 
   @Post()
   @Require(Permission.GUEST_SESSION)
@@ -245,11 +317,28 @@ export class CustomerOrdersController {
   }
 
   /** Customer signals the kitchen to prepare an on-hold dish now (e.g. Filter Coffee / dessert). */
-  @Patch(':id/items/:itemId/release-hold')
   @Post(':id/items/:itemId/release-hold')
   @Require(Permission.GUEST_SESSION)
   @HttpCode(HttpStatus.OK)
-  releaseItemHold(
+  releaseItemHoldPost(
+    @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
+    @Param('id') orderId: string,
+    @Param('itemId') itemId: string,
+  ) {
+    return this.ordersService.releaseItemHold(
+      user.org,
+      orderId,
+      itemId,
+      user.sub,
+      toCustomerAccessScope(user),
+    );
+  }
+
+  /** PATCH alias so both POST and PATCH register independently in NestJS/Fastify (single method per decorator). */
+  @Patch(':id/items/:itemId/release-hold')
+  @Require(Permission.GUEST_SESSION)
+  @HttpCode(HttpStatus.OK)
+  releaseItemHoldPatch(
     @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
     @Param('id') orderId: string,
     @Param('itemId') itemId: string,
@@ -292,7 +381,12 @@ export class CustomerOrdersController {
     @Param('id') orderId: string,
     @Body() dto?: SnoozeServeLaterDto,
   ) {
-    return this.kitchenSchedulerService.snoozeServeLater(user.org, orderId, dto?.minutes ?? 10);
+    return this.kitchenSchedulerService.snoozeServeLater(
+      user.org,
+      orderId,
+      dto?.minutes ?? 10,
+      toCustomerAccessScope(user),
+    );
   }
 }
 
@@ -300,6 +394,7 @@ export class CustomerOrdersController {
  * Customer Reservations Controller — public availability check
  */
 @Controller('customer/reservations')
+@RequireFeature(FeatureKey.PRE_BOOK_RESERVATIONS)
 export class CustomerReservationsController {
   constructor(private readonly kitchenSchedulerService: KitchenSchedulerService) {}
 
@@ -319,5 +414,30 @@ export class CustomerReservationsController {
   ) {
     const customerId = user && 'sub' in user ? user.sub : null;
     return this.kitchenSchedulerService.createReservation(dto.outlet_id, dto, customerId);
+  }
+}
+
+/**
+ * Customer Table Sessions Controller — postpaid bill requests
+ */
+@Controller('customer/sessions')
+export class CustomerSessionsController {
+  constructor(private readonly ordersService: OrdersService) {}
+
+  @Post(':sessionId/request-bill')
+  @Require(Permission.GUEST_SESSION)
+  @HttpCode(HttpStatus.OK)
+  requestBill(
+    @CurrentUser() user: GuestSessionJwtPayload | CustomerJwtPayload,
+    @Param('sessionId') sessionId: string,
+    @Body() dto?: RequestBillDto,
+  ) {
+    return this.ordersService.requestSessionBill(
+      user.org,
+      sessionId,
+      user.sub,
+      toCustomerAccessScope(user),
+      dto?.notes,
+    );
   }
 }
