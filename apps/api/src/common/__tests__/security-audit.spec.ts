@@ -15,11 +15,24 @@ import { ConsoleStaffController } from '../../modules/auth/staff-management.cont
 import { ConsoleOrgController } from '../../modules/auth/console-org.controller.js';
 import { PublicMenuController } from '../../modules/menu/public-menu.controller.js';
 import { ConsoleMenuController } from '../../modules/menu/console-menu.controller.js';
-import { ConsoleTablesController, PublicSessionsController, PublicTablesController } from '../../modules/tables/tables.controller.js';
+import { KitchenStationsController } from '../../modules/menu/kitchen-stations.controller.js';
+import {
+  ConsoleTablesController,
+  CustomerSessionController,
+  PublicSessionsController,
+  PublicTablesController,
+} from '../../modules/tables/tables.controller.js';
+import {
+  ConsoleServiceCallsController,
+  ConsoleTableServiceCallsController,
+  CustomerServiceCallsController,
+  CustomerTableServiceCallsController,
+} from '../../modules/tables/service-calls.controller.js';
 import {
   ConsoleOrdersController,
   CustomerOrdersController,
   CustomerReservationsController,
+  CustomerSessionsController,
 } from '../../modules/orders/orders.controller.js';
 import {
   ConsolePaymentsController,
@@ -27,7 +40,9 @@ import {
   PublicPaymentsReturnController,
   PublicWebhookController,
 } from '../../modules/payments/payments.controller.js';
+import { PhonePeSandboxController } from '../../modules/payments/phonepe-sandbox.controller.js';
 import { ConsoleReportsController } from '../../modules/payments/reports.controller.js';
+import { ConsoleShiftsController } from '../../modules/payments/shifts.controller.js';
 import { SseController } from '../../modules/realtime/sse.controller.js';
 import { AnalyticsController } from '../../modules/analytics/analytics.controller.js';
 import { ConsoleLoyaltyController, CustomerLoyaltyController } from '../../modules/loyalty/loyalty.controller.js';
@@ -35,6 +50,13 @@ import { CustomerFeedbackController, ConsoleFeedbackController } from '../../mod
 import { ConsoleMessagingController, CustomerConsentController, WhatsAppWebhookController } from '../../modules/messaging/messaging.controller.js';
 import { CustomerAiController, ConsoleAiController } from '../../modules/ai/ai.controller.js';
 import { CustomerPrivacyController, ConsolePrivacyController } from '../../modules/privacy/privacy.controller.js';
+import {
+  ConsoleEntitlementsController,
+  PlatformEntitlementsController,
+  PublicOutletConfigController,
+} from '../../modules/entitlements/entitlements.controller.js';
+import { AlertsController } from '../../modules/alerts/alerts.controller.js';
+import { PrintingController } from '../../modules/printing/printing.controller.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../db/migrations');
@@ -51,17 +73,26 @@ describe('Full Security & Authz Matrix Audit (Phase 11 — ARCH §22, §26, AGEN
     ConsoleOrgController,
     PublicMenuController,
     ConsoleMenuController,
+    KitchenStationsController,
     ConsoleTablesController,
+    CustomerSessionController,
     PublicSessionsController,
     PublicTablesController,
+    CustomerServiceCallsController,
+    CustomerTableServiceCallsController,
+    ConsoleServiceCallsController,
+    ConsoleTableServiceCallsController,
     ConsoleOrdersController,
     CustomerOrdersController,
     CustomerReservationsController,
+    CustomerSessionsController,
     ConsolePaymentsController,
     ConsoleReportsController,
+    ConsoleShiftsController,
     CustomerPaymentsController,
     PublicPaymentsReturnController,
     PublicWebhookController,
+    PhonePeSandboxController,
     SseController,
     AnalyticsController,
     ConsoleLoyaltyController,
@@ -75,6 +106,11 @@ describe('Full Security & Authz Matrix Audit (Phase 11 — ARCH §22, §26, AGEN
     ConsoleAiController,
     CustomerPrivacyController,
     ConsolePrivacyController,
+    ConsoleEntitlementsController,
+    PublicOutletConfigController,
+    PlatformEntitlementsController,
+    AlertsController,
+    PrintingController,
   ];
 
   describe('1. Full Route-Permission Matrix (Default-Deny Rule: AGENTS §2 rule 4)', () => {
@@ -173,7 +209,14 @@ describe('Full Security & Authz Matrix Audit (Phase 11 — ARCH §22, §26, AGEN
 
   describe('3. Append-Only Table Grant Restrictions (AGENTS §2 rule 6)', () => {
     it('verifies that append-only tables (consents, audit_logs, loyalty_ledger, order_events) do not grant UPDATE or DELETE to app role', () => {
-      const appendOnlyTables = ['consents', 'audit_logs', 'loyalty_ledger', 'order_events'];
+      const appendOnlyTables = [
+        'consents',
+        'audit_logs',
+        'loyalty_ledger',
+        'order_events',
+        'payment_tenders',
+        'cash_drawer_movements',
+      ];
       const migrationFiles = fs
         .readdirSync(MIGRATIONS_DIR)
         .filter((f) => f.endsWith('.sql'))
@@ -194,6 +237,17 @@ describe('Full Security & Authz Matrix Audit (Phase 11 — ARCH §22, §26, AGEN
           expect(grantedPrivileges).not.toContain('DELETE');
         }
       }
+
+      // print_jobs allows UPDATE (for QUEUED -> CLAIMED -> PRINTED/FAILED agent ack)
+      // but MUST NEVER grant DELETE to app role.
+      const printJobsGrantRegex = /GRANT\s+([A-Z,\s]+)\s+ON\s+print_jobs\s+TO\s+dineflow_app/gi;
+      let printGrantMatch: RegExpExecArray | null;
+      let sawPrintGrant = false;
+      while ((printGrantMatch = printJobsGrantRegex.exec(combinedSql)) !== null) {
+        sawPrintGrant = true;
+        expect(printGrantMatch[1]!.toUpperCase()).not.toContain('DELETE');
+      }
+      expect(sawPrintGrant).toBe(true);
     });
   });
 });

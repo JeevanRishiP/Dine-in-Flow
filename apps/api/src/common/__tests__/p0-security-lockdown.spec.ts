@@ -144,8 +144,9 @@ describe('P0 Security Lockdown Verification (Slice 1)', () => {
       await expect(service.simulatePaymentByOrder(orderId)).rejects.toMatchObject({ status: 403 });
     });
 
-    it('records CUSTOMER CASH/PAY_AT_COUNTER request as PENDING without confirming order', async () => {
+    it('rejects CUSTOMER CASH/PAY_AT_COUNTER by default and still quarantines as PENDING when flag enabled', async () => {
       const queryMock = vi.fn()
+        .mockResolvedValueOnce({ rows: [] }) // pg_advisory_xact_lock
         .mockResolvedValueOnce({ rows: [] }) // idempotency check
         .mockResolvedValueOnce({
           rows: [{
@@ -166,26 +167,64 @@ describe('P0 Security Lockdown Verification (Slice 1)', () => {
       );
 
       const service = new PaymentsService();
-      const res = await service.createPayment(
-        orgId,
-        { order_id: orderId, method: 'CASH', idempotency_key: 'idem-1' },
-        sessionId,
-        'CUSTOMER',
-        { sessionId },
-      );
+      const controller = new CustomerPaymentsController(service);
 
-      expect(res).toEqual({ id: 'pay-pending-1', status: 'PENDING', method: 'CASH' });
-      const insertSql = queryMock.mock.calls[2]![0] as string;
-      expect(insertSql).toContain("'PENDING'");
-      expect(insertSql).not.toContain("'PAID'");
-      const orderUpdateCall = queryMock.mock.calls.find(
-        (c) => typeof c[0] === 'string' && c[0].includes('UPDATE orders'),
-      );
-      expect(orderUpdateCall).toBeUndefined();
+      // Temporary prepaid-only mode: customer counter/cash requests must be blocked at controller & service.
+      await expect(
+        controller.createPayment(
+          {
+            sub: sessionId,
+            org: orgId,
+            outlet: '00000000-0000-7000-8000-000000000010',
+            table: '00000000-0000-7000-8000-000000000011',
+            sessionId,
+            type: 'guest_session',
+          },
+          { order_id: orderId, method: 'PAY_AT_COUNTER', idempotency_key: 'idem-blocked-1' },
+        ),
+      ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+      await expect(
+        service.createPayment(
+          orgId,
+          { order_id: orderId, method: 'CASH', idempotency_key: 'idem-blocked-2' },
+          sessionId,
+          'CUSTOMER',
+          { sessionId },
+        ),
+      ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+      // Legacy P0 quarantine invariant remains intact if flag is ever enabled in future.
+      process.env['CUSTOMER_PAY_AT_COUNTER_ENABLED'] = 'true';
+      try {
+        const res = await service.createPayment(
+          orgId,
+          { order_id: orderId, method: 'CASH', idempotency_key: 'idem-1' },
+          sessionId,
+          'CUSTOMER',
+          { sessionId },
+        );
+
+        expect(res).toEqual({ id: 'pay-pending-1', status: 'PENDING', method: 'CASH' });
+        const insertSql = String(
+          queryMock.mock.calls.find(
+            (c) => typeof c[0] === 'string' && c[0].includes('INSERT INTO payments'),
+          )?.[0] ?? '',
+        );
+        expect(insertSql).toContain("'PENDING'");
+        expect(insertSql).not.toContain("'PAID'");
+        const orderUpdateCall = queryMock.mock.calls.find(
+          (c) => typeof c[0] === 'string' && c[0].includes('UPDATE orders'),
+        );
+        expect(orderUpdateCall).toBeUndefined();
+      } finally {
+        delete process.env['CUSTOMER_PAY_AT_COUNTER_ENABLED'];
+      }
     });
 
     it('blocks cross-session customer payment creation with 403 FORBIDDEN', async () => {
       const queryMock = vi.fn()
+        .mockResolvedValueOnce({ rows: [] }) // pg_advisory_xact_lock
         .mockResolvedValueOnce({ rows: [] })
         .mockResolvedValueOnce({
           rows: [{
