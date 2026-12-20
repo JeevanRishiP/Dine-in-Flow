@@ -1,18 +1,25 @@
 'use client';
 
 import React from 'react';
+import { FeatureKey } from '@dineflow/contracts';
 import {
   useStaffStore,
   ROLE_CONFIGS,
+  countActiveBellsBadge,
   type StaffDashboardView,
   type StaffTab,
 } from '../../../store/useStaffStore';
 import type { StaffMember } from '../../../app/lib/restaurant-db';
+import { countActiveKdsQueueBadge, extractFoodPassReadyItems } from '../kds/kds-utils';
+
+export { countActiveKdsQueueBadge, countActiveBellsBadge };
 
 export interface StaffSidebarProps {
   currentRole?: StaffMember['role'];
+  currentUserId?: string | null;
   allowedTabs?: StaffTab[];
   allowedViews?: StaffDashboardView[];
+  entitlements?: Partial<Record<FeatureKey, boolean>> | null;
   className?: string;
   style?: React.CSSProperties;
   /**
@@ -34,8 +41,10 @@ interface NavItemDef {
 
 export function StaffSidebar({
   currentRole: propRole,
+  currentUserId: propUserId,
   allowedTabs: propAllowedTabs,
   allowedViews: propAllowedViews,
+  entitlements,
   className,
   style,
   layout = 'bar',
@@ -44,22 +53,21 @@ export function StaffSidebar({
   const activeTab = useStaffStore((s) => s.activeTab);
   const setActiveView = useStaffStore((s) => s.setActiveView);
   const storeRole = useStaffStore((s) => s.currentRole);
+  const storeUser = useStaffStore((s) => s.currentUser);
 
+  const kdsItems = useStaffStore((s) => s.kdsItems);
   const orders = useStaffStore((s) => s.orders);
   const tables = useStaffStore((s) => s.tables);
   const stock = useStaffStore((s) => s.stock);
   const calls = useStaffStore((s) => s.calls);
 
   // Compute live station alerts & queues
-  const pendingOrdersCount = orders.filter(
-    (o) => o.status === 'CONFIRMED' || o.status === 'PENDING_APPROVAL',
-  ).length;
-  const readyOrdersCount = orders.reduce(
-    (sum, o) => sum + o.items.filter((it) => it.status === 'READY').length,
-    0,
-  );
+  const activeKdsQueueCount = countActiveKdsQueueBadge(kdsItems, orders);
+  const readyOrdersCount = extractFoodPassReadyItems(kdsItems, orders).length;
   const stockOffCount = stock.filter((i) => !i.isAvailable).length;
-  const pendingCallsCount = calls.filter((c) => c.status === 'PENDING').length;
+  const effectiveStaffId = propUserId !== undefined ? propUserId : (storeUser?.id ?? null);
+  const pendingCallsCount = countActiveBellsBadge(calls, effectiveStaffId);
+  const hasUnclaimedBell = calls.some((c) => c.status === 'PENDING');
 
   const effectiveRole = propRole || storeRole || 'CAPTAIN';
   const roleConfig = ROLE_CONFIGS[effectiveRole] || ROLE_CONFIGS.CAPTAIN;
@@ -74,9 +82,12 @@ export function StaffSidebar({
     {
       id: 'KDS',
       tabId: 'ORDERS',
-      label: 'Kitchen KDS',
+      label:
+        entitlements && entitlements[FeatureKey.MULTI_STATION_KDS] === false
+          ? 'Kitchen KDS (Single)'
+          : 'Kitchen KDS',
       emoji: '🍳',
-      badge: pendingOrdersCount > 0 ? pendingOrdersCount : null,
+      badge: activeKdsQueueCount > 0 ? activeKdsQueueCount : null,
       pulseBadge: false,
     },
     {
@@ -96,7 +107,7 @@ export function StaffSidebar({
     {
       id: 'STOCK',
       tabId: 'STOCK',
-      label: `86 Stock (${stockOffCount} off)`,
+      label: `Out of Stock (${stockOffCount})`,
       emoji: '📋',
     },
     {
@@ -108,10 +119,10 @@ export function StaffSidebar({
     {
       id: 'CALLS',
       tabId: 'CALLS',
-      label: 'Bells',
+      label: `Bells${pendingCallsCount > 0 ? ` (${pendingCallsCount})` : ''}`,
       emoji: '🔔',
       badge: pendingCallsCount > 0 ? pendingCallsCount : null,
-      pulseBadge: true,
+      pulseBadge: hasUnclaimedBell,
     },
     {
       id: 'CASHIER',

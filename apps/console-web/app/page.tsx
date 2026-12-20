@@ -7,7 +7,7 @@ import {
   loginStaffRemote,
   verifyStaffMfaRemote,
   logoutStaffRemote,
-  isAuthStateExpired,
+  ensureValidConsoleSession,
   type StaffSessionUser,
 } from './lib/auth-client';
 
@@ -30,13 +30,19 @@ export default function CommonLoginPage() {
 
   useEffect(() => {
     const existing = getConsoleAuthState();
-    if (existing && !isAuthStateExpired(existing, 0)) {
-      setActiveSessionUser(existing.user);
-    }
+    if (!existing) return;
+    void ensureValidConsoleSession().then((valid) => {
+      if (valid) {
+        setActiveSessionUser(valid.user);
+      }
+    });
   }, []);
 
   const routeForRole = (role: string) => {
-    if (role.toUpperCase() === 'OWNER') {
+    const upper = role.toUpperCase();
+    if (upper === 'SUPER_ADMIN' || upper === 'PLATFORM_ADMIN') {
+      router.push('/platform');
+    } else if (upper === 'OWNER') {
       router.push('/owner');
     } else {
       router.push('/staff');

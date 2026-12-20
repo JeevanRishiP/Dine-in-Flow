@@ -1,7 +1,8 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { useStaffStore, ROLE_CONFIGS, type StaffDashboardView } from '../../../store/useStaffStore.ts';
-import type { Order, Table, ServiceCall, MenuItem } from '../../../app/lib/restaurant-db.ts';
+import { useStaffStore, ROLE_CONFIGS, countActiveBellsBadge, type StaffDashboardView } from '../../../store/useStaffStore.ts';
+import { countActiveKdsQueueBadge } from '../kds/kds-utils.ts';
+import type { Order, Table, ServiceCall, MenuItem, KdsItemTicket } from '../../../app/lib/restaurant-db.ts';
 
 describe('StaffSidebar - Navigation & Workstation Decomposition (StaffSidebar.test.ts)', () => {
   beforeEach(() => {
@@ -164,6 +165,59 @@ describe('StaffSidebar - Navigation & Workstation Decomposition (StaffSidebar.te
       useStaffStore.getState().setCalls(calls);
       const pendingCalls = useStaffStore.getState().calls.filter((c) => c.status === 'PENDING').length;
       assert.equal(pendingCalls, 2);
+    });
+
+    it('countActiveKdsQueueBadge counts active unserved KDS items (ACTIVE/RELEASED excluding READY/SERVED/CANCELLED/HELD)', () => {
+      const kdsItems: Array<Pick<KdsItemTicket, 'holdStatus' | 'itemStatus'>> = [
+        { holdStatus: 'ACTIVE', itemStatus: 'CONFIRMED' }, // counted
+        { holdStatus: 'RELEASED', itemStatus: 'PREPARING' }, // counted
+        { holdStatus: 'ACTIVE', itemStatus: 'READY' }, // excluded (on pass)
+        { holdStatus: 'ACTIVE', itemStatus: 'SERVED' }, // excluded
+        { holdStatus: 'ACTIVE', itemStatus: 'CANCELLED' }, // excluded
+        { holdStatus: 'SERVE_LATER_HOLD', itemStatus: 'PENDING' }, // excluded (held)
+        { holdStatus: 'SCHEDULED_WAIT', itemStatus: 'PENDING' }, // excluded (held)
+      ];
+
+      assert.equal(countActiveKdsQueueBadge(kdsItems, []), 2);
+
+      // Falls back cleanly to unready order items when kdsItems hasn't loaded yet
+      const fallbackOrders: Array<Pick<Order, 'status' | 'items'>> = [
+        {
+          status: 'PREPARING',
+          items: [
+            { id: '1', orderId: 'o1', itemId: 'm1', name: 'Dish 1', pricePaise: 1000, quantity: 1, status: 'PREPARING' },
+            { id: '2', orderId: 'o1', itemId: 'm2', name: 'Dish 2', pricePaise: 1000, quantity: 1, status: 'READY' },
+          ],
+        },
+      ];
+      assert.equal(countActiveKdsQueueBadge([], fallbackOrders), 1);
+    });
+
+    it('computes Bells badge strictly as Needs Action + My Active Calls excluding peer-claimed calls', () => {
+      const sampleCalls: ServiceCall[] = [
+        { id: 'b1', table: 'T01', timestamp: 100, reason: 'WATER', status: 'PENDING' },
+        {
+          id: 'b2',
+          table: 'T02',
+          timestamp: 200,
+          reason: 'CUTLERY',
+          status: 'ACKNOWLEDGED',
+          acknowledgedByStaffId: 'staff-a',
+          acknowledgedByName: 'Aarav',
+        },
+        {
+          id: 'b3',
+          table: 'T03',
+          timestamp: 300,
+          reason: 'NAPKINS',
+          status: 'ACKNOWLEDGED',
+          acknowledgedByStaffId: 'staff-b',
+          acknowledgedByName: 'Priya',
+        },
+      ];
+      assert.equal(countActiveBellsBadge(sampleCalls, 'staff-a'), 2);
+      assert.equal(countActiveBellsBadge(sampleCalls, 'staff-b'), 2);
+      assert.equal(countActiveBellsBadge(sampleCalls, 'staff-c'), 1);
     });
   });
 

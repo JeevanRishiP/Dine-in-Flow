@@ -13,6 +13,19 @@ export interface Outlet {
   shortName: string;
   address: string;
   timezone: string;
+  billingMode?: 'PAY_UPFRONT' | 'PAY_AT_END';
+  prebookFireMode?: 'AUTO_ON_TIME' | 'ON_GUEST_CHECKIN';
+  tableSharingMode?: 'PRIVATE_PARTY' | 'SHARED_COMMUNAL';
+  kitchenCanMarkServed?: boolean;
+  attentionThresholdMinutes?: number;
+  billAttentionThresholdMinutes?: number;
+  gstRegime?: 'REGULAR' | 'COMPOSITION' | 'UNREGISTERED';
+  gstMode?: 'EXCLUSIVE' | 'INCLUSIVE';
+  defaultGstRateBps?: number;
+  gstin?: string | null;
+  fssaiNumber?: string | null;
+  upiVpa?: string | null;
+  upiMerchantName?: string | null;
   isActive: boolean;
 }
 
@@ -72,8 +85,32 @@ export interface MenuCategory {
   isActive: boolean;
 }
 
+export type TableFloorStateValue =
+  | 'AVAILABLE'
+  | 'OCCUPIED'
+  | 'BILL_REQUESTED'
+  | 'DIRTY'
+  | 'RESERVED';
+
+export interface UpcomingReservationPreview {
+  id: string;
+  customer_name?: string | null;
+  party_size: number;
+  reserved_for: string;
+  duration_minutes: number;
+  status: string;
+}
+
+export interface DiningSectionSummary {
+  id: string;
+  name: string;
+  sortOrder?: number;
+  sort_order?: number;
+}
+
 export interface Table {
   id: string;
+  outletId?: string;
   number: string;
   capacity: number;
   section: string;
@@ -83,6 +120,31 @@ export interface Table {
   y?: number;
   table_number?: string;
   qr_token_version?: number;
+  floorState?: TableFloorStateValue;
+  effectiveFloorState?: TableFloorStateValue;
+  stateChangedAt?: string | null;
+  activeSessionId?: string | null;
+  joinCode?: string | null;
+  join_code?: string | null;
+  mergedIntoTableId?: string | null;
+  mergedIntoTableNumber?: string | null;
+  mergedChildTableIds?: string[];
+  mergedChildTableNumbers?: string[];
+  combinedCapacity?: number;
+  attentionThresholdMinutes?: number;
+  billAttentionThresholdMinutes?: number;
+  upcomingReservation?: UpcomingReservationPreview | null;
+  tableSharingMode?: 'PRIVATE_PARTY' | 'SHARED_COMMUNAL';
+  activeDeviceCount?: number;
+  activeParticipants?: Array<{
+    id: string;
+    dinerKey: string;
+    guestNumber: number;
+    displayLabel: string;
+    status: string;
+    orderCount: number;
+    unpaidTotalPaise: number;
+  }>;
 }
 
 export interface TableSession {
@@ -117,6 +179,51 @@ export interface OrderItem {
   holdStatus?: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED';
   isComboItem?: boolean;
   comboName?: string | null;
+  portion?: 'FULL' | 'HALF';
+  comboGroupId?: string | null;
+  parentComboItemId?: string | null;
+  comboComponentItemId?: string | null;
+  comboSelections?: Array<{
+    component_item_id: string;
+    name?: string;
+    quantity: number;
+    plates?: Array<{ portion?: 'FULL' | 'HALF'; notes?: string | null }>;
+  }> | null;
+  modifiers?: Array<{ modifier_id?: string; name: string; price_paise?: number }>;
+  stationId?: string | null;
+  stationName?: string | null;
+  stationColor?: string | null;
+  firedAt?: string | null;
+  startedAt?: string | null;
+  readyAt?: string | null;
+  servedAt?: string | null;
+  bumpedAt?: string | null;
+  recalledAt?: string | null;
+  voidedAt?: string | null;
+  voidReason?: string | null;
+  isPostFireVoid?: boolean;
+}
+
+export interface KitchenStation {
+  id: string;
+  orgId?: string;
+  outletId?: string;
+  name: string;
+  code: string;
+  colorHex: string;
+  sortOrder: number;
+  isActive: boolean;
+  assignedItemsCount?: number;
+}
+
+export interface KdsTicketModifier {
+  id?: string | null;
+  name: string;
+  groupName?: string | null;
+  pricePaise?: number;
+  isDefault?: boolean;
+  preferenceKey?: string | null;
+  preferenceValue?: string | null;
 }
 
 export interface KdsItemTicket {
@@ -133,19 +240,46 @@ export interface KdsItemTicket {
   scheduledFor: string | null;
   dishName: string;
   quantity: number;
-  modifiers: unknown[];
-  spiceLevel: string | null;
+  modifiers: Array<KdsTicketModifier | string | Record<string, unknown>>;
+  spiceLevel: string | number | null;
   notes: string | null;
   isComboItem: boolean;
   comboName: string | null;
+  portion?: 'FULL' | 'HALF';
+  comboGroupId?: string | null;
+  parentComboItemId?: string | null;
+  comboComponentItemId?: string | null;
+  comboSelections?: Array<{
+    component_item_id: string;
+    name?: string;
+    quantity: number;
+    plates?: Array<{ portion?: 'FULL' | 'HALF'; notes?: string | null }>;
+  }> | null;
+  targetTableId?: string | null;
   courseSequence: number;
   prepTimeMinutes: number;
   targetFireAt: string | null;
   holdStatus: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED';
   itemStatus: string;
   paidAt: string | null;
+  createdAt?: string | null;
+  awaitingGuestCheckin?: boolean;
+  serveTiming?: 'IMMEDIATE' | 'SERVE_LATER' | null;
   claimedByStaffId?: string | null;
   claimedAt?: string | null;
+  stationId?: string | null;
+  stationName?: string | null;
+  stationColor?: string | null;
+  firedAt?: string | null;
+  startedAt?: string | null;
+  readyAt?: string | null;
+  servedAt?: string | null;
+  bumpedAt?: string | null;
+  recalledAt?: string | null;
+  isAddOnOrder?: boolean;
+  voidedAt?: string | null;
+  voidReason?: string | null;
+  isPostFireVoid?: boolean;
 }
 
 export interface TableReservationRecord {
@@ -192,6 +326,8 @@ export interface Order {
   orderType?: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
   scheduledFor?: string | null;
   paidAt?: string | null;
+  awaitingGuestCheckin?: boolean;
+  guestCheckedInAt?: string | null;
   mainCourseServedAt?: string | null;
   serveLaterPromptSentAt?: string | null;
 }
@@ -271,7 +407,23 @@ export interface ServiceCall {
   table: string;
   timestamp: number;
   reason: string;
-  status: 'PENDING' | 'ACKNOWLEDGED' | 'RESOLVED';
+  reasons?: string[];
+  message?: string | null;
+  note?: string | null;
+  section?: string;
+  outletId?: string;
+  tableId?: string;
+  sessionId?: string | null;
+  dinerLabel?: string | null;
+  createdAt?: string;
+  acknowledgedByStaffId?: string | null;
+  acknowledgedByName?: string | null;
+  acknowledgedAt?: string | null;
+  recallCount?: number;
+  recalledAt?: string | null;
+  canRecallAt?: string | null;
+  cancelledAt?: string | null;
+  status: 'PENDING' | 'ACKNOWLEDGED' | 'RESOLVED' | 'CANCELLED';
 }
 
 // -----------------------------------------------------------------------------
@@ -352,17 +504,21 @@ export function saveStoredOutlet(outlet: Outlet): Outlet[] {
   return [outlet];
 }
 
+const STAFF_MEMORY_STORE: StaffMember[] = [];
+
 export function getStoredStaff(): StaffMember[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = localStorage.getItem('dineflow_custom_staff_v2');
-    localStorage.removeItem('dineflow_custom_staff');
+    // Security (S3/S5B): purge any historical staff PII from localStorage; serve session-scoped memory list.
+    window.localStorage.removeItem('dineflow_custom_staff_v2');
+    window.localStorage.removeItem('dineflow_custom_staff');
+    const raw = window.sessionStorage.getItem('dineflow_custom_staff_session');
     if (raw) {
       const custom: StaffMember[] = JSON.parse(raw);
       if (Array.isArray(custom)) return custom;
     }
   } catch {}
-  return [];
+  return STAFF_MEMORY_STORE.slice();
 }
 
 export function saveStoredStaffMember(staff: StaffMember): StaffMember[] {
@@ -373,9 +529,9 @@ export function saveStoredStaffMember(staff: StaffMember): StaffMember[] {
       id: staff.id,
       orgId: staff.orgId,
       name: staff.name,
-      email: staff.email,
+      email: '',
       username: staff.username,
-      phone: staff.phone,
+      phone: '',
       role: staff.role,
       avatar: staff.avatar,
       outletId: staff.outletId,
@@ -383,7 +539,10 @@ export function saveStoredStaffMember(staff: StaffMember): StaffMember[] {
       mfaEnrolled: staff.mfaEnrolled,
     };
     const updated = [sanitized, ...current.filter((s) => s.id !== staff.id)];
-    localStorage.setItem('dineflow_custom_staff_v2', JSON.stringify(updated));
+    STAFF_MEMORY_STORE.splice(0, STAFF_MEMORY_STORE.length, ...updated);
+    window.localStorage.removeItem('dineflow_custom_staff_v2');
+    window.localStorage.removeItem('dineflow_custom_staff');
+    window.sessionStorage.setItem('dineflow_custom_staff_session', JSON.stringify(updated));
     return updated;
   } catch {}
   return [staff];
@@ -394,7 +553,10 @@ export function deleteStoredStaffMember(staffId: string): StaffMember[] {
   try {
     const current = getStoredStaff();
     const updated = current.filter((s) => s.id !== staffId);
-    localStorage.setItem('dineflow_custom_staff_v2', JSON.stringify(updated));
+    STAFF_MEMORY_STORE.splice(0, STAFF_MEMORY_STORE.length, ...updated);
+    window.localStorage.removeItem('dineflow_custom_staff_v2');
+    window.localStorage.removeItem('dineflow_custom_staff');
+    window.sessionStorage.setItem('dineflow_custom_staff_session', JSON.stringify(updated));
     return updated;
   } catch {}
   return [];

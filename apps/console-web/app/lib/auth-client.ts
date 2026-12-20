@@ -32,6 +32,19 @@ export interface ConsoleStaffDirectory {
     id: string;
     name: string;
     address: string | null;
+    billingMode?: 'PAY_UPFRONT' | 'PAY_AT_END';
+    prebookFireMode?: 'AUTO_ON_TIME' | 'ON_GUEST_CHECKIN';
+    tableSharingMode?: 'PRIVATE_PARTY' | 'SHARED_COMMUNAL';
+    kitchenCanMarkServed?: boolean;
+    attentionThresholdMinutes?: number;
+    billAttentionThresholdMinutes?: number;
+    gstRegime?: 'REGULAR' | 'COMPOSITION' | 'UNREGISTERED';
+    gstMode?: 'EXCLUSIVE' | 'INCLUSIVE';
+    defaultGstRateBps?: number;
+    gstin?: string | null;
+    fssaiNumber?: string | null;
+    upiVpa?: string | null;
+    upiMerchantName?: string | null;
     isActive: boolean;
   }>;
   staff: ConsoleStaffRecord[];
@@ -149,6 +162,9 @@ export function setConsoleAuthState(state: ConsoleAuthState): void {
   const storage = safeSessionStorage();
   if (!storage) return;
   storage.setItem(CONSOLE_AUTH_STORAGE_KEY, JSON.stringify(state));
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+    window.dispatchEvent(new Event('dineflow-console-auth-changed'));
+  }
 }
 
 export function clearConsoleAuthState(): void {
@@ -323,12 +339,15 @@ export async function refreshConsoleSession(): Promise<ConsoleAuthState | null> 
         body: JSON.stringify({ refreshToken: current.refreshToken }),
       });
       if (!res.ok) {
-        clearConsoleAuthState();
+        // Only purge session when backend explicitly rejects/revokes the refresh token.
+        // Preserve sessionStorage across 5xx / transient server restarts so open tabs stay logged in.
+        if (res.status === 401 || res.status === 403) {
+          clearConsoleAuthState();
+        }
         return null;
       }
       const data = (await res.json()) as { accessToken?: string; refreshToken?: string };
       if (!data.accessToken) {
-        clearConsoleAuthState();
         return null;
       }
       const next = buildAuthStateFromTokens({
@@ -340,7 +359,6 @@ export async function refreshConsoleSession(): Promise<ConsoleAuthState | null> 
         name: current.user.name,
       });
       if (!next) {
-        clearConsoleAuthState();
         return null;
       }
       setConsoleAuthState(next);
@@ -353,6 +371,68 @@ export async function refreshConsoleSession(): Promise<ConsoleAuthState | null> 
   })();
 
   return refreshInFlight;
+}
+
+/**
+ * Ensures an active tab session stays valid indefinitely while open:
+ * - Returns null only when no session exists in sessionStorage or the refresh token was revoked (401/403).
+ * - Silently rotates expiring/expired access tokens via refreshToken before callers render or redirect.
+ */
+export async function ensureValidConsoleSession(): Promise<ConsoleAuthState | null> {
+  const current = getConsoleAuthState();
+  if (!current) return null;
+  if (!isAuthStateExpired(current, 60)) return current;
+  if (!current.refreshToken) {
+    return isAuthStateExpired(current, 0) ? null : current;
+  }
+  const refreshed = await refreshConsoleSession();
+  if (refreshed) return refreshed;
+  // Preserve session if refresh failed transiently (5xx / offline); return null if cleared on 401/403
+  return getConsoleAuthState();
+}
+
+/**
+ * Keeps the tab's rotating refresh session alive indefinitely while the tab/browser remains open
+ * (proactive refresh before 15m JWT expiry + immediate check on tab focus / visibility resume).
+ */
+export function startConsoleSessionKeepAlive(onSessionInvalid?: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  const checkAndRefresh = async () => {
+    const current = getConsoleAuthState();
+    if (!current || !current.refreshToken) return;
+    if (isAuthStateExpired(current, 180)) {
+      await refreshConsoleSession();
+      if (!getConsoleAuthState()) {
+        onSessionInvalid?.();
+      }
+    }
+  };
+
+  void checkAndRefresh();
+
+  const intervalId = window.setInterval(() => {
+    void checkAndRefresh();
+  }, 60_000);
+
+  const handleResume = () => {
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      void checkAndRefresh();
+    }
+  };
+
+  window.addEventListener('focus', handleResume);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleResume);
+  }
+
+  return () => {
+    window.clearInterval(intervalId);
+    window.removeEventListener('focus', handleResume);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleResume);
+    }
+  };
 }
 
 export async function logoutStaffRemote(): Promise<void> {

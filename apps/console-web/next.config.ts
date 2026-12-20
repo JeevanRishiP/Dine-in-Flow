@@ -19,7 +19,7 @@ const connectSources = [
 
 export default function nextConfig(phase: string): NextConfig {
   return {
-    distDir: phase === PHASE_DEVELOPMENT_SERVER ? '.next-dev' : '.next',
+    distDir: process.env['NEXT_DIST_DIR'] || (phase === PHASE_DEVELOPMENT_SERVER ? '.next-dev' : '.next'),
     poweredByHeader: false,
     async rewrites() {
       return [

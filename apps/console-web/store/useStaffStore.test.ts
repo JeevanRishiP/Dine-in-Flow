@@ -1,9 +1,17 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   useStaffStore,
   toDashboardView,
   toStaffTab,
+  canRoleReadFloorTables,
+  applyServiceCallSocketEvent,
+  formatServiceCallCancelledToast,
+  formatBellRelativeTime,
+  partitionStaffServiceCalls,
+  countActiveBellsBadge,
   ROLE_CONFIGS,
 } from './useStaffStore.ts';
 import type { Order, Table, TableSession, StaffMember } from '../app/lib/restaurant-db.ts';
@@ -565,6 +573,254 @@ describe('useStaffStore - Global State Architecture for Staff Decomposition', ()
       const combinedTotalPaise = tableOrders.reduce((sum, o) => sum + o.totalPaise, 0);
       assert.equal(combinedTotalPaise, 84000);
       assert.deepEqual(tableOrders.map((o) => o.displayId), ['ORD-0001', 'ORD-0002']);
+    });
+
+    it('canRoleReadFloorTables skips floor table polling for KITCHEN and allows floor/billing roles', () => {
+      assert.equal(canRoleReadFloorTables('KITCHEN'), false);
+      assert.equal(canRoleReadFloorTables(null), false);
+      assert.equal(canRoleReadFloorTables(undefined), false);
+      assert.equal(canRoleReadFloorTables('CAPTAIN'), true);
+      assert.equal(canRoleReadFloorTables('WAITER'), true);
+      assert.equal(canRoleReadFloorTables('CASHIER'), true);
+      assert.equal(canRoleReadFloorTables('MANAGER'), true);
+      assert.equal(canRoleReadFloorTables('OWNER'), true);
+    });
+  });
+
+  describe('Real-Time Service Bells (Call Waiter) & Join-Code Removal Invariants', () => {
+    it('immediately updates active calls and Bells badge count on incoming service_call.created WS event, then acknowledges and resolves live', () => {
+      const store = useStaffStore.getState();
+      assert.equal(useStaffStore.getState().calls.length, 0);
+
+      const newBell = store.applyServiceCallEvent({
+        eventType: 'service_call.created',
+        payload: {
+          id: 'call-uuid-1',
+          outletId: 'outlet-1',
+          tableId: 'table-1',
+          tableNumber: 'T01',
+          section: 'Main',
+          reasons: ['Water', 'Cutlery / Plates'],
+          reason: 'Water, Cutlery / Plates',
+          message: 'Please bring warm water',
+          status: 'PENDING',
+          createdAt: '2026-12-06T12:00:00.000Z',
+        },
+      });
+
+      assert.ok(newBell, 'Expected normalized new bell on created event');
+      assert.equal(newBell?.table, 'T01');
+      assert.equal(newBell?.message, 'Please bring warm water');
+      assert.equal(useStaffStore.getState().calls.length, 1);
+      assert.equal(
+        useStaffStore.getState().calls.filter((c) => c.status === 'PENDING').length,
+        1,
+      );
+
+      // Re-delivery / duplicate event is deduplicated cleanly
+      const duplicate = store.applyServiceCallEvent({
+        eventType: 'service_call.created',
+        payload: {
+          id: 'call-uuid-1',
+          tableNumber: 'T01',
+          reason: 'Water, Cutlery / Plates',
+          status: 'PENDING',
+        },
+      });
+      assert.equal(duplicate, null);
+      assert.equal(useStaffStore.getState().calls.length, 1);
+
+      // Acknowledge event updates status and clears pending Bells badge count while keeping call active until resolved
+      store.applyServiceCallEvent({
+        eventType: 'service_call.acknowledged',
+        payload: {
+          id: 'call-uuid-1',
+          tableNumber: 'T01',
+          reason: 'Water, Cutlery / Plates',
+          status: 'ACKNOWLEDGED',
+        },
+      });
+      assert.equal(useStaffStore.getState().calls.length, 1);
+      assert.equal(useStaffStore.getState().calls[0]?.status, 'ACKNOWLEDGED');
+      assert.equal(
+        useStaffStore.getState().calls.filter((c) => c.status === 'PENDING').length,
+        0,
+      );
+
+      // Resolve event clears call completely across consoles
+      store.applyServiceCallEvent({
+        eventType: 'service_call.resolved',
+        payload: { id: 'call-uuid-1' },
+      });
+      assert.equal(useStaffStore.getState().calls.length, 0);
+    });
+
+    it('immediately removes cancelled call from active Bells on service_call.cancelled and table.waiter_call_cancelled events', () => {
+      const store = useStaffStore.getState();
+      store.applyServiceCallEvent({
+        eventType: 'service_call.created',
+        payload: {
+          id: 'call-cancel-1',
+          tableNumber: 'T01',
+          reason: 'Water',
+          status: 'PENDING',
+        },
+      });
+      store.applyServiceCallEvent({
+        eventType: 'service_call.created',
+        payload: {
+          id: 'call-keep-2',
+          tableNumber: 'T05',
+          reason: 'Napkins',
+          status: 'PENDING',
+        },
+      });
+      assert.equal(useStaffStore.getState().calls.length, 2);
+
+      const cancelResult = applyServiceCallSocketEvent(useStaffStore.getState().calls, {
+        eventType: 'service_call.cancelled',
+        payload: {
+          id: 'call-cancel-1',
+          tableNumber: 'T01',
+          reason: 'Water',
+          status: 'CANCELLED',
+        },
+      });
+      assert.equal(cancelResult.handled, true);
+      assert.equal(cancelResult.calls.length, 1);
+      assert.equal(cancelResult.calls[0]?.id, 'call-keep-2');
+      assert.equal(
+        formatServiceCallCancelledToast(cancelResult.cancelledCall),
+        'Table T01 cancelled Water request',
+      );
+
+      // Also supports table.waiter_call_cancelled alias in store
+      store.applyServiceCallEvent({
+        eventType: 'service_call.cancelled',
+        payload: { id: 'call-cancel-1', tableNumber: 'T01', reason: 'Water', status: 'CANCELLED' },
+      });
+      assert.equal(useStaffStore.getState().calls.length, 1);
+
+      store.applyServiceCallEvent({
+        eventType: 'table.waiter_call_cancelled',
+        payload: { id: 'call-keep-2', tableNumber: 'T05', reason: 'Napkins', status: 'CANCELLED' },
+      });
+      assert.equal(useStaffStore.getState().calls.length, 0);
+    });
+
+    it('supports pure applyServiceCallSocketEvent reducer for table.waiter_called alias and formats relative elapsed times dynamically', () => {
+      const res = applyServiceCallSocketEvent([], {
+        eventType: 'table.waiter_called',
+        payload: {
+          id: 'call-uuid-2',
+          table_number: 'T04',
+          reason: 'Clean Table',
+          status: 'PENDING',
+        },
+      });
+      assert.equal(res.handled, true);
+      assert.equal(res.calls.length, 1);
+      assert.equal(res.calls[0]?.table, 'T04');
+
+      const now = Date.UTC(2026, 11, 6, 12, 10, 0);
+      assert.equal(formatBellRelativeTime(now - 10_000, now), 'Just now');
+      assert.equal(formatBellRelativeTime(now - 60_000, now), '1 min ago');
+      assert.equal(formatBellRelativeTime(now - 240_000, now), '4 mins ago');
+      assert.equal(formatBellRelativeTime(now - 3_600_000, now), '1 hr ago');
+    });
+
+    it('removes joinCode badge from FloorMapView & Staff Detail Drawer and wires live Bells in StaffSidebar & staff/page', () => {
+      const consoleRoot = path.resolve(import.meta.dirname, '..');
+      const floorSrc = fs.readFileSync(
+        path.join(consoleRoot, 'components/staff/floor/FloorMapView.tsx'),
+        'utf8',
+      );
+      assert.doesNotMatch(floorSrc, /🔑/);
+      assert.doesNotMatch(floorSrc, /joinCode/);
+
+      const staffSrc = fs.readFileSync(path.join(consoleRoot, 'app/staff/page.tsx'), 'utf8');
+      assert.doesNotMatch(staffSrc, /Guest Join Code/);
+      assert.doesNotMatch(staffSrc, /Alerted 4 mins ago/);
+      assert.match(staffSrc, /data-testid="live-bell-alert-banner"/);
+      assert.match(staffSrc, /\/api\/v1\/console\/service-calls/);
+      assert.match(staffSrc, /service_call\.created/);
+      assert.match(staffSrc, /service_call\.cancelled/);
+
+      const sidebarSrc = fs.readFileSync(
+        path.join(consoleRoot, 'components/staff/shared/StaffSidebar.tsx'),
+        'utf8',
+      );
+      assert.match(sidebarSrc, /`Bells\$\{pendingCallsCount > 0 \? ` \(\$\{pendingCallsCount\}\)` : ''\}`/);
+    });
+
+    it('partitions Needs Action vs My Active Calls vs Handled by Others and updates Bell badge + recall/unclaim events', () => {
+      const calls = [
+        {
+          id: 'c-pending',
+          table: 'T01',
+          timestamp: 1000,
+          reason: 'WATER',
+          reasons: ['WATER'],
+          status: 'PENDING' as const,
+        },
+        {
+          id: 'c-mine',
+          table: 'T02',
+          timestamp: 2000,
+          reason: 'CUTLERY',
+          reasons: ['CUTLERY'],
+          status: 'ACKNOWLEDGED' as const,
+          acknowledgedByStaffId: 'staff-1',
+          acknowledgedByName: 'Aarav',
+        },
+        {
+          id: 'c-other',
+          table: 'T03',
+          timestamp: 3000,
+          reason: 'NAPKINS',
+          reasons: ['NAPKINS'],
+          status: 'ACKNOWLEDGED' as const,
+          acknowledgedByStaffId: 'staff-2',
+          acknowledgedByName: 'Priya',
+        },
+      ];
+
+      const groups = partitionStaffServiceCalls(calls, 'staff-1');
+      assert.deepEqual(groups.needsAction.map((c) => c.id), ['c-pending']);
+      assert.deepEqual(groups.myActiveCalls.map((c) => c.id), ['c-mine']);
+      assert.deepEqual(groups.handledByOthers.map((c) => c.id), ['c-other']);
+      assert.equal(countActiveBellsBadge(calls, 'staff-1'), 2);
+
+      // Recalled event moves acknowledged call back to PENDING Needs Action and increments recallCount
+      const recalled = applyServiceCallSocketEvent(calls, {
+        eventType: 'table.waiter_call_recalled',
+        payload: {
+          id: 'c-other',
+          tableNumber: 'T03',
+          reasons: ['NAPKINS'],
+          reason: 'NAPKINS',
+          status: 'PENDING',
+          acknowledgedByStaffId: null,
+          acknowledgedByName: 'Priya',
+          recallCount: 1,
+        },
+      });
+      assert.ok(recalled.recalledCall);
+      assert.equal(recalled.calls.find((c) => c.id === 'c-other')?.status, 'PENDING');
+      assert.equal(recalled.calls.find((c) => c.id === 'c-other')?.recallCount, 1);
+
+      // Unclaim clears claimer metadata and returns call to PENDING
+      const unclaimed = applyServiceCallSocketEvent(calls, {
+        eventType: 'service_call.unclaimed',
+        payload: {
+          id: 'c-mine',
+          status: 'PENDING',
+          acknowledgedByStaffId: null,
+          acknowledgedByName: null,
+        },
+      });
+      assert.equal(unclaimed.calls.find((c) => c.id === 'c-mine')?.status, 'PENDING');
+      assert.equal(unclaimed.calls.find((c) => c.id === 'c-mine')?.acknowledgedByName, null);
     });
   });
 });
