@@ -105,3 +105,134 @@ export function createSettledPaymentRecord(
     customerName: order.customerName || `Guest Table ${order.tableNumber}`,
   };
 }
+
+export interface OutletGstSummary {
+  isBillOfSupply: boolean;
+  gstRegime: string;
+  gstMode: string;
+  rateBps: number;
+  taxablePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  taxPaise: number;
+  grossPaise: number;
+}
+
+export function calculateOutletGstSummary(
+  amountPaise: number,
+  config: { gstRegime?: string; gstMode?: string; defaultGstRateBps?: number },
+): OutletGstSummary {
+  const gstRegime = (config.gstRegime || 'REGULAR').toUpperCase();
+  const gstMode = (config.gstMode || 'EXCLUSIVE').toUpperCase();
+  const rateBps = Math.max(0, Math.min(2800, Math.round(config.defaultGstRateBps ?? 500)));
+  const isBillOfSupply = gstRegime === 'COMPOSITION' || gstRegime === 'UNREGISTERED';
+  const base = Math.max(0, Math.round(amountPaise));
+
+  if (base === 0 || isBillOfSupply || rateBps === 0) {
+    return {
+      isBillOfSupply,
+      gstRegime,
+      gstMode,
+      rateBps: isBillOfSupply ? 0 : rateBps,
+      taxablePaise: base,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      taxPaise: 0,
+      grossPaise: base,
+    };
+  }
+
+  let taxablePaise = base;
+  let taxPaise = 0;
+  let grossPaise = base;
+
+  if (gstMode === 'INCLUSIVE') {
+    taxablePaise = Math.round((base * 10000) / (10000 + rateBps));
+    taxPaise = base - taxablePaise;
+    grossPaise = base;
+  } else {
+    taxablePaise = base;
+    taxPaise = Math.round((base * rateBps) / 10000);
+    grossPaise = base + taxPaise;
+  }
+
+  const cgstPaise = Math.floor(taxPaise / 2);
+  const sgstPaise = taxPaise - cgstPaise;
+
+  return {
+    isBillOfSupply: false,
+    gstRegime,
+    gstMode,
+    rateBps,
+    taxablePaise,
+    cgstPaise,
+    sgstPaise,
+    taxPaise,
+    grossPaise,
+  };
+}
+
+export function computeEqualSplitAmountsPaise(totalPaise: number, partsCount: number): number[] {
+  const safeTotal = Math.max(0, Math.round(totalPaise));
+  const safeParts = Math.max(1, Math.round(partsCount));
+  const base = Math.floor(safeTotal / safeParts);
+  const rem = safeTotal % safeParts;
+  return Array.from({ length: safeParts }, (_, idx) => base + (idx < rem ? 1 : 0));
+}
+
+export function parseRupeesToPaise(input: string): number {
+  const trimmed = input.trim();
+  if (!trimmed) return 0;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num * 100);
+}
+
+export function computeMultiTenderRemainingPaise(
+  targetPayablePaise: number,
+  tenders: ReadonlyArray<{ amountPaise: number }>,
+): number {
+  const allocated = tenders.reduce((sum, t) => sum + Math.max(0, Math.round(t.amountPaise || 0)), 0);
+  return Math.round(targetPayablePaise) - allocated;
+}
+
+export interface CommunalParticipantBillSummary {
+  participantId: string | null;
+  dinerKey: string;
+  dinerLabel: string;
+  guestNumber: number;
+  status: string;
+  orderIds: string[];
+  subtotalPaise: number;
+  taxPaise: number;
+  totalPaise: number;
+  paidPaise: number;
+  remainingBalancePaise: number;
+}
+
+/**
+ * Groups and sorts per-mobile / per-guest bills for SHARED_COMMUNAL tables,
+ * keeping unpaid guest bills prioritized first while maintaining guest number order.
+ */
+export function groupCommunalParticipantBills<T extends CommunalParticipantBillSummary>(
+  tableSharingMode: string | null | undefined,
+  participantBills: readonly T[] | null | undefined,
+): {
+  isCommunal: boolean;
+  unpaidBills: T[];
+  settledBills: T[];
+  orderedBills: T[];
+} {
+  const isCommunal = tableSharingMode === 'SHARED_COMMUNAL';
+  const sorted = Array.isArray(participantBills)
+    ? [...participantBills].sort((a, b) => a.guestNumber - b.guestNumber)
+    : [];
+  const unpaidBills = sorted.filter((pb) => pb.remainingBalancePaise > 0);
+  const settledBills = sorted.filter((pb) => pb.remainingBalancePaise <= 0);
+  return {
+    isCommunal,
+    unpaidBills,
+    settledBills,
+    orderedBills: [...unpaidBills, ...settledBills],
+  };
+}

@@ -7,6 +7,11 @@ import {
   calculateGstBreakdown,
   calculateCashChangePaise,
   createSettledPaymentRecord,
+  calculateOutletGstSummary,
+  computeEqualSplitAmountsPaise,
+  parseRupeesToPaise,
+  computeMultiTenderRemainingPaise,
+  groupCommunalParticipantBills,
 } from './pos-utils.ts';
 import type { Payment, Order } from '../../../app/lib/restaurant-db.ts';
 
@@ -171,6 +176,93 @@ describe('pos-utils - Cashier & Billing POS Domain Logic', () => {
       assert.equal(payment.amountPaise, 54000);
       assert.equal(payment.netDepositedPaise, 54000);
       assert.equal(payment.customerName, 'Ananya Roy');
+    });
+  });
+
+  describe('Phase 4 Indian GST & Counter POS helpers', () => {
+    it('computes inclusive, exclusive, and composition GST summaries in integer paise', () => {
+      const incl = calculateOutletGstSummary(10500, {
+        gstRegime: 'REGULAR',
+        gstMode: 'INCLUSIVE',
+        defaultGstRateBps: 500,
+      });
+      assert.equal(incl.taxablePaise, 10000);
+      assert.equal(incl.taxPaise, 500);
+      assert.equal(incl.cgstPaise + incl.sgstPaise, 500);
+      assert.equal(incl.grossPaise, 10500);
+
+      const excl = calculateOutletGstSummary(10000, {
+        gstRegime: 'REGULAR',
+        gstMode: 'EXCLUSIVE',
+        defaultGstRateBps: 1800,
+      });
+      assert.equal(excl.taxPaise, 1800);
+      assert.equal(excl.grossPaise, 11800);
+
+      const comp = calculateOutletGstSummary(25000, {
+        gstRegime: 'COMPOSITION',
+        gstMode: 'EXCLUSIVE',
+        defaultGstRateBps: 500,
+      });
+      assert.equal(comp.isBillOfSupply, true);
+      assert.equal(comp.taxPaise, 0);
+      assert.equal(comp.grossPaise, 25000);
+    });
+
+    it('divides unequal split totals cleanly without losing a single paise', () => {
+      const parts = computeEqualSplitAmountsPaise(100000, 3);
+      assert.deepEqual(parts, [33334, 33333, 33333]);
+      assert.equal(parts.reduce((s, v) => s + v, 0), 100000);
+    });
+
+    it('parses rupee inputs and tracks multi-tender remaining balance accurately', () => {
+      const cash = parseRupeesToPaise('125.50');
+      const upi = parseRupeesToPaise('74.50');
+      assert.equal(cash, 12550);
+      assert.equal(upi, 7450);
+      assert.equal(computeMultiTenderRemainingPaise(20000, [{ amountPaise: cash }, { amountPaise: upi }]), 0);
+    });
+
+    it('groups communal participantBills keeping unpaid mobile bills distinct and ordered in SHARED_COMMUNAL mode', () => {
+      const communal = groupCommunalParticipantBills('SHARED_COMMUNAL', [
+        {
+          participantId: 'tsp-2',
+          dinerKey: 'temp:b',
+          dinerLabel: 'Guest 2',
+          guestNumber: 2,
+          status: 'ACTIVE',
+          orderIds: ['ord-2'],
+          subtotalPaise: 10000,
+          taxPaise: 500,
+          totalPaise: 10500,
+          paidPaise: 0,
+          remainingBalancePaise: 10500,
+        },
+        {
+          participantId: 'tsp-1',
+          dinerKey: 'temp:a',
+          dinerLabel: 'Guest 1',
+          guestNumber: 1,
+          status: 'CLEARED',
+          orderIds: ['ord-1'],
+          subtotalPaise: 20000,
+          taxPaise: 1000,
+          totalPaise: 21000,
+          paidPaise: 21000,
+          remainingBalancePaise: 0,
+        },
+      ]);
+
+      assert.equal(communal.isCommunal, true);
+      assert.equal(communal.unpaidBills.length, 1);
+      assert.equal(communal.settledBills.length, 1);
+      assert.equal(communal.orderedBills[0]?.dinerLabel, 'Guest 2');
+      assert.equal(communal.orderedBills[0]?.remainingBalancePaise, 10500);
+      assert.equal(communal.orderedBills[1]?.dinerLabel, 'Guest 1');
+      assert.equal(communal.orderedBills[1]?.remainingBalancePaise, 0);
+
+      const privateParty = groupCommunalParticipantBills('PRIVATE_PARTY', communal.orderedBills);
+      assert.equal(privateParty.isCommunal, false);
     });
   });
 });

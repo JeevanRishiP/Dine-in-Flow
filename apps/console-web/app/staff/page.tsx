@@ -17,9 +17,11 @@ import {
   type Order,
   type OrderItem,
   type Table,
+  type TableFloorStateValue,
   type TableSession,
   type MenuItem,
   type ServiceCall,
+  type KitchenStation,
 } from '../lib/restaurant-db';
 import {
   getConsoleAuthState,
@@ -27,12 +29,26 @@ import {
   verifyStaffMfaRemote,
   logoutStaffRemote,
   consoleAuthFetch,
-  isAuthStateExpired,
+  ensureValidConsoleSession,
+  startConsoleSessionKeepAlive,
 } from '../lib/auth-client';
+import { FeatureKey, PrinterPaperWidth } from '@dineflow/contracts';
+import { scheduleUndoableAction } from '../lib/undo-queue';
+import { useEntitlements } from '../lib/entitlements';
+import { ThermalPrintModal } from '../../components/staff/pos/ThermalPrintModal';
+import type { PrintJobUi } from '../../components/staff/pos/print-utils';
 import MenuCatalogManager from '../components/MenuCatalogManager';
 import {
   useStaffStore,
   ROLE_CONFIGS,
+  canRoleReadFloorTables,
+  applyServiceCallSocketEvent,
+  normalizeServiceCallPayload,
+  formatServiceCallCancelledToast,
+  formatBellRelativeTime,
+  formatServiceCallReasonLabel,
+  partitionStaffServiceCalls,
+  countActiveBellsBadge,
   type StaffTab,
   type StaffDashboardView,
   type RoleWorkstationConfig,
@@ -42,14 +58,26 @@ import { KdsKanbanBoard } from '../../components/staff/kds/KdsKanbanBoard';
 import { ServeLaterPromptBanner } from '../../components/staff/kds/ServeLaterPromptBanner';
 import { FloorMapView } from '../../components/staff/floor/FloorMapView';
 import { CashierPosView } from '../../components/staff/pos/CashierPosView';
+import {
+  playNewOrderChime,
+  playAddOnChime,
+  playDishReadyPassChime,
+  playServiceBellChime,
+  getKdsAudioPrefs,
+  setKdsAudioPrefs,
+} from '../../components/staff/kds/kds-audio';
+import {
+  extractFoodPassReadyItems,
+  groupFoodPassReadyItems,
+  classifyKdsItemCustomizations,
+} from '../../components/staff/kds/kds-utils';
 
 export default function StaffWebApp() {
   const router = useRouter();
+  const [hasMounted, setHasMounted] = useState(false);
 
-  // Outlet Selection State (Stored & dynamically created by Owner)
-  const [outletsList, setOutletsList] = useState<Outlet[]>(() =>
-    typeof window !== 'undefined' ? getStoredOutlets() : []
-  );
+  // Outlet Selection State (hydrated after mount to prevent SSR/CSR mismatch)
+  const [outletsList, setOutletsList] = useState<Outlet[]>([]);
   // Outlet Selection State (Zustand: useStaffStore)
   const selectedOutletId = useStaffStore((s) => s.selectedOutletId);
   const setSelectedOutletId = useStaffStore((s) => s.setSelectedOutletId);
@@ -64,36 +92,44 @@ export default function StaffWebApp() {
   };
   const currentOutlet = outletsList.find((o) => o.id === selectedOutletId) ?? outletsList[0] ?? fallbackOutlet;
 
-  // Staff User State (Stored & dynamically assigned by Owner)
-  const [staffList, setStaffList] = useState<StaffMember[]>(() =>
-    typeof window !== 'undefined' ? getStoredStaff() : []
-  );
+  // Staff User State (hydrated after mount)
+  const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const branchData = getBranchData(selectedOutletId);
 
-  const [currentUser, setCurrentUser] = useState<StaffMember | null>(() => {
-    if (typeof window !== 'undefined') {
-      const state = getConsoleAuthState();
-      if (state && !isAuthStateExpired(state, 0)) {
-        return getLoggedInUser();
-      }
-    }
-    return null;
-  });
+  const [currentUser, setCurrentUser] = useState<StaffMember | null>(null);
+  const [isOwnerMode, setIsOwnerMode] = useState<boolean>(false);
+  const {
+    entitlements: staffEntitlements,
+    hasFeature: staffHasFeature,
+  } = useEntitlements(Boolean(currentUser));
+  const [diningSections, setDiningSections] = useState<
+    Array<{ id: string; name: string; sortOrder: number }>
+  >([]);
+  const [kitchenStations, setKitchenStations] = useState<KitchenStation[]>([]);
+  const [recentBumpedCount, setRecentBumpedCount] = useState<number>(0);
 
-  const [isOwnerMode, setIsOwnerMode] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      return getConsoleAuthState()?.user.role === 'OWNER';
-    }
-    return false;
-  });
+  // KDS KOT Thermal Print Bridge modal state (Phase 6)
+  const [kotPrintOpen, setKotPrintOpen] = useState(false);
+  const [kotPrintLoading, setKotPrintLoading] = useState(false);
+  const [kotPrintError, setKotPrintError] = useState<string | null>(null);
+  const [kotPrintJob, setKotPrintJob] = useState<PrintJobUi | null>(null);
+  const [kotPrintTarget, setKotPrintTarget] = useState<{
+    orderId: string;
+    itemId?: string;
+    stationId?: string | null;
+  } | null>(null);
 
   const [ownerViewRole, setOwnerViewRole] = useState<StaffMember['role'] | null>(null);
 
-  // Authentication Guard: Ensure a valid server-issued JWT session exists (never accept ?role= bypass)
+  // Authentication Guard: Keep open tab authenticated indefinitely via rotating refresh tokens;
+  // sessionStorage automatically clears when the browser tab/window closes.
   useEffect(() => {
+    setOutletsList(getStoredOutlets());
+    setStaffList(getStoredStaff());
     const state = getConsoleAuthState();
     const user = getLoggedInUser();
     if (!state || !user) {
+      setHasMounted(true);
       router.push('/');
       return;
     }
@@ -103,6 +139,97 @@ export default function StaffWebApp() {
     if (user.outletId) {
       setSelectedOutletId(user.outletId);
     }
+
+    const stopKeepAlive = startConsoleSessionKeepAlive(() => {
+      router.push('/');
+    });
+
+    void (async () => {
+      try {
+        const validSession = await ensureValidConsoleSession();
+        if (!validSession) {
+          router.push('/');
+          return;
+        }
+        const res = await consoleAuthFetch('/api/v1/console/outlets');
+        if (!res.ok) return;
+        const rows = (await res.json()) as Array<{
+          id: string;
+          org_id: string;
+          name: string;
+          address?: string | null;
+          timezone?: string | null;
+          billing_mode?: 'PAY_UPFRONT' | 'PAY_AT_END' | null;
+          prebook_fire_mode?: 'AUTO_ON_TIME' | 'ON_GUEST_CHECKIN' | null;
+          prebookFireMode?: 'AUTO_ON_TIME' | 'ON_GUEST_CHECKIN' | null;
+          table_sharing_mode?: 'PRIVATE_PARTY' | 'SHARED_COMMUNAL' | null;
+          tableSharingMode?: 'PRIVATE_PARTY' | 'SHARED_COMMUNAL' | null;
+          kitchen_can_mark_served?: boolean | null;
+          kitchenCanMarkServed?: boolean | null;
+          attention_threshold_minutes?: number | null;
+          bill_attention_threshold_minutes?: number | null;
+          gst_regime?: 'REGULAR' | 'COMPOSITION' | 'UNREGISTERED' | null;
+          gst_mode?: 'EXCLUSIVE' | 'INCLUSIVE' | null;
+          default_gst_rate_bps?: number | null;
+          gstin?: string | null;
+          fssai_number?: string | null;
+          upi_vpa?: string | null;
+          upi_merchant_name?: string | null;
+          is_active?: boolean;
+        }>;
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        const hydrated: Outlet[] = rows.map((o) => ({
+          id: o.id,
+          orgId: o.org_id,
+          name: o.name,
+          shortName: o.name,
+          address: o.address || '',
+          timezone: o.timezone || 'Asia/Kolkata',
+          billingMode: o.billing_mode === 'PAY_AT_END' ? 'PAY_AT_END' : 'PAY_UPFRONT',
+          prebookFireMode:
+            (o as { prebook_fire_mode?: string; prebookFireMode?: string }).prebook_fire_mode === 'ON_GUEST_CHECKIN' ||
+            (o as { prebookFireMode?: string }).prebookFireMode === 'ON_GUEST_CHECKIN'
+              ? 'ON_GUEST_CHECKIN'
+              : 'AUTO_ON_TIME',
+          tableSharingMode:
+            o.tableSharingMode === 'SHARED_COMMUNAL' ||
+            o.table_sharing_mode === 'SHARED_COMMUNAL'
+              ? 'SHARED_COMMUNAL'
+              : 'PRIVATE_PARTY',
+          kitchenCanMarkServed: Boolean(
+            o.kitchenCanMarkServed ?? o.kitchen_can_mark_served,
+          ),
+          attentionThresholdMinutes:
+            typeof o.attention_threshold_minutes === 'number'
+              ? o.attention_threshold_minutes
+              : undefined,
+          billAttentionThresholdMinutes:
+            typeof o.bill_attention_threshold_minutes === 'number'
+              ? o.bill_attention_threshold_minutes
+              : undefined,
+          gstRegime: o.gst_regime || 'REGULAR',
+          gstMode: o.gst_mode || 'EXCLUSIVE',
+          defaultGstRateBps:
+            typeof o.default_gst_rate_bps === 'number' ? o.default_gst_rate_bps : 500,
+          gstin: o.gstin ?? null,
+          fssaiNumber: o.fssai_number ?? null,
+          upiVpa: o.upi_vpa ?? null,
+          upiMerchantName: o.upi_merchant_name ?? null,
+          isActive: o.is_active !== false,
+        }));
+        setOutletsList(hydrated);
+        const currentSel = useStaffStore.getState().selectedOutletId;
+        if (hydrated[0] && (!currentSel || !hydrated.some((o) => o.id === currentSel))) {
+          setSelectedOutletId(hydrated[0].id);
+        }
+      } catch {
+        // Ignore transient network errors during initial outlet hydration
+      }
+    })();
+    setHasMounted(true);
+    return () => {
+      stopKeepAlive();
+    };
   }, [router, setSelectedOutletId]);
 
   const [isLocked, setIsLocked] = useState(false);
@@ -118,6 +245,9 @@ export default function StaffWebApp() {
   const currentRole =
     isOwnerMode && ownerViewRole ? ownerViewRole : currentUser?.role || 'CAPTAIN';
   const roleConfig = ROLE_CONFIGS[currentRole] || ROLE_CONFIGS.CAPTAIN;
+  const currentRoleRef = useRef(currentRole);
+  currentRoleRef.current = currentRole;
+  const announcedReadyAtMapRef = useRef<Map<string, number>>(new Map());
 
   // Sync stored outlets and staff when updated by Owner
   useEffect(() => {
@@ -145,6 +275,7 @@ export default function StaffWebApp() {
 
   const orders = useStaffStore((s) => s.orders);
   const setOrders = useStaffStore((s) => s.setOrders);
+  const kdsItems = useStaffStore((s) => s.kdsItems);
   const setKdsItems = useStaffStore((s) => s.setKdsItems);
   const setLastKdsSyncedAt = useStaffStore((s) => s.setLastKdsSyncedAt);
   const tables = useStaffStore((s) => s.tables);
@@ -184,19 +315,101 @@ export default function StaffWebApp() {
   }, [currentRole, currentUser?.id, activeTab, setActiveTab]);
 
   const [cleaningTableLoading, setCleaningTableLoading] = useState(false);
+  const [latestBellAlert, setLatestBellAlert] = useState<ServiceCall | null>(null);
+  const [showOthersCalls, setShowOthersCalls] = useState(true);
+
+  const fetchLiveServiceCalls = async () => {
+    const authRole = getConsoleAuthState()?.user?.role || currentRole;
+    if (!canRoleReadFloorTables(authRole)) {
+      return;
+    }
+    try {
+      const targetOutletId = selectedOutletId || currentOutlet?.id || '';
+      const querySuffix = targetOutletId
+        ? `?outlet_id=${encodeURIComponent(targetOutletId)}`
+        : '';
+      const res = await consoleAuthFetch(`/api/v1/console/service-calls${querySuffix}`);
+      if (!res.ok) return;
+      const raw = await res.json().catch(() => []);
+      const list = Array.isArray(raw) ? raw : [];
+      const normalized = list
+        .map(normalizeServiceCallPayload)
+        .filter((c): c is ServiceCall => c !== null && c.status !== 'RESOLVED' && c.status !== 'CANCELLED');
+      setCalls(normalized);
+    } catch {
+      // Ignore transient poll errors; WebSocket reconnect will resync.
+    }
+  };
 
   const fetchLiveFloor = async () => {
+    const authRole = getConsoleAuthState()?.user?.role || currentRole;
+    if (!canRoleReadFloorTables(authRole)) {
+      return;
+    }
     try {
-      const res = await consoleAuthFetch(
-        `/api/v1/console/tables/floor?outlet_id=${encodeURIComponent(selectedOutletId)}`,
-      );
-      if (!res.ok) return;
-      const data = await res.json();
+      const targetOutletId = selectedOutletId || currentOutlet?.id || '';
+      const querySuffix = targetOutletId
+        ? `?outlet_id=${encodeURIComponent(targetOutletId)}`
+        : '';
+      const [floorRes, sectionsRes] = await Promise.all([
+        consoleAuthFetch(`/api/v1/console/tables/floor${querySuffix}`),
+        consoleAuthFetch(`/api/v1/console/tables/sections${querySuffix}`),
+      ]);
+
+      if (sectionsRes.ok) {
+        const secData = await sectionsRes.json();
+        if (Array.isArray(secData)) {
+          setDiningSections(
+            secData.map((s: any) => ({
+              id: s.id,
+              name: s.name,
+              sortOrder: Number(s.sort_order ?? 0),
+            })),
+          );
+        }
+      }
+
+      if (!floorRes.ok) {
+        if (floorRes.status === 401 || floorRes.status === 403) {
+          return;
+        }
+        console.warn(`Failed to load /console/tables/floor: HTTP ${floorRes.status}`);
+        const basicRes = await consoleAuthFetch(`/api/v1/console/tables${querySuffix}`);
+        if (!basicRes.ok) return;
+        const basicRows = await basicRes.json();
+        if (!Array.isArray(basicRows)) return;
+        const fallbackTables: Table[] = basicRows
+          .filter((t: any) => t.is_active !== false)
+          .map((t: any, idx: number) => ({
+            id: t.id,
+            outletId: t.outlet_id || targetOutletId,
+            number: t.table_number,
+            section: t.section || '',
+            capacity: Number(t.capacity || 4),
+            combinedCapacity: Number(t.capacity || 4),
+            qrTokenVersion: Number(t.qr_token_version || 1),
+            floorState: t.floor_state || 'AVAILABLE',
+            effectiveFloorState: t.floor_state || 'AVAILABLE',
+            stateChangedAt: t.state_changed_at ?? null,
+            activeSessionId: t.active_session_id ?? null,
+            mergedIntoTableId: t.merged_into_table_id ?? null,
+            mergedIntoTableNumber: null,
+            mergedChildTableIds: [],
+            mergedChildTableNumbers: [],
+            upcomingReservation: null,
+            isActive: true,
+            x: idx % 4,
+            y: Math.floor(idx / 4),
+          }));
+        setTables(fallbackTables);
+        return;
+      }
+      const data = await floorRes.json();
       if (!Array.isArray(data)) return;
       if (data.length === 0) {
         setTables([]);
         setSessions([]);
-        setNeedsCleaningTableIds(new Set());
+        setNeedsCleaningTableIds([]);
         return;
       }
 
@@ -204,9 +417,40 @@ export default function StaffWebApp() {
         id: t.id,
         outletId: t.outlet_id || selectedOutletId,
         number: t.table_number,
-        section: (t.section || 'Main Dining Hall') as Table['section'],
+        section: t.section || '',
         capacity: Number(t.capacity || 4),
+        combinedCapacity: Number(t.combined_capacity || t.capacity || 4),
         qrTokenVersion: Number(t.qr_token_version || 1),
+        floorState: t.floor_state || 'AVAILABLE',
+        effectiveFloorState: t.effective_floor_state || t.floor_state || 'AVAILABLE',
+        stateChangedAt: t.state_changed_at ?? null,
+        activeSessionId: t.active_session_id ?? null,
+        joinCode: t.joinCode ?? t.join_code ?? null,
+        mergedIntoTableId: t.merged_into_table_id ?? null,
+        mergedIntoTableNumber: t.merged_into_table_number ?? null,
+        mergedChildTableIds: Array.isArray(t.merged_child_table_ids)
+          ? t.merged_child_table_ids
+          : [],
+        mergedChildTableNumbers: Array.isArray(t.merged_child_table_numbers)
+          ? t.merged_child_table_numbers
+          : [],
+        attentionThresholdMinutes:
+          typeof t.attention_threshold_minutes === 'number'
+            ? t.attention_threshold_minutes
+            : undefined,
+        billAttentionThresholdMinutes:
+          typeof t.bill_attention_threshold_minutes === 'number'
+            ? t.bill_attention_threshold_minutes
+            : undefined,
+        upcomingReservation: t.upcoming_reservation ?? null,
+        tableSharingMode: t.table_sharing_mode === 'SHARED_COMMUNAL' ? 'SHARED_COMMUNAL' : 'PRIVATE_PARTY',
+        activeDeviceCount:
+          typeof t.active_device_count === 'number'
+            ? t.active_device_count
+            : Array.isArray(t.active_participants)
+              ? t.active_participants.length
+              : 0,
+        activeParticipants: Array.isArray(t.active_participants) ? t.active_participants : [],
         isActive: true,
         x: idx % 4,
         y: Math.floor(idx / 4),
@@ -214,13 +458,13 @@ export default function StaffWebApp() {
       const cleaningSet = new Set<string>();
       const liveSessions: TableSession[] = data
         .filter((t: any) => {
-          if (t.needs_cleaning) {
+          if (t.floor_state === 'DIRTY' || t.needs_cleaning) {
             cleaningSet.add(t.id);
           }
           return Number(t.open_sessions_count || 0) > 0;
         })
         .map((t: any) => ({
-          id: `live-sess-${t.id}`,
+          id: t.active_session_id || `live-sess-${t.id}`,
           tableId: t.id,
           tableNumber: t.table_number,
           status: 'OPEN' as const,
@@ -233,22 +477,173 @@ export default function StaffWebApp() {
       setTables(liveTables);
       setSessions(liveSessions);
       setNeedsCleaningTableIds(cleaningSet);
+      setSelectedTable((prev) => (prev ? liveTables.find((t) => t.id === prev.id) ?? null : null));
     } catch {
       // Keep previous floor state on transient network errors
     }
   };
 
-  const handleMarkTableCleaned = async (table: Table) => {
-    if (cleaningTableLoading) return;
+  const handleUpdateTableFloorState = async (
+    table: Table,
+    nextState: 'OCCUPIED' | 'BILL_REQUESTED' | 'DIRTY' | 'AVAILABLE',
+    reason?: string,
+  ) => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/tables/${encodeURIComponent(table.id)}/floor-state`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ floor_state: nextState, ...(reason ? { reason } : {}) }),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showStaffToast(`⚠️ ${err?.detail || err?.message || 'Failed to update table state.'}`);
+        return;
+      }
+      showStaffToast(`✓ Table ${table.number} marked ${nextState}.`);
+      await Promise.all([fetchLiveFloor(), fetchLiveOrders()]);
+    } catch {
+      showStaffToast('Network error updating table state.');
+    }
+  };
+
+  const handleTransferTable = async (
+    sourceTableId: string,
+    targetTableId: string,
+    reason?: string,
+  ) => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/tables/${encodeURIComponent(sourceTableId)}/transfer`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetTableId, ...(reason ? { reason } : {}) }),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showStaffToast(`⚠️ ${err?.detail || err?.message || 'Failed to transfer table.'}`);
+        return false;
+      }
+      const data = await res.json();
+      showStaffToast(
+        `⇄ Transferred ${data.fromTableNumber} → ${data.toTableNumber} (${data.movedOrderCount ?? 0} order(s) moved).`,
+      );
+      setSelectedTable(null);
+      await Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
+      return true;
+    } catch {
+      showStaffToast('Network error transferring table.');
+      return false;
+    }
+  };
+
+  const handleMergeTables = async (
+    primaryTableId: string,
+    secondaryTableIds: string[],
+    reason?: string,
+  ) => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/tables/${encodeURIComponent(primaryTableId)}/merge`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ secondaryTableIds, ...(reason ? { reason } : {}) }),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showStaffToast(`⚠️ ${err?.detail || err?.message || 'Failed to merge tables.'}`);
+        return false;
+      }
+      const data = await res.json();
+      showStaffToast(
+        `🔗 Merged ${data.secondaryTableNumbers?.join(', ')} into ${data.primaryTableNumber} (${data.combinedCapacity} seats).`,
+      );
+      await Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
+      return true;
+    } catch {
+      showStaffToast('Network error merging tables.');
+      return false;
+    }
+  };
+
+  const handleUnmergeTables = async (primaryTableId: string, secondaryTableIds?: string[]) => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/tables/${encodeURIComponent(primaryTableId)}/unmerge`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(secondaryTableIds ? { secondaryTableIds } : {}),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showStaffToast(`⚠️ ${err?.detail || err?.message || 'Failed to unmerge tables.'}`);
+        return false;
+      }
+      const data = await res.json();
+      showStaffToast(`Unmerged ${data.unmergedTableNumbers?.join(', ') || 'tables'} cleanly.`);
+      await Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
+      return true;
+    } catch {
+      showStaffToast('Network error unmerging tables.');
+      return false;
+    }
+  };
+
+  const executeCleanTableRequest = async (
+    table: Table,
+    forceOptions?: { forceWriteOff: true; writeOffReason: string },
+  ): Promise<boolean> => {
     setCleaningTableLoading(true);
     try {
       const res = await consoleAuthFetch(`/api/v1/console/tables/${encodeURIComponent(table.id)}/clean`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(forceOptions ? forceOptions : {}),
       });
       if (!res.ok) {
-        showStaffToast('Unable to mark table cleaned. Verify captain/waiter permission.');
-        return;
+        const errData = await res.json().catch(() => null) as {
+          code?: string;
+          message?: string;
+          detail?: string;
+          unpaidOrderCount?: number;
+          unpaidTotalPaise?: number;
+        } | null;
+
+        if (res.status === 409 && errData?.code === 'UNPAID_POSTPAID_BALANCE') {
+          setUnpaidCleanAlert({
+            table,
+            unpaidOrderCount: Number(errData.unpaidOrderCount ?? 1),
+            unpaidTotalPaise: Number(errData.unpaidTotalPaise ?? 0),
+            message:
+              errData.message ||
+              errData.detail ||
+              'Cannot clean table with unpaid Pay-at-End balance. Settle bill first or require Manager write-off.',
+          });
+          setWriteOffReasonInput('');
+          setWriteOffError(null);
+          return false;
+        }
+
+        const errMsg =
+          errData?.message ||
+          errData?.detail ||
+          'Unable to mark table cleaned. Verify captain/waiter permission.';
+        if (forceOptions) {
+          setWriteOffError(errMsg);
+        } else {
+          showStaffToast(`⚠️ ${errMsg}`);
+        }
+        return false;
       }
+
       const data = (await res.json()) as {
         tableNumber?: string;
         dissolvedTempCustomerIds?: string[];
@@ -262,63 +657,172 @@ export default function StaffWebApp() {
           : stillOther > 0
           ? `Guest remains active on ${stillOther} other table(s).`
           : 'Ready for next diner.';
-      showStaffToast(`🧹 Table ${data.tableNumber || table.number} cleaned & ready! ${note}`);
+      showStaffToast(
+        forceOptions
+          ? `⚠️ Table ${data.tableNumber || table.number} written off & cleaned.`
+          : `🧹 Table ${data.tableNumber || table.number} cleaned & ready! ${note}`,
+      );
+      setUnpaidCleanAlert(null);
       setSelectedTable(null);
       await Promise.all([fetchLiveFloor(), fetchLiveOrders()]);
+      return true;
     } catch {
-      showStaffToast('Network error marking table cleaned.');
+      if (forceOptions) {
+        setWriteOffError('Network error writing off unpaid balance.');
+      } else {
+        showStaffToast('Network error marking table cleaned.');
+      }
+      return false;
     } finally {
       setCleaningTableLoading(false);
     }
   };
 
-  const [releasingHeldOrderId, setReleasingHeldOrderId] = useState<string | null>(null);
+  const handleMarkTableCleaned = (table: Table) => {
+    if (cleaningTableLoading) return;
+    scheduleUndoableAction({
+      id: `staff-clean-${table.id}`,
+      label: `Mark Table ${table.number} Cleaned`,
+      onExecute: async () => {
+        await executeCleanTableRequest(table);
+      },
+    });
+  };
 
-  const handleStaffFireHeldItems = async (orderId: string, itemId?: string) => {
-    if (releasingHeldOrderId === orderId) return;
-    setReleasingHeldOrderId(orderId);
+  const handleClearParticipant = async (
+    table: Table,
+    participantId: string,
+    label?: string,
+    forceWriteOff?: boolean,
+  ) => {
+    if (cleaningTableLoading) return;
+    setCleaningTableLoading(true);
     try {
-      const url = `/api/v1/console/orders/${encodeURIComponent(orderId)}/serve-later/release`;
-      const res = await consoleAuthFetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(itemId ? { itemId } : {}),
-      });
-      if (res.ok) {
-        dismissServeLaterPrompt(orderId);
-        showStaffToast(itemId ? '🔥 Dish fired to kitchen!' : '🔥 Held dishes fired to kitchen!');
-        await Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
-      } else {
-        const errData = await res.json().catch(() => ({}));
-        showStaffToast(errData.detail || errData.message || 'Failed to fire held items.');
+      const res = await consoleAuthFetch(
+        `/api/v1/console/tables/${encodeURIComponent(table.id)}/participants/${encodeURIComponent(participantId)}/clear`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            forceWriteOff
+              ? { forceWriteOff: true, reason: 'Manager cleared communal guest' }
+              : {},
+          ),
+        },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as {
+          code?: string;
+          message?: string;
+          detail?: string;
+        } | null;
+        showStaffToast(`⚠️ ${err?.message || err?.detail || 'Unable to clear guest.'}`);
+        return;
       }
+      const result = (await res.json()) as {
+        activeDeviceCount?: number;
+        floorState?: string;
+      };
+      showStaffToast(
+        `🧹 Cleared ${label || 'guest'} from Table ${table.number} (${result.activeDeviceCount ?? 0} remaining).`,
+      );
+      await Promise.all([fetchLiveFloor(), fetchLiveOrders()]);
     } catch {
-      showStaffToast('Network error firing held items.');
+      showStaffToast('Network error clearing guest from table.');
     } finally {
-      setReleasingHeldOrderId(null);
+      setCleaningTableLoading(false);
     }
   };
 
-  const handleStaffSnoozePrompt = async (orderId: string) => {
-    if (releasingHeldOrderId === orderId) return;
-    setReleasingHeldOrderId(orderId);
+  const handleCheckinFireOrder = async (orderId: string): Promise<boolean> => {
     try {
-      const res = await consoleAuthFetch(`/api/v1/console/orders/${orderId}/serve-later/snooze`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ minutes: 10 }),
-      });
-      if (res.ok) {
-        dismissServeLaterPrompt(orderId);
-        showStaffToast('⏳ Snoozed dessert check-in for 10 minutes.');
-      } else {
-        showStaffToast('Failed to snooze check-in.');
+      const res = await consoleAuthFetch(
+        `/api/v1/console/orders/${encodeURIComponent(orderId)}/checkin-fire`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as
+          | { message?: string; detail?: string }
+          | null;
+        showStaffToast(`⚠️ ${err?.message || err?.detail || 'Failed to check in guest order.'}`);
+        return false;
       }
+      const data = (await res.json().catch(() => ({}))) as {
+        itemsFiredCount?: number;
+        alreadyCheckedIn?: boolean;
+      };
+      showStaffToast(
+        data.alreadyCheckedIn
+          ? '✓ Party already checked in.'
+          : `🚗 Guest arrived — ${data.itemsFiredCount ?? 0} dish(es) fired to kitchen!`,
+      );
+      await Promise.all([fetchLiveOrders(), fetchKdsSnapshot(), fetchLiveFloor()]);
+      return true;
     } catch {
-      showStaffToast('Network error snoozing check-in.');
-    } finally {
-      setReleasingHeldOrderId(null);
+      showStaffToast('⚠️ Network error firing pre-book order.');
+      return false;
     }
+  };
+
+  const [releasingHeldOrderId, setReleasingHeldOrderId] = useState<string | null>(null);
+
+  const handleStaffFireHeldItems = (orderId: string, itemId?: string) => {
+    if (releasingHeldOrderId === orderId) return;
+    scheduleUndoableAction({
+      id: `staff-fire-${orderId}-${itemId || 'all'}`,
+      label: itemId ? 'Fire Held Dish to Kitchen' : 'Fire All Held Dishes to Kitchen',
+      onExecute: async () => {
+        setReleasingHeldOrderId(orderId);
+        try {
+          const url = `/api/v1/console/orders/${encodeURIComponent(orderId)}/serve-later/release`;
+          const res = await consoleAuthFetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(itemId ? { itemId } : {}),
+          });
+          if (res.ok) {
+            dismissServeLaterPrompt(orderId);
+            showStaffToast(itemId ? '🔥 Dish fired to kitchen!' : '🔥 Held dishes fired to kitchen!');
+            await Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+          } else {
+            const errData = await res.json().catch(() => ({}));
+            showStaffToast(errData.detail || errData.message || 'Failed to fire held items.');
+          }
+        } catch {
+          showStaffToast('Network error firing held items.');
+        } finally {
+          setReleasingHeldOrderId(null);
+        }
+      },
+    });
+  };
+
+  const handleStaffSnoozePrompt = (orderId: string) => {
+    if (releasingHeldOrderId === orderId) return;
+    scheduleUndoableAction({
+      id: `staff-snooze-${orderId}`,
+      label: 'Snooze Serve-Later Check-in (10m)',
+      onExecute: async () => {
+        setReleasingHeldOrderId(orderId);
+        try {
+          const res = await consoleAuthFetch(`/api/v1/console/orders/${orderId}/serve-later/snooze`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ minutes: 10 }),
+          });
+          if (res.ok) {
+            dismissServeLaterPrompt(orderId);
+            showStaffToast('⏳ Snoozed dessert check-in for 10 minutes.');
+          } else {
+            showStaffToast('Failed to snooze check-in.');
+          }
+        } catch {
+          showStaffToast('Network error snoozing check-in.');
+        } finally {
+          setReleasingHeldOrderId(null);
+        }
+      },
+    });
   };
 
   // Live Database Orders Sync
@@ -329,14 +833,172 @@ export default function StaffWebApp() {
       );
       if (kdsRes.ok) {
         const kdsData = await kdsRes.json();
-        const tickets = Array.isArray(kdsData) ? kdsData : (kdsData?.items ?? []);
-        setKdsItems(tickets);
+        const tickets = (Array.isArray(kdsData) ? kdsData : (kdsData?.items ?? [])) as Array<{
+          itemId: string;
+          orderId: string;
+          itemStatus: string;
+        }>;
+        const overriddenTickets = tickets.map((t) => {
+          const ov = localItemStatusOverrides.current[t.orderId]?.[t.itemId];
+          return ov ? { ...t, itemStatus: ov } : t;
+        });
+        setKdsItems(overriddenTickets as any);
         if (kdsData?.serverTimestamp) {
           setLastKdsSyncedAt(kdsData.serverTimestamp);
         }
       }
     } catch (err) {
-      console.error('Failed to sync KDS items:', err);
+      console.warn('Failed to sync KDS items:', err);
+    }
+  };
+
+  const fetchKitchenStations = async () => {
+    if (!selectedOutletId) {
+      setKitchenStations([]);
+      return;
+    }
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/kitchen-stations?outlet_id=${encodeURIComponent(selectedOutletId)}`,
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setKitchenStations(
+          (Array.isArray(data) ? data : []).map((s: any) => ({
+            id: String(s.id),
+            orgId: s.org_id || s.orgId,
+            outletId: s.outlet_id || s.outletId,
+            name: String(s.name || ''),
+            code: String(s.code || ''),
+            colorHex: String(s.colorHex || s.color_hex || '#38bdf8'),
+            sortOrder: Number(s.sortOrder ?? s.sort_order ?? 0),
+            isActive: s.isActive !== false && s.is_active !== false,
+            assignedItemsCount: Number(s.assigned_items_count ?? s.assignedItemsCount ?? 0),
+          })),
+        );
+      } else {
+        setKitchenStations([]);
+      }
+    } catch {
+      setKitchenStations([]);
+    }
+  };
+
+  const fetchRecentBumpedItems = async () => {
+    try {
+      const qs = selectedOutletId ? `?outlet_id=${encodeURIComponent(selectedOutletId)}` : '';
+      const res = await consoleAuthFetch(`/api/v1/console/orders/kds/recent-bumped${qs}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      const list = Array.isArray(data) ? data : (data?.items ?? []);
+      setRecentBumpedCount(list.length);
+      return list;
+    } catch {
+      return [];
+    }
+  };
+
+  const handleRecallKdsItem = async (orderId: string, itemId: string): Promise<boolean> => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}/recall`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showStaffToast(`⚠️ ${err?.detail || err?.message || `Recall failed (HTTP ${res.status})`}`);
+        return false;
+      }
+      showStaffToast('↩ Recalled dish back to COOKING queue!');
+      await Promise.all([fetchLiveOrders(), fetchKdsSnapshot(), fetchRecentBumpedItems()]);
+      return true;
+    } catch {
+      showStaffToast('⚠️ Network error recalling item.');
+      return false;
+    }
+  };
+
+  const handlePrintKot = async (
+    orderId: string,
+    itemId?: string,
+    stationId?: string | null,
+    paperWidth?: PrinterPaperWidth,
+  ) => {
+    setKotPrintTarget({ orderId, itemId, stationId: stationId ?? null });
+    setKotPrintOpen(true);
+    setKotPrintLoading(true);
+    setKotPrintError(null);
+    try {
+      const res = await consoleAuthFetch('/api/v1/console/print-jobs/kot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId,
+          ...(itemId ? { itemId } : {}),
+          ...(stationId ? { stationId } : {}),
+          ...(paperWidth ? { paperWidth } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        setKotPrintError(err?.detail || err?.message || `Failed to generate KOT (HTTP ${res.status})`);
+        return;
+      }
+      setKotPrintJob((await res.json()) as PrintJobUi);
+    } catch {
+      setKotPrintError('Network error generating thermal KOT.');
+    } finally {
+      setKotPrintLoading(false);
+    }
+  };
+
+  const handleQueueKotForBridge = async (jobId: string) => {
+    const res = await consoleAuthFetch(
+      `/api/v1/console/print-jobs/${encodeURIComponent(jobId)}/queue`,
+      { method: 'POST' },
+    );
+    if (res.ok) {
+      setKotPrintJob((await res.json()) as PrintJobUi);
+      showStaffToast('📡 KOT queued for Local Thermal Print Bridge');
+    } else {
+      showStaffToast('⚠️ Failed to queue KOT for bridge.');
+    }
+  };
+
+  const handleVoidKdsItem = async (
+    orderId: string,
+    itemId: string,
+    reason: string,
+  ): Promise<boolean> => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}/void`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }),
+        },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        showStaffToast(`⚠️ ${err?.detail || err?.message || `Void failed (HTTP ${res.status})`}`);
+        return false;
+      }
+      const data = await res.json().catch(() => null);
+      showStaffToast(
+        data?.isPostFireVoid
+          ? '🗑️ Post-fire void logged & forwarded to manager audit.'
+          : '🗑️ Dish voided cleanly.',
+      );
+      await Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+      return true;
+    } catch {
+      showStaffToast('⚠️ Network error voiding item.');
+      return false;
     }
   };
 
@@ -347,20 +1009,25 @@ export default function StaffWebApp() {
       );
       if (res.status === 401) {
         setConnectionStatus('offline');
-        setIsLocked(true);
+        if (!getConsoleAuthState()) {
+          setIsLocked(true);
+        }
         return;
       }
       if (res.ok) {
         const data = await res.json();
         const liveOrders: Order[] = (Array.isArray(data) ? data : [])
           .filter((d: any) => {
-            const isPaid = d.payment_status === 'PAID' || d.payment_method === 'CASH_APPROVED';
+            const isPaidOrPostpaid =
+              d.payment_status === 'PAID' ||
+              d.payment_method === 'CASH_APPROVED' ||
+              (d.payment_status === 'POSTPAID_OPEN' && d.order_type === 'DINE_IN');
             return (
               d.status !== 'AWAITING_PAYMENT' &&
               d.status !== 'PAYMENT_FAILED' &&
               d.status !== 'PAYMENT_CANCELLED' &&
               d.status !== 'PAYMENT_EXPIRED' &&
-              isPaid
+              isPaidOrPostpaid
             );
           })
           .map((d: any) => {
@@ -412,8 +1079,17 @@ export default function StaffWebApp() {
               prepTimeMinutes: it.prep_time_minutes ?? 15,
               targetFireAt: it.target_fire_at ?? null,
               holdStatus: it.hold_status ?? 'ACTIVE',
+              readyAt: it.ready_at ? new Date(it.ready_at).toISOString() : null,
               isComboItem: Boolean(it.is_combo_item),
               comboName: it.combo_name ?? null,
+              portion: it.portion === 'HALF' ? 'HALF' : 'FULL',
+              comboGroupId: it.combo_group_id ?? it.comboGroupId ?? null,
+              parentComboItemId: it.parent_combo_item_id ?? it.parentComboItemId ?? null,
+              comboComponentItemId: it.combo_component_item_id ?? it.comboComponentItemId ?? null,
+              comboSelections: Array.isArray(it.combo_selections ?? it.comboSelections)
+                ? (it.combo_selections ?? it.comboSelections)
+                : null,
+              modifiers: Array.isArray(it.modifiers) ? it.modifiers : [],
             })),
             events: [
               {
@@ -432,6 +1108,8 @@ export default function StaffWebApp() {
             orderType: d.order_type || 'DINE_IN',
             scheduledFor: d.scheduled_for ?? null,
             paidAt: d.paid_at ?? null,
+            awaitingGuestCheckin: Boolean(d.awaiting_guest_checkin ?? d.awaitingGuestCheckin),
+            guestCheckedInAt: d.guest_checked_in_at ?? d.guestCheckedInAt ?? null,
             mainCourseServedAt: d.main_course_served_at ?? null,
             serveLaterPromptSentAt: d.serve_later_prompt_sent_at ?? null,
           };
@@ -472,25 +1150,15 @@ export default function StaffWebApp() {
   const localStatusOverrides = useRef<Record<string, Order['status']>>({});
   const localItemStatusOverrides = useRef<Record<string, Record<string, OrderItem['status']>>>({});
 
-  // Audio synthesize chime for orders and service bells
-  const playAlertChime = () => {
-    if (isSoundMuted) return;
-    try {
-      const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioContextClass();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.15);
-      gain.gain.setValueAtTime(0.3, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.6);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.65);
-    } catch {
-      // Audio autoplay policy fallback
+  // Audio synthesize chime for orders, add-ons, and service bells
+  const playAlertChime = (mode: 'new' | 'addon' | 'bell' = 'new') => {
+    if (isSoundMuted || getKdsAudioPrefs().muted) return;
+    if (mode === 'bell') {
+      playServiceBellChime();
+    } else if (mode === 'addon') {
+      playAddOnChime();
+    } else {
+      playNewOrderChime();
     }
   };
 
@@ -502,7 +1170,8 @@ export default function StaffWebApp() {
     setTables(data.tables);
     setSessions([]);
     setStock(data.menuItems);
-    setCalls(data.serviceCalls);
+    setCalls([]);
+    setLatestBellAlert(null);
     setPayments(data.payments);
     if ((data as any).reservations) {
       setReservations((data as any).reservations);
@@ -510,7 +1179,93 @@ export default function StaffWebApp() {
 
     // Initial baseline fetch on mount or outlet switch
     void fetchLiveOrders();
+    void fetchKdsSnapshot();
     void fetchLiveFloor();
+    void fetchLiveServiceCalls();
+    void fetchKitchenStations();
+    void fetchRecentBumpedItems();
+
+    const applyRealtimeItemStatus = (rawPayload: unknown) => {
+      const p =
+        rawPayload && typeof rawPayload === 'object'
+          ? (rawPayload as Record<string, unknown>)
+          : null;
+      if (!p) return;
+      const rawItemId = p['itemId'] ?? p['item_id'];
+      const rawOrderId = p['orderId'] ?? p['order_id'];
+      const itemId = typeof rawItemId === 'string' ? rawItemId : '';
+      const orderId = typeof rawOrderId === 'string' ? rawOrderId : '';
+      const nextStatusRaw = String(p['status'] ?? p['to'] ?? '').toUpperCase();
+      if (
+        !itemId ||
+        (nextStatusRaw !== 'PREPARING' && nextStatusRaw !== 'READY' && nextStatusRaw !== 'SERVED')
+      ) {
+        return;
+      }
+      const nextStatus = nextStatusRaw as 'PREPARING' | 'READY' | 'SERVED';
+      const nowIso = new Date().toISOString();
+
+      useStaffStore.getState().setOrders((prev) =>
+        prev.map((o) => {
+          if ((orderId && o.id !== orderId) || !o.items.some((it) => it.id === itemId)) {
+            return o;
+          }
+          const updatedItems = o.items.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  status: nextStatus,
+                  ...(nextStatus === 'READY' ? { readyAt: it.readyAt ?? nowIso } : {}),
+                }
+              : it,
+          );
+          return {
+            ...o,
+            status: deriveOrderStatusFromItems(updatedItems, o.status),
+            items: updatedItems,
+          };
+        }),
+      );
+
+      useStaffStore.getState().setKdsItems((prev) =>
+        prev.map((ticket) =>
+          ticket.itemId === itemId
+            ? {
+                ...ticket,
+                itemStatus: nextStatus as any,
+                ...(nextStatus === 'READY' ? { readyAt: ticket.readyAt ?? nowIso } : {}),
+                holdStatus: 'RELEASED',
+              }
+            : ticket,
+        ),
+      );
+
+      if (nextStatus === 'READY') {
+        const nowMs = Date.now();
+        const prevAnnouncedAt = announcedReadyAtMapRef.current.get(itemId) ?? 0;
+        if (nowMs - prevAnnouncedAt > 3000) {
+          announcedReadyAtMapRef.current.set(itemId, nowMs);
+          if (currentRoleRef.current === 'CAPTAIN' || currentRoleRef.current === 'WAITER') {
+            if (!getKdsAudioPrefs().muted) {
+              playDishReadyPassChime();
+            }
+            const rawDishName = p['dishName'];
+            const rawQty = p['quantity'];
+            const rawTableNum = p['tableNumber'];
+            const dishName =
+              typeof rawDishName === 'string' && rawDishName.trim() ? rawDishName.trim() : 'Dish';
+            const qty = typeof rawQty === 'number' ? Math.max(1, rawQty) : 1;
+            const tbl =
+              typeof rawTableNum === 'string' && rawTableNum.trim()
+                ? `Table ${rawTableNum.trim()}`
+                : '';
+            showStaffToast(
+              tbl ? `🍽️ Ready on Pass: ${qty}× ${dishName} (${tbl})` : `🍽️ Ready on Pass: ${qty}× ${dishName}`,
+            );
+          }
+        }
+      }
+    };
 
     const authState = getConsoleAuthState();
     const token = authState?.accessToken;
@@ -532,7 +1287,9 @@ export default function StaffWebApp() {
     const wsBase = getKdsSocketUrl();
     const socket: Socket = io(`${wsBase}/kds`, {
       transports: ['websocket'],
-      auth: { token },
+      auth: (cb) => {
+        cb({ token: getConsoleAuthState()?.accessToken || token });
+      },
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
@@ -540,22 +1297,33 @@ export default function StaffWebApp() {
     });
     socketRef.current = socket;
 
+    const handleTokenRefreshed = () => {
+      const latest = getConsoleAuthState()?.accessToken;
+      if (latest) {
+        socket.auth = { token: latest };
+      }
+    };
+    window.addEventListener('dineflow-console-auth-changed', handleTokenRefreshed);
+
     socket.on('connect', () => {
       setConnectionStatus('live');
       void fetchLiveOrders();
       void fetchLiveFloor();
+      void fetchLiveServiceCalls();
     });
 
     socket.on('reconnect', () => {
       setConnectionStatus('live');
       void fetchLiveOrders();
       void fetchLiveFloor();
+      void fetchLiveServiceCalls();
     });
 
     socket.on('connected', () => {
       setConnectionStatus('live');
       void fetchLiveOrders();
       void fetchLiveFloor();
+      void fetchLiveServiceCalls();
     });
 
     socket.on('order:event', (msg: { id: string; org_id: string; outlet_id?: string; aggregate: string; eventType: string; payload: unknown }) => {
@@ -565,7 +1333,14 @@ export default function StaffWebApp() {
       }
 
       // Filter by outlet if specified on event and matching active outlet
-      const eventOutletId = msg?.outlet_id || (msg?.payload as any)?.outlet_id;
+      const payloadObj =
+        msg?.payload && typeof msg.payload === 'object'
+          ? (msg.payload as Record<string, unknown>)
+          : undefined;
+      const eventOutletId =
+        msg?.outlet_id ||
+        (typeof payloadObj?.['outlet_id'] === 'string' ? payloadObj['outlet_id'] : undefined) ||
+        (typeof payloadObj?.['outletId'] === 'string' ? payloadObj['outletId'] : undefined);
       if (eventOutletId && selectedOutletId && eventOutletId !== selectedOutletId) {
         return;
       }
@@ -573,8 +1348,20 @@ export default function StaffWebApp() {
       // Record incoming socket event in global staff store queue
       pushWebSocketEvent(msg);
 
-      // Live push update from database outbox without polling
-      void fetchLiveOrders();
+      if (
+        msg?.eventType === 'kds.item_ready' ||
+        msg?.eventType === 'kds.item_status_changed' ||
+        msg?.eventType === 'ITEM_STATUS_CHANGED' ||
+        msg?.eventType === 'item.updated' ||
+        msg?.eventType === 'order.updated' ||
+        msg?.eventType === 'STATUS_CHANGED'
+      ) {
+        applyRealtimeItemStatus(msg.payload);
+        void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+      } else {
+        // Live push update from database outbox without polling
+        void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+      }
       void fetchLiveFloor();
 
       if (
@@ -588,36 +1375,327 @@ export default function StaffWebApp() {
         void Promise.all([fetchLiveOrders(), fetchLiveFloor(), fetchKdsSnapshot()]);
       }
 
-      // Auditory and visual alert for newly arrived orders, item fired, payment, and serve-later prompts
+      // Auditory and visual alert for newly arrived orders, add-ons, item fired, payment, and serve-later prompts
       if (
         msg?.eventType === 'kds.item_fired' ||
         msg?.eventType === 'PAYMENT_CAPTURED' ||
         msg?.eventType === 'ORDER_PLACED'
       ) {
-        playAlertChime();
-        if (msg?.eventType === 'kds.item_fired') {
+        const payloadObj = msg?.payload as { isAddOnOrder?: boolean; is_add_on_order?: boolean } | undefined;
+        const isAddOn = Boolean(payloadObj?.isAddOnOrder || payloadObj?.is_add_on_order);
+        playAlertChime(isAddOn ? 'addon' : 'new');
+        if (isAddOn) {
+          showStaffToast('✨ Add-on dishes added to active table!');
+        } else if (msg?.eventType === 'kds.item_fired') {
           showStaffToast('🍳 Kitchen item fired!');
         } else if (msg?.eventType === 'PAYMENT_CAPTURED') {
           showStaffToast('💰 Payment confirmed! Order sent to kitchen.');
         } else {
           showStaffToast('🔔 New customer order received in kitchen!');
         }
+        void fetchKdsSnapshot();
+      } else if (msg?.eventType === 'kds.item_recalled') {
+        playAlertChime('addon');
+        const p = msg?.payload as { dishName?: string; dish_name?: string } | undefined;
+        showStaffToast(`↩ Recalled back to kitchen: ${p?.dishName || p?.dish_name || 'Dish'}`);
+        void Promise.all([fetchLiveOrders(), fetchKdsSnapshot(), fetchRecentBumpedItems()]);
+      } else if (msg?.eventType === 'kds.item_voided') {
+        const p = msg?.payload as { dishName?: string; dish_name?: string } | undefined;
+        showStaffToast(`🗑️ Dish voided: ${p?.dishName || p?.dish_name || 'Item'}`);
+        void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
       } else if (msg?.eventType === 'course.prompt_serve_later') {
-        playAlertChime();
+        playAlertChime('new');
         showStaffToast('🍨 Dessert/beverage check-in ready for table!');
+      } else if (msg?.eventType === 'table.bill_requested') {
+        playAlertChime('new');
+        const tbl = (msg?.payload as { table_number?: string } | undefined)?.table_number;
+        showStaffToast(
+          tbl
+            ? `🧾 Table ${tbl} requested their open bill!`
+            : '🧾 A table requested their open bill!',
+        );
+        void Promise.all([fetchLiveOrders(), fetchLiveFloor()]);
+      } else if (msg?.eventType === 'table.state_changed') {
+        const p = msg?.payload as {
+          tableId?: string;
+          table_id?: string;
+          floorState?: TableFloorStateValue;
+          floor_state?: TableFloorStateValue;
+          activeSessionId?: string | null;
+          session_id?: string | null;
+          activeDeviceCount?: number;
+          active_device_count?: number;
+        } | undefined;
+        const tid = p?.tableId || p?.table_id;
+        if (tid) {
+          const nextFloor = p?.floorState || p?.floor_state;
+          const nextDeviceCount = p?.activeDeviceCount ?? p?.active_device_count;
+          const nextSessionId = p?.activeSessionId !== undefined ? p.activeSessionId : p?.session_id;
+          const isClearedToAvailable = nextFloor === 'AVAILABLE' || nextSessionId === null;
+          const patchTable = (t: Table): Table =>
+            t.id === tid
+              ? {
+                  ...t,
+                  ...(nextFloor ? { floorState: nextFloor, effectiveFloorState: nextFloor } : {}),
+                  ...(nextSessionId !== undefined ? { activeSessionId: nextSessionId } : {}),
+                  ...(typeof nextDeviceCount === 'number'
+                    ? { activeDeviceCount: nextDeviceCount }
+                    : isClearedToAvailable
+                      ? { activeDeviceCount: 0 }
+                      : {}),
+                  ...(isClearedToAvailable || nextDeviceCount === 0
+                    ? {
+                        activeParticipants: [],
+                        ...(nextFloor === 'AVAILABLE' ? { activeSessionId: null } : {}),
+                      }
+                    : {}),
+                }
+              : t;
+          setTables((prev) => prev.map(patchTable));
+          setSelectedTable((prev) => (prev && prev.id === tid ? patchTable(prev) : prev));
+          if (isClearedToAvailable) {
+            setSessions((prev) => prev.filter((s) => s.tableId !== tid));
+          }
+        }
+        void Promise.all([fetchLiveFloor(), fetchLiveOrders()]);
+      } else if (msg?.eventType === 'table.transferred') {
+        const p = msg?.payload as { from_table_number?: string; to_table_number?: string } | undefined;
+        showStaffToast(
+          p?.from_table_number && p?.to_table_number
+            ? `⇄ Table ${p.from_table_number} transferred to ${p.to_table_number}`
+            : '⇄ Table session transferred.',
+        );
+        void Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
+      } else if (msg?.eventType === 'table.merged') {
+        const p = msg?.payload as { primary_table_number?: string } | undefined;
+        showStaffToast(
+          p?.primary_table_number
+            ? `🔗 Tables merged into ${p.primary_table_number}`
+            : '🔗 Tables merged.',
+        );
+        void Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
+      } else if (
+        msg?.eventType === 'service_call.created' ||
+        msg?.eventType === 'table.waiter_called' ||
+        msg?.eventType === 'service_call.acknowledged' ||
+        msg?.eventType === 'table.waiter_call_acknowledged' ||
+        msg?.eventType === 'service_call.unclaimed' ||
+        msg?.eventType === 'table.waiter_call_unclaimed' ||
+        msg?.eventType === 'table.waiter_call_recalled' ||
+        msg?.eventType === 'service_call.recalled' ||
+        msg?.eventType === 'service_call.resolved' ||
+        msg?.eventType === 'service_call.cancelled' ||
+        msg?.eventType === 'table.waiter_call_cancelled' ||
+        msg?.eventType === 'service_call.updated'
+      ) {
+        const result = applyServiceCallSocketEvent(useStaffStore.getState().calls, msg);
+        if (result.handled) {
+          useStaffStore.getState().setCalls(result.calls);
+        }
+        const recalledBell = result.recalledCall;
+        const newBell = result.newCall;
+        if (
+          (msg.eventType === 'table.waiter_call_recalled' ||
+            msg.eventType === 'service_call.recalled') &&
+          recalledBell
+        ) {
+          setLatestBellAlert(recalledBell);
+          playAlertChime('bell');
+          showStaffToast(`⚠️ Table ${recalledBell.table} recalled — waiting 10m+`);
+        } else if (
+          (msg.eventType === 'service_call.created' || msg.eventType === 'table.waiter_called') &&
+          newBell
+        ) {
+          setLatestBellAlert(newBell);
+          playAlertChime('bell');
+          const reasonText =
+            newBell.reasons && newBell.reasons.length > 0
+              ? newBell.reasons.map(formatServiceCallReasonLabel).join(' & ')
+              : formatServiceCallReasonLabel(newBell.reason);
+          const detail = newBell.message ? `${reasonText} — "${newBell.message}"` : reasonText;
+          showStaffToast(`🔔 Table ${newBell.table} — ${detail}`);
+        } else if (
+          msg.eventType === 'service_call.acknowledged' ||
+          msg.eventType === 'table.waiter_call_acknowledged' ||
+          msg.eventType === 'service_call.resolved' ||
+          msg.eventType === 'service_call.cancelled' ||
+          msg.eventType === 'table.waiter_call_cancelled' ||
+          msg.eventType === 'service_call.updated'
+        ) {
+          const targetId =
+            result.cancelledCall?.id ||
+            (payloadObj && typeof payloadObj['id'] === 'string' ? payloadObj['id'] : '');
+          if (targetId) {
+            setLatestBellAlert((prev) => (prev && prev.id === targetId ? null : prev));
+          }
+          const cancelledToast = formatServiceCallCancelledToast(result.cancelledCall);
+          if (cancelledToast) {
+            showStaffToast(cancelledToast);
+          }
+        }
       }
     });
 
-    socket.on('kds.item_fired', () => {
+    socket.on('service_call.created', (payload: any) => {
+      const pOutletId = payload?.outlet_id || payload?.outletId;
+      if (pOutletId && selectedOutletId && pOutletId !== selectedOutletId) return;
+      const newBell = useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'service_call.created', payload });
+      if (newBell) {
+        setLatestBellAlert(newBell);
+        playAlertChime('bell');
+        const reasonText =
+          newBell.reasons && newBell.reasons.length > 0
+            ? newBell.reasons.map(formatServiceCallReasonLabel).join(' & ')
+            : formatServiceCallReasonLabel(newBell.reason);
+        const detail = newBell.message ? `${reasonText} — "${newBell.message}"` : reasonText;
+        showStaffToast(`🔔 Table ${newBell.table} — ${detail}`);
+      }
+    });
+
+    socket.on('table.waiter_called', (payload: any) => {
+      const pOutletId = payload?.outlet_id || payload?.outletId;
+      if (pOutletId && selectedOutletId && pOutletId !== selectedOutletId) return;
+      const newBell = useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'table.waiter_called', payload });
+      if (newBell) {
+        setLatestBellAlert(newBell);
+        playAlertChime('bell');
+        const reasonText =
+          newBell.reasons && newBell.reasons.length > 0
+            ? newBell.reasons.map(formatServiceCallReasonLabel).join(' & ')
+            : formatServiceCallReasonLabel(newBell.reason);
+        const detail = newBell.message ? `${reasonText} — "${newBell.message}"` : reasonText;
+        showStaffToast(`🔔 Table ${newBell.table} — ${detail}`);
+      }
+    });
+
+    const handleDirectRecallSocket = (eventType: string, payload: any) => {
+      const pOutletId = payload?.outlet_id || payload?.outletId;
+      if (pOutletId && selectedOutletId && pOutletId !== selectedOutletId) return;
+      const recalledBell = useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType, payload });
+      if (recalledBell) {
+        setLatestBellAlert(recalledBell);
+        playAlertChime('bell');
+        showStaffToast(`⚠️ Table ${recalledBell.table} recalled — waiting 10m+`);
+      }
+    };
+
+    socket.on('table.waiter_call_recalled', (payload: any) => {
+      handleDirectRecallSocket('table.waiter_call_recalled', payload);
+    });
+
+    socket.on('service_call.recalled', (payload: any) => {
+      handleDirectRecallSocket('service_call.recalled', payload);
+    });
+
+    socket.on('service_call.acknowledged', (payload: any) => {
+      useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'service_call.acknowledged', payload });
+      if (payload?.id) {
+        setLatestBellAlert((prev) => (prev && prev.id === payload.id ? null : prev));
+      }
+    });
+
+    socket.on('table.waiter_call_acknowledged', (payload: any) => {
+      useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'table.waiter_call_acknowledged', payload });
+      if (payload?.id) {
+        setLatestBellAlert((prev) => (prev && prev.id === payload.id ? null : prev));
+      }
+    });
+
+    socket.on('service_call.unclaimed', (payload: any) => {
+      useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'service_call.unclaimed', payload });
+    });
+
+    socket.on('table.waiter_call_unclaimed', (payload: any) => {
+      useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'table.waiter_call_unclaimed', payload });
+    });
+
+    socket.on('service_call.resolved', (payload: any) => {
+      useStaffStore
+        .getState()
+        .applyServiceCallEvent({ eventType: 'service_call.resolved', payload });
+      if (payload?.id) {
+        setLatestBellAlert((prev) => (prev && prev.id === payload.id ? null : prev));
+      }
+    });
+
+    const handleDirectCancelSocket = (eventType: string, payload: any) => {
+      const pOutletId = payload?.outlet_id || payload?.outletId;
+      if (pOutletId && selectedOutletId && pOutletId !== selectedOutletId) return;
+      const result = applyServiceCallSocketEvent(useStaffStore.getState().calls, {
+        eventType,
+        payload,
+      });
+      if (result.handled) {
+        useStaffStore.getState().setCalls(result.calls);
+      }
+      const targetId = result.cancelledCall?.id || payload?.id || payload?.callId;
+      if (targetId) {
+        setLatestBellAlert((prev) => (prev && prev.id === targetId ? null : prev));
+      }
+      const cancelledToast = formatServiceCallCancelledToast(result.cancelledCall);
+      if (cancelledToast) {
+        showStaffToast(cancelledToast);
+      }
+    };
+
+    socket.on('service_call.cancelled', (payload: any) => {
+      handleDirectCancelSocket('service_call.cancelled', payload);
+    });
+
+    socket.on('table.waiter_call_cancelled', (payload: any) => {
+      handleDirectCancelSocket('table.waiter_call_cancelled', payload);
+    });
+
+    socket.on('service_call.updated', (payload: any) => {
+      handleDirectCancelSocket('service_call.updated', payload);
+    });
+
+    socket.on('kds.item_fired', (payload: any) => {
       void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
-      playAlertChime();
-      showStaffToast('🍳 Kitchen item fired!');
+      const isAddOn = Boolean(payload?.isAddOnOrder || payload?.is_add_on_order);
+      playAlertChime(isAddOn ? 'addon' : 'new');
+      showStaffToast(isAddOn ? '✨ Add-on item fired to kitchen!' : '🍳 Kitchen item fired!');
+    });
+
+    socket.on('kds.item_recalled', () => {
+      playAlertChime('addon');
+      void Promise.all([fetchLiveOrders(), fetchKdsSnapshot(), fetchRecentBumpedItems()]);
+    });
+
+    socket.on('kds.item_voided', () => {
+      void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
     });
 
     socket.on('table.cleaned', (data: any) => {
       const tid = data?.tableId || data?.table_id;
       if (tid) markTableCleaned(tid);
       void Promise.all([fetchLiveOrders(), fetchLiveFloor(), fetchKdsSnapshot()]);
+    });
+
+    socket.on('table.state_changed', () => {
+      void Promise.all([fetchLiveFloor(), fetchLiveOrders()]);
+    });
+
+    socket.on('table.transferred', () => {
+      void Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
+    });
+
+    socket.on('table.merged', () => {
+      void Promise.all([fetchLiveFloor(), fetchLiveOrders(), fetchKdsSnapshot()]);
     });
 
     socket.on('kds.sync_required', () => {
@@ -628,7 +1706,18 @@ export default function StaffWebApp() {
       void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
     });
 
-    socket.on('item.updated', () => {
+    socket.on('item.updated', (payload: any) => {
+      applyRealtimeItemStatus(payload);
+      void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+    });
+
+    socket.on('kds.item_ready', (payload: any) => {
+      applyRealtimeItemStatus({ ...(payload || {}), status: 'READY' });
+      void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+    });
+
+    socket.on('kds.item_status_changed', (payload: any) => {
+      applyRealtimeItemStatus(payload);
       void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
     });
 
@@ -640,6 +1729,11 @@ export default function StaffWebApp() {
 
     socket.on('connect_error', () => {
       setConnectionStatus('degraded');
+      void ensureValidConsoleSession().then((fresh) => {
+        if (fresh?.accessToken) {
+          socket.auth = { token: fresh.accessToken };
+        }
+      });
     });
 
     // Fallback sync ONLY when socket is disconnected/degraded (30s safety net, NEVER 3s hammering)
@@ -647,6 +1741,7 @@ export default function StaffWebApp() {
       if (socket.disconnected) {
         void fetchLiveOrders();
         void fetchLiveFloor();
+        void fetchLiveServiceCalls();
       }
     }, 30000);
 
@@ -654,9 +1749,11 @@ export default function StaffWebApp() {
     const safetyNetInterval = setInterval(() => {
       void fetchLiveOrders();
       void fetchLiveFloor();
+      void fetchLiveServiceCalls();
     }, 60000);
 
     return () => {
+      window.removeEventListener('dineflow-console-auth-changed', handleTokenRefreshed);
       clearInterval(fallbackInterval);
       clearInterval(safetyNetInterval);
       socket.disconnect();
@@ -671,6 +1768,14 @@ export default function StaffWebApp() {
   // Modals & Drawers
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [selectedTable, setSelectedTable] = useState<Table | null>(null);
+  const [unpaidCleanAlert, setUnpaidCleanAlert] = useState<{
+    table: Table;
+    unpaidOrderCount: number;
+    unpaidTotalPaise: number;
+    message: string;
+  } | null>(null);
+  const [writeOffReasonInput, setWriteOffReasonInput] = useState('');
+  const [writeOffError, setWriteOffError] = useState<string | null>(null);
   const [collectPaymentOrder, setCollectPaymentOrder] = useState<Order | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'DIRECT_UPI' | 'CASH' | 'CARD'>('DIRECT_UPI');
   const [cashGiven, setCashGiven] = useState('');
@@ -684,39 +1789,21 @@ export default function StaffWebApp() {
     }
     if (isSoundMuted) return;
 
-    const unackedCount = orders.filter((o) => o.needsAck).length + calls.filter((c) => c.status === 'PENDING').length;
-    if (unackedCount > 0) {
-      playAlertChime();
+    const unackedOrders = orders.filter((o) => o.needsAck).length;
+    const unackedBells = calls.filter((c) => c.status === 'PENDING').length;
+    if (unackedOrders + unackedBells > 0) {
+      const mode: 'new' | 'bell' = unackedBells > 0 && unackedOrders === 0 ? 'bell' : 'new';
+      playAlertChime(mode);
       const interval = setInterval(() => {
-        playAlertChime();
+        playAlertChime(mode);
       }, 15000);
       return () => clearInterval(interval);
     }
   }, [orders, calls, isSoundMuted]);
 
-  // Auto-lock idle timer (3 minutes)
-  const lastActiveRef = useRef<number>(Date.now());
-  useEffect(() => {
-    const handleTouch = () => {
-      lastActiveRef.current = Date.now();
-    };
-    window.addEventListener('touchstart', handleTouch);
-    window.addEventListener('mousedown', handleTouch);
-    window.addEventListener('keydown', handleTouch);
-
-    const lockInterval = setInterval(() => {
-      if (!isLocked && Date.now() - lastActiveRef.current > 180000) {
-        setIsLocked(true);
-      }
-    }, 15000);
-
-    return () => {
-      window.removeEventListener('touchstart', handleTouch);
-      window.removeEventListener('mousedown', handleTouch);
-      window.removeEventListener('keydown', handleTouch);
-      clearInterval(lockInterval);
-    };
-  }, [isLocked]);
+  // Keep open tab logged in indefinitely without idle auto-locking;
+  // staff may still lock manually via the header Lock button, and closing the
+  // tab or browser automatically clears sessionStorage.
 
   // Sign out handler: Clears server session + local state and redirects to common login
   const handleSignOut = async () => {
@@ -820,8 +1907,13 @@ export default function StaffWebApp() {
     setStaffLoginPass('');
   };
 
-  // Order state transitions with PostgreSQL DB Persistence
-  const transitionOrder = async (orderId: string, nextStatus: Order['status'], customReason?: string) => {
+  // Order state transitions with 3s Undo grace window & PostgreSQL DB Persistence
+  const transitionOrder = (orderId: string, nextStatus: Order['status'], customReason?: string) => {
+    const prevOrders = orders;
+    const prevSelected = selectedOrder;
+    const prevOverride = localStatusOverrides.current[orderId];
+    const targetOrder = orders.find((o) => o.id === orderId);
+
     // Record in local overrides to ensure immediate persistent state during live polling
     localStatusOverrides.current[orderId] = nextStatus;
 
@@ -858,37 +1950,72 @@ export default function StaffWebApp() {
       setSelectedOrder((prev) => (prev ? { ...prev, status: nextStatus, needsAck: false } : null));
     }
 
-    // 2. Persist directly to PostgreSQL database via authenticated backend API
-    try {
-      const apiStatus = nextStatus === 'PENDING_APPROVAL' ? 'PENDING' : nextStatus;
-      const res = await consoleAuthFetch(`/api/v1/console/orders/${orderId}/status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: apiStatus,
-          reason: customReason || (nextStatus === 'CANCELLED' ? 'Order cancelled' : undefined),
-        }),
-      });
-      if (res.ok || (res.status === 400 && nextStatus === 'SERVED')) {
-        delete localStatusOverrides.current[orderId];
-        delete localItemStatusOverrides.current[orderId];
-        fetchLiveOrders();
-      } else if (res.status === 401) {
-        setIsLocked(true);
-      } else if (res.status !== 404) {
-        delete localStatusOverrides.current[orderId];
-        fetchLiveOrders();
-      }
-    } catch (err) {
-      console.error('Failed to persist status transition in database:', err);
-    }
+    scheduleUndoableAction({
+      id: `order-transition-${orderId}`,
+      label: `${targetOrder?.displayId || 'Order'} → ${nextStatus}`,
+      onUndo: () => {
+        if (prevOverride) {
+          localStatusOverrides.current[orderId] = prevOverride;
+        } else {
+          delete localStatusOverrides.current[orderId];
+        }
+        setOrders(prevOrders);
+        setSelectedOrder(prevSelected);
+      },
+      onExecute: async () => {
+        try {
+          const apiStatus = nextStatus === 'PENDING_APPROVAL' ? 'PENDING' : nextStatus;
+          const res = await consoleAuthFetch(`/api/v1/console/orders/${orderId}/status`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: apiStatus,
+              reason: customReason || (nextStatus === 'CANCELLED' ? 'Order cancelled' : undefined),
+            }),
+          });
+          if (res.ok || (res.status === 400 && nextStatus === 'SERVED')) {
+            delete localStatusOverrides.current[orderId];
+            delete localItemStatusOverrides.current[orderId];
+            fetchLiveOrders();
+          } else if (res.status === 401) {
+            if (!getConsoleAuthState()) {
+              setIsLocked(true);
+            }
+          } else if (res.status !== 404) {
+            delete localStatusOverrides.current[orderId];
+            fetchLiveOrders();
+          }
+        } catch (err) {
+          console.warn('Failed to persist status transition in database:', err);
+        }
+      },
+    });
   };
 
-  // Item-wise KDS transition: moves a single order_item to the next status without touching other items.
-  const transitionItem = async (orderId: string, itemId: string, nextStatus: 'PREPARING' | 'READY' | 'SERVED') => {
-    const existingOrder = orders.find((o) => o.id === orderId);
+  // Immediate item-wise KDS / Food Pass transition with optimistic store update & rollback on rejection.
+  const transitionItem = async (
+    orderId: string,
+    itemId: string,
+    nextStatus: 'PREPARING' | 'READY' | 'SERVED',
+  ) => {
+    const storeSnapshot = useStaffStore.getState();
+    const prevOrders = storeSnapshot.orders;
+    const prevKdsItems = storeSnapshot.kdsItems;
+    const existingOrder = prevOrders.find((o) => o.id === orderId);
+    const prevOrderOverride = localStatusOverrides.current[orderId];
+    const prevItemOverrides = { ...(localItemStatusOverrides.current[orderId] ?? {}) };
+    const nowIso = new Date().toISOString();
+
     const updatedOrderItems = existingOrder
-      ? existingOrder.items.map((it) => (it.id === itemId ? { ...it, status: nextStatus } : it))
+      ? existingOrder.items.map((it) =>
+          it.id === itemId
+            ? {
+                ...it,
+                status: nextStatus,
+                ...(nextStatus === 'READY' ? { readyAt: it.readyAt ?? nowIso } : {}),
+              }
+            : it,
+        )
       : [];
     const nextDerivedStatus = existingOrder
       ? deriveOrderStatusFromItems(updatedOrderItems, existingOrder.status)
@@ -902,24 +2029,60 @@ export default function StaffWebApp() {
       localStatusOverrides.current[orderId] = nextDerivedStatus;
     }
 
-    // Optimistic UI: update just the specific item's status inside the matching order
+    // Optimistic UI: update BOTH orders AND flattened kdsItems immediately
     setOrders((prev) =>
       prev.map((o) => {
         if (o.id !== orderId) return o;
         const updatedItems = o.items.map((it) =>
-          it.id === itemId ? { ...it, status: nextStatus } : it
+          it.id === itemId
+            ? {
+                ...it,
+                status: nextStatus,
+                ...(nextStatus === 'READY' ? { readyAt: it.readyAt ?? nowIso } : {}),
+              }
+            : it,
         );
         const derivedStatus = deriveOrderStatusFromItems(updatedItems, o.status);
         return { ...o, status: derivedStatus, items: updatedItems };
-      })
+      }),
     );
-    // Persist to DB via authenticated item-status endpoint
+    setKdsItems((prev) =>
+      prev.map((ticket) =>
+        ticket.itemId === itemId
+          ? {
+              ...ticket,
+              itemStatus: nextStatus as any,
+              ...(nextStatus === 'READY' ? { readyAt: ticket.readyAt ?? nowIso } : {}),
+              holdStatus: 'RELEASED',
+            }
+          : ticket,
+      ),
+    );
+
+    const rollbackOptimistic = () => {
+      if (Object.keys(prevItemOverrides).length > 0) {
+        localItemStatusOverrides.current[orderId] = prevItemOverrides;
+      } else {
+        delete localItemStatusOverrides.current[orderId];
+      }
+      if (prevOrderOverride) {
+        localStatusOverrides.current[orderId] = prevOrderOverride;
+      } else {
+        delete localStatusOverrides.current[orderId];
+      }
+      setOrders(prevOrders);
+      setKdsItems(prevKdsItems);
+    };
+
     try {
-      const res = await consoleAuthFetch(`/api/v1/console/orders/${orderId}/items/${itemId}/status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
-      });
+      const res = await consoleAuthFetch(
+        `/api/v1/console/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}/status`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: nextStatus }),
+        },
+      );
       if (res.ok || (res.status === 400 && nextStatus === 'SERVED')) {
         if (localItemStatusOverrides.current[orderId]) {
           delete localItemStatusOverrides.current[orderId]![itemId];
@@ -928,32 +2091,34 @@ export default function StaffWebApp() {
             delete localStatusOverrides.current[orderId];
           }
         }
-        fetchLiveOrders();
-      } else if (res.status === 409) {
-        let msg = 'Item already claimed by another chef';
+        void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+      } else if (res.status === 403 || res.status === 409) {
+        rollbackOptimistic();
+        let msg =
+          res.status === 403
+            ? 'Kitchen staff cannot mark dishes as served for this outlet.'
+            : 'Item already claimed by another chef';
         try {
           const body = await res.json();
-          if (body?.detail) msg = body.detail;
+          if (body?.message || body?.detail) msg = body.message || body.detail;
         } catch {}
         showStaffToast(`⚠️ ${msg}`);
-        if (localItemStatusOverrides.current[orderId]) {
-          delete localItemStatusOverrides.current[orderId]![itemId];
-        }
-        delete localStatusOverrides.current[orderId];
-        fetchLiveOrders();
+        void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
       } else if (res.status === 401) {
-        setIsLocked(true);
-      } else if (res.status !== 404) {
-        // Real DB failure (e.g. invalid transition): revert optimistic override
-        if (localItemStatusOverrides.current[orderId]) {
-          delete localItemStatusOverrides.current[orderId]![itemId];
+        rollbackOptimistic();
+        if (!getConsoleAuthState()) {
+          setIsLocked(true);
         }
-        delete localStatusOverrides.current[orderId];
-        console.error('Item transition failed with status:', res.status);
-        fetchLiveOrders();
+      } else {
+        rollbackOptimistic();
+        if (res.status !== 404) {
+          console.warn('Item transition failed with status:', res.status);
+          void Promise.all([fetchLiveOrders(), fetchKdsSnapshot()]);
+        }
       }
     } catch (err) {
-      console.error('Failed to persist item status transition:', err);
+      rollbackOptimistic();
+      console.warn('Failed to persist item status transition:', err);
     }
   };
 
@@ -1008,7 +2173,42 @@ export default function StaffWebApp() {
                 <span style={{ fontWeight: 800, color: qtyColor }}>
                   {item.quantity}×
                 </span>
-                <span style={{ fontWeight: 700 }}>{item.name}</span>
+                <span style={{ fontWeight: 700 }}>
+                  {item.name.replace(/\s*\(Half\)$/i, '').trim()}
+                </span>
+                <span
+                  style={{
+                    background:
+                      item.portion === 'HALF' || /\(Half\)/i.test(item.name)
+                        ? 'rgba(59, 130, 246, 0.18)'
+                        : 'rgba(148, 163, 184, 0.14)',
+                    color:
+                      item.portion === 'HALF' || /\(Half\)/i.test(item.name)
+                        ? '#93c5fd'
+                        : '#cbd5e1',
+                    padding: '1px 5px',
+                    borderRadius: '4px',
+                    fontSize: '0.66rem',
+                    fontWeight: 800,
+                  }}
+                >
+                  {item.portion === 'HALF' || /\(Half\)/i.test(item.name) ? 'HALF' : 'FULL'}
+                </span>
+                {item.isComboItem && (
+                  <span
+                    style={{
+                      background: 'rgba(249, 115, 22, 0.18)',
+                      color: '#fb923c',
+                      border: '1px solid rgba(249, 115, 22, 0.4)',
+                      padding: '1px 5px',
+                      borderRadius: '4px',
+                      fontSize: '0.66rem',
+                      fontWeight: 800,
+                    }}
+                  >
+                    🔥 {item.comboName || 'Combo'}
+                  </span>
+                )}
                 {item.targetTableNumber && item.targetTableNumber !== order.tableNumber && (
                   <span
                     style={{
@@ -1027,6 +2227,21 @@ export default function StaffWebApp() {
                 {currentUser?.role !== 'KITCHEN' && (
                   <span style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>
                     ({formatPaise(item.pricePaise * item.quantity)})
+                  </span>
+                )}
+                {(item.dinerLabel || order.dinerLabel) && (
+                  <span
+                    style={{
+                      background: 'rgba(56, 189, 248, 0.16)',
+                      color: '#38bdf8',
+                      border: '1px solid rgba(56, 189, 248, 0.35)',
+                      padding: '1px 6px',
+                      borderRadius: '999px',
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                    }}
+                  >
+                    👤 {item.dinerLabel || order.dinerLabel}
                   </span>
                 )}
               </div>
@@ -1216,24 +2431,129 @@ export default function StaffWebApp() {
     );
   };
 
-  // Waiter Call actions
-  const acknowledgeCall = (callId: string) => {
+  // Waiter Call actions (persisted in PostgreSQL & fanned out via WebSocket)
+  const acknowledgeCall = async (callId: string) => {
     setCalls((prev) =>
-      prev.map((c) => (c.id === callId ? { ...c, status: 'ACKNOWLEDGED' } : c))
+      prev.map((c) =>
+        c.id === callId
+          ? {
+              ...c,
+              status: 'ACKNOWLEDGED',
+              acknowledgedByStaffId: currentUser?.id ?? null,
+              acknowledgedByName: currentUser?.name ?? null,
+              acknowledgedAt: new Date().toISOString(),
+            }
+          : c,
+      ),
     );
+    setLatestBellAlert((prev) => (prev && prev.id === callId ? null : prev));
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/service-calls/${encodeURIComponent(callId)}/acknowledge`,
+        { method: 'POST' },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const msg =
+          err?.code === 'ALREADY_ACKNOWLEDGED' && err?.acknowledgedByName
+            ? `Already acknowledged by ${err.acknowledgedByName}`
+            : err.detail || err.message || 'Unable to acknowledge service call.';
+        showStaffToast(msg);
+        void fetchLiveServiceCalls();
+        return;
+      }
+      const updated = normalizeServiceCallPayload(await res.json().catch(() => null));
+      if (updated) {
+        useStaffStore.getState().upsertServiceCall(updated);
+      }
+      showStaffToast('✋ Service call claimed.');
+    } catch {
+      showStaffToast('Network error acknowledging service call.');
+      void fetchLiveServiceCalls();
+    }
   };
 
-  const resolveCall = (callId: string) => {
+  const unclaimCall = async (callId: string) => {
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/tables/service-calls/${encodeURIComponent(callId)}/unclaim`,
+        { method: 'POST' },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showStaffToast(err.detail || err.message || 'Unable to release service call.');
+        void fetchLiveServiceCalls();
+        return;
+      }
+      const updated = normalizeServiceCallPayload(await res.json().catch(() => null));
+      if (updated) {
+        useStaffStore.getState().upsertServiceCall(updated);
+      }
+      showStaffToast('↩️ Request released to Needs Action.');
+    } catch {
+      showStaffToast('Network error releasing service call.');
+      void fetchLiveServiceCalls();
+    }
+  };
+
+  const resolveCall = async (callId: string) => {
     setCalls((prev) => prev.filter((c) => c.id !== callId));
+    setLatestBellAlert((prev) => (prev && prev.id === callId ? null : prev));
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/service-calls/${encodeURIComponent(callId)}/resolve`,
+        { method: 'POST' },
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showStaffToast(err.detail || err.message || 'Unable to resolve service call.');
+        void fetchLiveServiceCalls();
+        return;
+      }
+      showStaffToast('✓ Table bell resolved.');
+    } catch {
+      showStaffToast('Network error resolving service call.');
+      void fetchLiveServiceCalls();
+    }
   };
 
-  // Unread badge counts: count dishes ready on the food pass waiting for pickup/delivery
+  // Unread badge counts: item-level READY dishes on the Food Pass waiting for pickup/delivery
   const pendingOrdersCount = orders.filter((o) => o.status === 'CONFIRMED' || o.status === 'PENDING_APPROVAL').length;
-  const readyItemsCount = orders.reduce((sum, o) => sum + o.items.filter((it) => it.status === 'READY').length, 0);
-  const passOrders = orders.filter((o) => o.items.some((it) => it.status === 'READY') || o.status === 'READY');
-  const passOrdersCount = passOrders.length;
+  const readyPassItems = React.useMemo(
+    () => extractFoodPassReadyItems(kdsItems, orders),
+    [kdsItems, orders],
+  );
+  const passTableGroups = React.useMemo(
+    () => groupFoodPassReadyItems(readyPassItems, orders),
+    [readyPassItems, orders],
+  );
+  const readyItemsCount = readyPassItems.length;
+  const passOrdersCount = passTableGroups.length;
   const readyOrdersCount = readyItemsCount;
-  const pendingCallsCount = calls.filter((c) => c.status === 'PENDING').length;
+  const bellGroups = React.useMemo(
+    () => partitionStaffServiceCalls(calls, currentUser?.id ?? null),
+    [calls, currentUser?.id],
+  );
+  const pendingCallsCount = countActiveBellsBadge(calls, currentUser?.id ?? null);
+
+  if (!hasMounted) {
+    return (
+      <div
+        className="staff-shell"
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          color: '#94a3b8',
+          fontSize: '0.92rem',
+          fontWeight: 600,
+        }}
+      >
+        Loading station…
+      </div>
+    );
+  }
 
   return (
     <div className="staff-shell">
@@ -1315,7 +2635,6 @@ export default function StaffWebApp() {
               borderRadius: '999px',
             }}
           >
-            <span style={{ fontSize: '14px' }}>{roleConfig.stationEmoji}</span>
             <span style={{ fontSize: '0.76rem', fontWeight: 800, color: 'var(--accent-cyan)', letterSpacing: '0.02em' }}>
               {roleConfig.stationBadge}
             </span>
@@ -1338,7 +2657,7 @@ export default function StaffWebApp() {
                 { id: 'TABLES', label: '🪑 Floor' },
                 { id: 'PASS', label: `🍽️ Pass${readyOrdersCount > 0 ? ` (${readyOrdersCount})` : ''}` },
                 { id: 'STOCK', label: '📋 Stock' },
-                { id: 'CALLS', label: '🔔 Bells' },
+                { id: 'CALLS', label: `🔔 Bells${pendingCallsCount > 0 ? ` (${pendingCallsCount})` : ''}` },
                 { id: 'POS', label: '💳 POS' },
               ].map((st) => (
                 <button
@@ -1380,7 +2699,13 @@ export default function StaffWebApp() {
 
           {/* Sound Mute/Unmute Toggle Button */}
           <button
-            onClick={() => setIsSoundMuted((prev) => !prev)}
+            onClick={() =>
+              setIsSoundMuted((prev) => {
+                const next = !prev;
+                setKdsAudioPrefs({ muted: next });
+                return next;
+              })
+            }
             title={isSoundMuted ? 'Sound is Muted. Click to enable sound alerts' : 'Sound is Active. Click to mute'}
             style={{
               display: 'flex',
@@ -1562,14 +2887,131 @@ export default function StaffWebApp() {
         {/* Captain & Floor Serve Later Auto-Prompter Banner */}
         <ServeLaterPromptBanner />
 
+        {/* Real-Time Captain & Waiter Service Bell Alert Banner */}
+        {latestBellAlert && (
+          <div
+            data-testid="live-bell-alert-banner"
+            role="alert"
+            style={{
+              margin: '12px 20px 0',
+              padding: '12px 16px',
+              borderRadius: '12px',
+              background: 'linear-gradient(135deg, rgba(244, 63, 94, 0.22), rgba(245, 158, 11, 0.18))',
+              border: '1.5px solid rgba(244, 63, 94, 0.6)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
+              boxShadow: '0 8px 24px rgba(244, 63, 94, 0.22)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span style={{ fontSize: '1.35rem' }}>
+                {(latestBellAlert.recallCount ?? 0) > 0 ? '⚠️' : '🔔'}
+              </span>
+              <div>
+                <div style={{ fontWeight: 900, fontSize: '0.95rem', color: '#fff' }}>
+                  {(latestBellAlert.recallCount ?? 0) > 0
+                    ? `Table ${latestBellAlert.table} recalled — waiting 10m+`
+                    : `Table ${latestBellAlert.table} — ${
+                        latestBellAlert.reasons && latestBellAlert.reasons.length > 0
+                          ? latestBellAlert.reasons.map(formatServiceCallReasonLabel).join(' & ')
+                          : formatServiceCallReasonLabel(latestBellAlert.reason)
+                      }`}
+                </div>
+                {(latestBellAlert.recallCount ?? 0) > 0 && (
+                  <div style={{ fontSize: '0.78rem', color: '#fecdd3', fontWeight: 700 }}>
+                    {latestBellAlert.reasons && latestBellAlert.reasons.length > 0
+                      ? latestBellAlert.reasons.map(formatServiceCallReasonLabel).join(' & ')
+                      : formatServiceCallReasonLabel(latestBellAlert.reason)}
+                  </div>
+                )}
+                {latestBellAlert.message && (
+                  <div style={{ fontSize: '0.8rem', color: '#fde68a', fontWeight: 600 }}>
+                    “{latestBellAlert.message}”
+                  </div>
+                )}
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => void acknowledgeCall(latestBellAlert.id)}
+                style={{
+                  background: 'var(--accent-amber)',
+                  color: '#000',
+                  padding: '6px 12px',
+                  borderRadius: '8px',
+                  fontWeight: 800,
+                  fontSize: '0.78rem',
+                  border: 'none',
+                  cursor: 'pointer',
+                }}
+              >
+                ✋ Acknowledge
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('CALLS');
+                  setLatestBellAlert(null);
+                }}
+                style={{
+                  background: 'rgba(255, 255, 255, 0.12)',
+                  color: '#fff',
+                  padding: '6px 12px',
+                  borderRadius: '8px',
+                  fontWeight: 700,
+                  fontSize: '0.78rem',
+                  border: '1px solid rgba(255, 255, 255, 0.22)',
+                  cursor: 'pointer',
+                }}
+              >
+                Open Bells
+              </button>
+              <button
+                type="button"
+                aria-label="Dismiss alert"
+                onClick={() => setLatestBellAlert(null)}
+                style={{
+                  background: 'transparent',
+                  color: '#cbd5e1',
+                  padding: '4px 8px',
+                  border: 'none',
+                  fontSize: '0.9rem',
+                  cursor: 'pointer',
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* TAB 1: KITCHEN DISPLAY SYSTEM (KDS) */}
         {(activeTab === 'ORDERS' || activeView === 'KDS') && (
           <KdsKanbanBoard
             currentOutlet={currentOutlet}
             currentUser={currentUser}
+            currentUserRole={currentRole}
+            kitchenCanMarkServed={Boolean(currentOutlet.kitchenCanMarkServed)}
+            kitchenStations={kitchenStations}
+            canMultiStationKds={staffHasFeature(FeatureKey.MULTI_STATION_KDS)}
+            canVoidItem={true}
+            canPrintKot={staffHasFeature(FeatureKey.THERMAL_PRINT_BRIDGE)}
+            recentBumpedCount={recentBumpedCount}
             onTransitionItem={transitionItem}
             onTransitionOrder={transitionOrder}
+            onVoidItem={handleVoidKdsItem}
+            onPrintKot={(orderId, itemId, stationId) =>
+              handlePrintKot(orderId, itemId, stationId)
+            }
+            onRecallItem={handleRecallKdsItem}
+            onFetchRecentBumped={fetchRecentBumpedItems}
+            onAudioMutedChange={(muted) => setIsSoundMuted(muted)}
             onSettleOrder={(order) => setCollectPaymentOrder(order)}
+            onCheckinFireOrder={handleCheckinFireOrder}
             onSelectOutlet={(outletId) => setSelectedOutletId(outletId)}
           />
         )}
@@ -1615,16 +3057,12 @@ export default function StaffWebApp() {
                   <button
                     type="button"
                     onClick={async () => {
-                      const passList = orders.filter((o) => o.items.some((it) => it.status === 'READY') || o.status === 'READY');
-                      for (const ro of passList) {
-                        const readyItems = ro.items.filter((it) => it.status === 'READY');
-                        for (const it of readyItems) {
-                          void transitionItem(ro.id, it.id, 'SERVED');
-                        }
-                        if (ro.status === 'READY') {
-                          void transitionOrder(ro.id, 'SERVED');
-                        }
+                      for (const item of readyPassItems) {
+                        void transitionItem(item.orderId, item.itemId, 'SERVED');
                       }
+                      showStaffToast(
+                        `✓ Delivered ${readyPassItems.length} ready dish${readyPassItems.length === 1 ? '' : 'es'} to tables!`,
+                      );
                     }}
                     style={{
                       background: 'rgba(16, 185, 129, 0.15)',
@@ -1643,7 +3081,7 @@ export default function StaffWebApp() {
               </div>
             </div>
 
-            {/* Ready Tickets Grid */}
+            {/* Item-Level Ready Dishes on Pass (Grouped by Table -> Order ORD-XXXX) */}
             {readyItemsCount === 0 ? (
               <div
                 style={{
@@ -1668,132 +3106,348 @@ export default function StaffWebApp() {
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
                   gap: '20px',
                   marginBottom: '32px',
                 }}
               >
-                {orders
-                  .filter((o) => o.items.some((it) => it.status === 'READY') || o.status === 'READY')
-                  .map((order) => {
-                    const readyItems = order.items.filter((it) => it.status === 'READY');
-                    const cookingItems = order.items.filter(
-                      (it) => !it.status || it.status === 'PREPARING' || it.status === 'PENDING' || it.status === 'CONFIRMED'
-                    );
+                {passTableGroups.map((tableGroup) => (
+                  <div
+                    key={tableGroup.tableKey}
+                    className="kds-order-ticket pulse-glow"
+                    style={{
+                      borderLeft: '5px solid #10b981',
+                      background: 'rgba(15, 23, 42, 0.88)',
+                      boxShadow: '0 8px 24px rgba(16, 185, 129, 0.15)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '14px',
+                    }}
+                  >
+                    {/* Table Header */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span
+                          style={{
+                            background: '#10b981',
+                            color: '#000',
+                            fontWeight: 900,
+                            fontSize: '1rem',
+                            padding: '3px 10px',
+                            borderRadius: '6px',
+                          }}
+                        >
+                          {tableGroup.orderType === 'TAKEAWAY'
+                            ? '🛍️ Takeaway'
+                            : `Table ${tableGroup.tableNumber}`}
+                        </span>
+                        <span style={{ fontSize: '0.78rem', color: '#34d399', fontWeight: 800 }}>
+                          🔥 {tableGroup.totalReadyCount} READY ON PASS
+                        </span>
+                      </div>
+                      {tableGroup.oldestReadyAt && (
+                        <span
+                          style={{
+                            fontSize: '0.74rem',
+                            fontWeight: 800,
+                            color: '#fcd34d',
+                            background: 'rgba(245, 158, 11, 0.14)',
+                            border: '1px solid rgba(245, 158, 11, 0.35)',
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                          }}
+                        >
+                          ⏱️ Waiting{' '}
+                          {Math.max(
+                            0,
+                            Math.floor((Date.now() - new Date(tableGroup.oldestReadyAt).getTime()) / 60000),
+                          )}
+                          m
+                        </span>
+                      )}
+                    </div>
 
-                    return (
+                    {/* Orders under this Table */}
+                    {tableGroup.orders.map((orderGroup) => (
                       <div
-                        key={order.id}
-                        className="kds-order-ticket pulse-glow"
+                        key={orderGroup.orderId}
                         style={{
-                          borderLeft: '5px solid #10b981',
-                          background: 'rgba(15, 23, 42, 0.85)',
-                          boxShadow: '0 8px 24px rgba(16, 185, 129, 0.15)',
+                          background: 'rgba(255, 255, 255, 0.03)',
+                          border: '1px solid rgba(255, 255, 255, 0.08)',
+                          borderRadius: '10px',
+                          padding: '12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px',
                         }}
                       >
-                        {/* Ticket Header */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <span
-                              style={{
-                                background: '#10b981',
-                                color: '#000',
-                                fontWeight: 900,
-                                fontSize: '1rem',
-                                padding: '3px 10px',
-                                borderRadius: '6px',
-                              }}
-                            >
-                              Table {order.tableNumber}
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ fontFamily: 'monospace', fontWeight: 800, fontSize: '0.88rem', color: '#fbbf24' }}>
+                              {orderGroup.displayId}
                             </span>
-                            <span style={{ fontWeight: 800, fontSize: '0.9rem' }}>{order.displayId}</span>
+                            {orderGroup.dinerLabel && (
+                              <span
+                                style={{
+                                  background: 'rgba(56, 189, 248, 0.16)',
+                                  color: '#38bdf8',
+                                  border: '1px solid rgba(56, 189, 248, 0.35)',
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                  fontSize: '0.72rem',
+                                  fontWeight: 700,
+                                }}
+                              >
+                                👤 {orderGroup.dinerLabel}
+                              </span>
+                            )}
                           </div>
-                          <div style={{ textAlign: 'right' }}>
-                            <div style={{ fontSize: '0.76rem', color: '#10b981', fontWeight: 800 }}>
-                              🔥 {readyItems.length} PLATED ON PASS
-                            </div>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
-                              🕒 {order.createdAt}
-                            </div>
-                          </div>
+                          <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                            🕒 {orderGroup.createdAt}
+                          </span>
                         </div>
 
-                        {/* Items to Deliver with inline Served buttons */}
-                        {renderKdsOrderItems(order, '#10b981')}
+                        {/* Each READY Dish Row */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                          {orderGroup.items.map((item) => {
+                            const classified = classifyKdsItemCustomizations({
+                              dishName: item.dishName,
+                              portion: item.portion,
+                              spiceLevel: item.spiceLevel,
+                              notes: item.notes,
+                              modifiers: item.modifiers,
+                              allergens: item.allergens,
+                            } as any);
+                            const waitMins = item.readyAt
+                              ? Math.max(0, Math.floor((Date.now() - new Date(item.readyAt).getTime()) / 60000))
+                              : null;
 
-                        {/* Expediter status if other dishes still cooking */}
-                        {cookingItems.length > 0 && (
+                            return (
+                              <div
+                                key={item.itemId}
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: '10px',
+                                  padding: '10px',
+                                  borderRadius: '8px',
+                                  background: 'rgba(16, 185, 129, 0.08)',
+                                  border: '1px solid rgba(16, 185, 129, 0.25)',
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <div style={{ flex: 1, minWidth: '180px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                    <span style={{ fontWeight: 900, fontSize: '1rem', color: '#34d399' }}>
+                                      {item.quantity}×
+                                    </span>
+                                    <span style={{ fontWeight: 800, fontSize: '0.94rem', color: '#f8fafc' }}>
+                                      {item.dishName.replace(/\s*\(Half\)$/i, '').trim()}
+                                    </span>
+                                    {item.portion === 'HALF' && (
+                                      <span
+                                        style={{
+                                          background: 'rgba(59, 130, 246, 0.2)',
+                                          color: '#93c5fd',
+                                          padding: '1px 6px',
+                                          borderRadius: '4px',
+                                          fontSize: '0.68rem',
+                                          fontWeight: 800,
+                                        }}
+                                      >
+                                        HALF
+                                      </span>
+                                    )}
+                                    {item.dinerLabel && (
+                                      <span
+                                        style={{
+                                          background: 'rgba(56, 189, 248, 0.14)',
+                                          border: '1px solid rgba(56, 189, 248, 0.35)',
+                                          color: '#7dd3fc',
+                                          padding: '1px 6px',
+                                          borderRadius: '4px',
+                                          fontSize: '0.7rem',
+                                          fontWeight: 700,
+                                        }}
+                                      >
+                                        👤 {item.dinerLabel}
+                                      </span>
+                                    )}
+                                    {item.stationName && (
+                                      <span
+                                        style={{
+                                          background: `${item.stationColor || '#38bdf8'}22`,
+                                          border: `1px solid ${item.stationColor || '#38bdf8'}55`,
+                                          color: item.stationColor || '#38bdf8',
+                                          padding: '1px 6px',
+                                          borderRadius: '4px',
+                                          fontSize: '0.7rem',
+                                          fontWeight: 700,
+                                        }}
+                                      >
+                                        🍳 {item.stationName}
+                                      </span>
+                                    )}
+                                    {waitMins !== null && (
+                                      <span style={{ fontSize: '0.7rem', color: '#fcd34d', fontWeight: 700 }}>
+                                        ⏱️ {waitMins}m on pass
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {(classified.allergens.length > 0 ||
+                                    classified.visibleCustomizations.length > 0 ||
+                                    classified.freeTextNote) && (
+                                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
+                                      {classified.allergens.length > 0 && (
+                                        <span
+                                          style={{
+                                            background: 'rgba(239, 68, 68, 0.2)',
+                                            border: '1px solid rgba(239, 68, 68, 0.5)',
+                                            color: '#fca5a5',
+                                            padding: '1px 6px',
+                                            borderRadius: '4px',
+                                            fontSize: '0.7rem',
+                                            fontWeight: 800,
+                                          }}
+                                        >
+                                          ⚠️ {classified.allergens.join(', ')}
+                                        </span>
+                                      )}
+                                      {classified.visibleCustomizations.map((cust, cIdx) => (
+                                        <span
+                                          key={`${cust.label}-${cIdx}`}
+                                          style={{
+                                            background: 'rgba(148, 163, 184, 0.16)',
+                                            border: '1px solid rgba(148, 163, 184, 0.3)',
+                                            color: '#e2e8f0',
+                                            padding: '1px 6px',
+                                            borderRadius: '4px',
+                                            fontSize: '0.7rem',
+                                            fontWeight: 700,
+                                          }}
+                                        >
+                                          {cust.label}
+                                        </span>
+                                      ))}
+                                      {classified.freeTextNote && (
+                                        <span style={{ fontSize: '0.72rem', color: '#cbd5e1', fontStyle: 'italic' }}>
+                                          💬 &quot;{classified.freeTextNote}&quot;
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void transitionItem(item.orderId, item.itemId, 'SERVED');
+                                    showStaffToast(
+                                      `✓ Delivered ${item.quantity}× ${item.dishName} to Table ${tableGroup.tableNumber}`,
+                                    );
+                                  }}
+                                  style={{
+                                    background: 'linear-gradient(135deg, #10b981, #059669)',
+                                    color: '#ffffff',
+                                    padding: '8px 14px',
+                                    borderRadius: '8px',
+                                    border: 'none',
+                                    fontWeight: 800,
+                                    fontSize: '0.8rem',
+                                    cursor: 'pointer',
+                                    whiteSpace: 'nowrap',
+                                    boxShadow: '0 2px 10px rgba(16, 185, 129, 0.3)',
+                                  }}
+                                >
+                                  ✓ Delivered to Table
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {orderGroup.stillCookingDishes.length > 0 && (
                           <div
                             style={{
-                              padding: '8px 12px',
+                              padding: '7px 10px',
                               background: 'rgba(245, 158, 11, 0.12)',
                               border: '1px solid rgba(245, 158, 11, 0.3)',
                               borderRadius: '6px',
                               color: '#fbbf24',
-                              fontSize: '0.78rem',
+                              fontSize: '0.76rem',
                               fontWeight: 700,
-                              marginBottom: '12px',
                               display: 'flex',
                               alignItems: 'center',
-                              gap: '8px',
+                              gap: '6px',
                             }}
                           >
                             <span>⏳</span>
-                            <span>Kitchen still preparing {cookingItems.length} dish{cookingItems.length === 1 ? '' : 'es'}: {cookingItems.map((c) => `${c.quantity}× ${c.name}`).join(', ')}</span>
+                            <span>
+                              Kitchen still preparing {orderGroup.stillCookingDishes.length} dish
+                              {orderGroup.stillCookingDishes.length === 1 ? '' : 'es'}:{' '}
+                              {orderGroup.stillCookingDishes
+                                .map((d) => `${d.quantity}× ${d.name}`)
+                                .join(', ')}
+                            </span>
                           </div>
-                        )}
-
-                        {/* Special instructions */}
-                        {order.specialInstructions && (
-                          <div
-                            style={{
-                              fontSize: '0.76rem',
-                              background: 'rgba(255, 255, 255, 0.04)',
-                              padding: '6px 8px',
-                              borderRadius: '4px',
-                              marginBottom: '14px',
-                              color: 'var(--text-secondary)',
-                            }}
-                          >
-                            💬 &quot;{order.specialInstructions}&quot;
-                          </div>
-                        )}
-
-                        {/* Bulk action: deliver ready dishes to table */}
-                        {readyItems.length > 0 && (
-                          <button
-                            onClick={async () => {
-                              for (const it of readyItems) {
-                                void transitionItem(order.id, it.id, 'SERVED');
-                              }
-                              if (order.status === 'READY') {
-                                void transitionOrder(order.id, 'SERVED');
-                              }
-                            }}
-                            style={{
-                              width: '100%',
-                              background: 'linear-gradient(135deg, #10b981, #059669)',
-                              color: '#fff',
-                              padding: '12px',
-                              borderRadius: 'var(--radius-sm)',
-                              fontWeight: 900,
-                              fontSize: '0.92rem',
-                              border: 'none',
-                              cursor: 'pointer',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              gap: '8px',
-                              boxShadow: '0 4px 14px rgba(16, 185, 129, 0.3)',
-                            }}
-                          >
-                            <span>🏃</span>
-                            <span>Deliver {readyItems.length} Ready Dish{readyItems.length === 1 ? '' : 'es'} to Table {order.tableNumber}</span>
-                          </button>
                         )}
                       </div>
-                    );
-                  })}
+                    ))}
+
+                    {/* Bulk deliver ready dishes for entire table */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        for (const og of tableGroup.orders) {
+                          for (const it of og.items) {
+                            void transitionItem(it.orderId, it.itemId, 'SERVED');
+                          }
+                        }
+                        showStaffToast(
+                          `✓ Delivered all ${tableGroup.totalReadyCount} ready dish${tableGroup.totalReadyCount === 1 ? '' : 'es'} to ${
+                            tableGroup.orderType === 'TAKEAWAY' ? 'Takeaway guest' : `Table ${tableGroup.tableNumber}`
+                          }!`,
+                        );
+                      }}
+                      style={{
+                        width: '100%',
+                        background: 'linear-gradient(135deg, #10b981, #059669)',
+                        color: '#fff',
+                        padding: '12px',
+                        borderRadius: 'var(--radius-sm)',
+                        fontWeight: 900,
+                        fontSize: '0.9rem',
+                        border: 'none',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '8px',
+                        boxShadow: '0 4px 14px rgba(16, 185, 129, 0.3)',
+                      }}
+                    >
+                      <span>🏃 Deliver All Ready ({tableGroup.totalReadyCount}) to {tableGroup.orderType === 'TAKEAWAY' ? 'Takeaway' : `Table ${tableGroup.tableNumber}`}</span>
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
@@ -1825,6 +3479,21 @@ export default function StaffWebApp() {
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <span style={{ fontWeight: 800, color: 'var(--accent-cyan)' }}>{o.tableNumber}</span>
                             <span style={{ fontWeight: 700, fontSize: '0.85rem' }}>{o.displayId}</span>
+                            {o.dinerLabel && (
+                              <span
+                                style={{
+                                  background: 'rgba(56, 189, 248, 0.14)',
+                                  color: '#38bdf8',
+                                  border: '1px solid rgba(56, 189, 248, 0.3)',
+                                  padding: '1px 7px',
+                                  borderRadius: '999px',
+                                  fontSize: '0.68rem',
+                                  fontWeight: 700,
+                                }}
+                              >
+                                👤 {o.dinerLabel}
+                              </span>
+                            )}
                             <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>🕒 {o.createdAt}</span>
                           </div>
                           <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '4px' }}>
@@ -1846,8 +3515,18 @@ export default function StaffWebApp() {
         {(activeTab === 'TABLES' || activeView === 'FLOOR') && (
           <FloorMapView
             currentOutlet={currentOutlet}
+            diningSections={diningSections}
+            canTransferMerge={staffHasFeature(FeatureKey.FLOOR_TRANSFER_MERGE)}
+            canOperateFloor={['OWNER', 'MANAGER', 'CAPTAIN', 'WAITER'].includes(currentRole)}
             onSelectTable={(table) => setSelectedTable(table)}
             onMarkTableCleaned={handleMarkTableCleaned}
+            onUpdateFloorState={handleUpdateTableFloorState}
+            onTransferTable={handleTransferTable}
+            onMergeTables={handleMergeTables}
+            onUnmergeTables={handleUnmergeTables}
+            onCheckinFireOrder={handleCheckinFireOrder}
+            onAcknowledgeCall={acknowledgeCall}
+            onResolveCall={resolveCall}
             onSelectOutlet={(outletId) => setSelectedOutletId(outletId)}
           />
         )}
@@ -1866,7 +3545,7 @@ export default function StaffWebApp() {
               }}
             >
               <div>
-                <h2 style={{ fontSize: '1.4rem', fontWeight: 800 }}>86 Item & Stock Availability</h2>
+                <h2 style={{ fontSize: '1.4rem', fontWeight: 800 }}>Out of Stock & Availability</h2>
                 <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
                   Instantly toggle items out-of-stock across customer QR digital menus
                 </p>
@@ -1969,7 +3648,7 @@ export default function StaffWebApp() {
                         }}
                       >
                         <span style={{ fontSize: '0.8rem', fontWeight: 700, color: item.isAvailable ? '#10b981' : 'var(--accent-rose)' }}>
-                          {item.isAvailable ? `In Stock (${item.stockCount ?? '∞'})` : '86 OUT OF STOCK'}
+                          {item.isAvailable ? `In Stock (${item.stockCount ?? '∞'})` : 'OUT OF STOCK'}
                         </span>
 
                         <button
@@ -1984,7 +3663,7 @@ export default function StaffWebApp() {
                             fontSize: '0.78rem',
                           }}
                         >
-                          {item.isAvailable ? 'Mark 86' : 'Restore Item'}
+                          {item.isAvailable ? 'Mark Out of Stock' : 'Restore Item'}
                         </button>
                       </div>
                     </div>
@@ -2031,73 +3710,264 @@ export default function StaffWebApp() {
                 </p>
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                {calls.map((call) => (
-                  <div
-                    key={call.id}
-                    style={{
-                      background: 'var(--bg-card)',
-                      border: '1.5px solid var(--accent-rose)',
-                      borderRadius: 'var(--radius-md)',
-                      padding: '18px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      boxShadow: 'var(--shadow-glow)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                {(() => {
+                  const isManagerOrOwner = currentRole === 'MANAGER' || currentRole === 'OWNER';
+                  const renderCallCard = (
+                    call: ServiceCall,
+                    group: 'NEEDS_ACTION' | 'MY_ACTIVE' | 'OTHERS',
+                  ) => {
+                    const reasonList =
+                      call.reasons && call.reasons.length > 0
+                        ? call.reasons
+                        : [call.reason];
+                    const isRecalled = (call.recallCount ?? 0) > 0;
+                    const borderStyle =
+                      group === 'NEEDS_ACTION'
+                        ? isRecalled
+                          ? '1.5px solid #ef4444'
+                          : '1.5px solid var(--accent-rose)'
+                        : group === 'MY_ACTIVE'
+                          ? '1.5px solid rgba(16, 185, 129, 0.55)'
+                          : '1px solid rgba(148, 163, 184, 0.25)';
+                    return (
                       <div
+                        key={call.id}
+                        data-testid={`staff-bell-card-${call.id}`}
                         style={{
-                          width: '48px',
-                          height: '48px',
-                          background: 'rgba(244, 63, 94, 0.2)',
-                          color: 'var(--accent-rose)',
-                          borderRadius: '12px',
+                          background:
+                            group === 'OTHERS' ? 'rgba(15, 23, 42, 0.55)' : 'var(--bg-card)',
+                          border: borderStyle,
+                          borderRadius: 'var(--radius-md)',
+                          padding: '16px 18px',
                           display: 'flex',
+                          justifyContent: 'space-between',
                           alignItems: 'center',
-                          justifyContent: 'center',
-                          fontWeight: 900,
-                          fontSize: '1.2rem',
+                          gap: '14px',
+                          flexWrap: 'wrap',
+                          opacity: group === 'OTHERS' ? 0.85 : 1,
+                          boxShadow: group === 'NEEDS_ACTION' ? 'var(--shadow-glow)' : 'none',
                         }}
                       >
-                        {call.table}
-                      </div>
-                      <div>
-                        <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>{call.reason}</div>
-                        <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                          Alerted 4 mins ago · Table in {tables.find((t) => t.number === call.table)?.section || 'Dining Room'}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1, minWidth: '220px' }}>
+                          <div
+                            style={{
+                              width: '48px',
+                              height: '48px',
+                              background:
+                                group === 'NEEDS_ACTION'
+                                  ? 'rgba(244, 63, 94, 0.2)'
+                                  : group === 'MY_ACTIVE'
+                                    ? 'rgba(16, 185, 129, 0.16)'
+                                    : 'rgba(148, 163, 184, 0.15)',
+                              color:
+                                group === 'NEEDS_ACTION'
+                                  ? 'var(--accent-rose)'
+                                  : group === 'MY_ACTIVE'
+                                    ? '#34d399'
+                                    : '#94a3b8',
+                              borderRadius: '12px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontWeight: 900,
+                              fontSize: '1.15rem',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {call.table}
+                          </div>
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              {reasonList.map((r) => (
+                                <span
+                                  key={r}
+                                  style={{
+                                    fontSize: '0.78rem',
+                                    fontWeight: 800,
+                                    padding: '3px 9px',
+                                    borderRadius: '999px',
+                                    background: 'rgba(255, 255, 255, 0.08)',
+                                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                                    color: '#f8fafc',
+                                  }}
+                                >
+                                  {formatServiceCallReasonLabel(r)}
+                                </span>
+                              ))}
+                              {isRecalled && group === 'NEEDS_ACTION' && (
+                                <span
+                                  data-testid={`bell-recalled-badge-${call.id}`}
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    fontWeight: 800,
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    background: 'rgba(239, 68, 68, 0.2)',
+                                    color: '#fca5a5',
+                                    border: '1px solid rgba(239, 68, 68, 0.5)',
+                                  }}
+                                >
+                                  ⚠️ Recalled (10m+) · #{call.recallCount}
+                                </span>
+                              )}
+                              {group === 'MY_ACTIVE' && (
+                                <span
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    fontWeight: 800,
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    background: 'rgba(16, 185, 129, 0.16)',
+                                    color: '#34d399',
+                                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                                  }}
+                                >
+                                  ✓ Claimed by You
+                                </span>
+                              )}
+                              {group === 'OTHERS' && (
+                                <span
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    fontWeight: 700,
+                                    padding: '2px 8px',
+                                    borderRadius: '999px',
+                                    background: 'rgba(148, 163, 184, 0.14)',
+                                    color: '#cbd5e1',
+                                    border: '1px solid rgba(148, 163, 184, 0.3)',
+                                  }}
+                                >
+                                  ✓ Acknowledged by {call.acknowledgedByName || 'Staff Member'}
+                                </span>
+                              )}
+                            </div>
+                            {group === 'NEEDS_ACTION' && isRecalled && call.acknowledgedByName && (
+                              <div style={{ fontSize: '0.75rem', color: '#fda4af', fontWeight: 600, marginTop: '3px' }}>
+                                Previously claimed by {call.acknowledgedByName}
+                              </div>
+                            )}
+                            {call.message && (
+                              <div style={{ fontSize: '0.84rem', color: '#fde68a', fontWeight: 600, marginTop: '4px' }}>
+                                “{call.message}”
+                              </div>
+                            )}
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                              {formatBellRelativeTime(call.timestamp)} · {call.section || tables.find((t) => t.number === call.table)?.section || 'Dining Room'}
+                              {call.dinerLabel ? ` · ${call.dinerLabel}` : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                          {group === 'NEEDS_ACTION' && (
+                            <button
+                              type="button"
+                              onClick={() => void acknowledgeCall(call.id)}
+                              style={{
+                                background: 'var(--accent-amber)',
+                                color: '#000',
+                                padding: '8px 16px',
+                                borderRadius: 'var(--radius-sm)',
+                                fontWeight: 800,
+                                fontSize: '0.82rem',
+                                border: 'none',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Acknowledge
+                            </button>
+                          )}
+                          {(group === 'MY_ACTIVE' || (group === 'OTHERS' && isManagerOrOwner)) && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void resolveCall(call.id)}
+                                className="btn-success"
+                                style={{ padding: '8px 14px', fontSize: '0.82rem' }}
+                              >
+                                ✓ Mark Resolved
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void unclaimCall(call.id)}
+                                style={{
+                                  padding: '8px 12px',
+                                  borderRadius: 'var(--radius-sm)',
+                                  background: 'rgba(255, 255, 255, 0.08)',
+                                  border: '1px solid rgba(255, 255, 255, 0.16)',
+                                  color: '#e2e8f0',
+                                  fontWeight: 700,
+                                  fontSize: '0.8rem',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Release
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
-                    </div>
+                    );
+                  };
 
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      {call.status === 'PENDING' ? (
-                        <button
-                          onClick={() => acknowledgeCall(call.id)}
-                          style={{
-                            background: 'var(--accent-amber)',
-                            color: '#000',
-                            padding: '8px 16px',
-                            borderRadius: 'var(--radius-sm)',
-                            fontWeight: 800,
-                            fontSize: '0.82rem',
-                          }}
-                        >
-                          Acknowledge
-                        </button>
-                      ) : (
-                        <button
-                          onClick={() => resolveCall(call.id)}
-                          className="btn-success"
-                          style={{ padding: '8px 16px', fontSize: '0.82rem' }}
-                        >
-                          ✓ Resolve
-                        </button>
+                  return (
+                    <>
+                      {/* 1. Needs Action (PENDING) */}
+                      <section data-testid="bells-needs-action-section" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                        <div style={{ fontSize: '0.78rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#fda4af' }}>
+                          Needs Action ({bellGroups.needsAction.length})
+                        </div>
+                        {bellGroups.needsAction.length === 0 ? (
+                          <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', padding: '10px 14px', borderRadius: 'var(--radius-sm)', background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.07)' }}>
+                            No unclaimed requests waiting right now.
+                          </div>
+                        ) : (
+                          bellGroups.needsAction.map((c) => renderCallCard(c, 'NEEDS_ACTION'))
+                        )}
+                      </section>
+
+                      {/* 2. My Active Calls */}
+                      {bellGroups.myActiveCalls.length > 0 && (
+                        <section data-testid="bells-my-active-section" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div style={{ fontSize: '0.78rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.06em', color: '#34d399' }}>
+                            My Active Calls ({bellGroups.myActiveCalls.length})
+                          </div>
+                          {bellGroups.myActiveCalls.map((c) => renderCallCard(c, 'MY_ACTIVE'))}
+                        </section>
                       )}
-                    </div>
-                  </div>
-                ))}
+
+                      {/* 3. Handled by Others (collapsible) */}
+                      {bellGroups.handledByOthers.length > 0 && (
+                        <section data-testid="bells-handled-others-section" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <button
+                            type="button"
+                            onClick={() => setShowOthersCalls((prev) => !prev)}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              background: 'rgba(255, 255, 255, 0.04)',
+                              border: '1px solid rgba(255, 255, 255, 0.1)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: '8px 12px',
+                              color: '#94a3b8',
+                              fontSize: '0.78rem',
+                              fontWeight: 800,
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.06em',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <span>Handled by Others ({bellGroups.handledByOthers.length})</span>
+                            <span>{showOthersCalls ? '▾' : '▸'}</span>
+                          </button>
+                          {showOthersCalls && bellGroups.handledByOthers.map((c) => renderCallCard(c, 'OTHERS'))}
+                        </section>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -2109,7 +3979,11 @@ export default function StaffWebApp() {
             currentOutlet={currentOutlet}
             currentUser={currentUser}
             staffMembers={branchData.staffMembers}
+            entitlements={staffEntitlements?.features ?? null}
             onSettleOrder={(order) => setCollectPaymentOrder(order)}
+            onRefreshData={() => {
+              void Promise.all([fetchLiveOrders(), fetchLiveFloor()]);
+            }}
           />
         )}
       </main>
@@ -2118,10 +3992,14 @@ export default function StaffWebApp() {
           ROLE-DIFFERENTIATED TABLET & DESKTOP NAVIGATION
           Extracted to StaffSidebar wired to useStaffStore
           ======================================================== */}
-      <StaffSidebar currentRole={currentRole} />
+      <StaffSidebar
+        currentRole={currentRole}
+        currentUserId={currentUser?.id ?? null}
+        entitlements={staffEntitlements?.features ?? null}
+      />
 
       {/* ========================================================
-          PIN LOCK SCREEN OVERLAY (Auto-idle or manual lock)
+          PIN LOCK SCREEN OVERLAY (Manual lock only; no idle timeout)
           ======================================================== */}
       {isLocked && (
         <div
@@ -2400,6 +4278,14 @@ export default function StaffWebApp() {
 
                     <div style={{ background: 'rgba(255,255,255,0.03)', padding: '12px', borderRadius: '8px', marginBottom: '14px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                        <span style={{ color: 'var(--text-secondary)' }}>Connected Devices:</span>
+                        <strong style={{ color: '#38bdf8' }}>
+                          📱 {selectedTable.activeDeviceCount ?? selectedTable.activeParticipants?.length ?? 0}{' '}
+                          {(selectedTable.activeDeviceCount ?? 0) === 1 ? 'device' : 'devices'}
+                          {selectedTable.tableSharingMode === 'SHARED_COMMUNAL' ? ' · Communal' : ''}
+                        </strong>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
                         <span style={{ color: 'var(--text-secondary)' }}>Guests:</span>
                         <strong>{session.guestCount} Pax</strong>
                       </div>
@@ -2412,6 +4298,76 @@ export default function StaffWebApp() {
                         <strong style={{ fontFamily: 'monospace', color: 'var(--accent-cyan)' }}>{session.tableCode}</strong>
                       </div>
                     </div>
+
+                    {selectedTable.activeParticipants && selectedTable.activeParticipants.length > 0 && (
+                      <div
+                        style={{
+                          background: 'rgba(14, 165, 233, 0.07)',
+                          border: '1px solid rgba(56, 189, 248, 0.25)',
+                          borderRadius: '8px',
+                          padding: '10px 12px',
+                          marginBottom: '14px',
+                        }}
+                      >
+                        <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#38bdf8', marginBottom: '8px' }}>
+                          📱 Active Mobiles / Guests ({selectedTable.activeParticipants.length})
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          {selectedTable.activeParticipants.map((p) => (
+                            <div
+                              key={p.id}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: '8px',
+                                background: 'rgba(15, 23, 42, 0.65)',
+                                padding: '6px 10px',
+                                borderRadius: '6px',
+                                fontSize: '0.78rem',
+                              }}
+                            >
+                              <div>
+                                <div style={{ fontWeight: 800, color: '#f8fafc' }}>
+                                  👤 {p.displayLabel}
+                                </div>
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                  {p.orderCount} order(s)
+                                  {p.unpaidTotalPaise > 0
+                                    ? ` · ${formatPaise(p.unpaidTotalPaise)} unpaid`
+                                    : ' · Settled / Browsing'}
+                                </div>
+                              </div>
+                              {['OWNER', 'MANAGER', 'CAPTAIN', 'WAITER'].includes(currentRole) && (
+                                <button
+                                  type="button"
+                                  disabled={cleaningTableLoading}
+                                  onClick={() => {
+                                    if (p.unpaidTotalPaise > 0 && ['OWNER', 'MANAGER'].includes(currentRole)) {
+                                      void handleClearParticipant(selectedTable, p.id, p.displayLabel, true);
+                                    } else {
+                                      void handleClearParticipant(selectedTable, p.id, p.displayLabel, false);
+                                    }
+                                  }}
+                                  style={{
+                                    padding: '4px 9px',
+                                    borderRadius: '6px',
+                                    border: '1px solid rgba(248, 113, 113, 0.45)',
+                                    background: 'rgba(239, 68, 68, 0.16)',
+                                    color: '#fca5a5',
+                                    fontSize: '0.72rem',
+                                    fontWeight: 800,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  Clear Guest
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Serve-Later Check-In Banner in Table Detail Drawer */}
                     {showServeLaterCheckIn && heldOrders.length > 0 && (
@@ -2461,7 +4417,46 @@ export default function StaffWebApp() {
                       </div>
                     )}
 
-                    {activeOrders.map((activeOrder, ordIdx) => (
+                    {(() => {
+                      const shouldGroupByGuest =
+                        selectedTable.tableSharingMode === 'SHARED_COMMUNAL' ||
+                        (selectedTable.activeParticipants?.length ?? 0) > 1 ||
+                        new Set(activeOrders.map((o) => o.dinerId || o.dinerLabel || 'shared')).size > 1;
+                      const orderedList = shouldGroupByGuest
+                        ? [...activeOrders].sort((a, b) =>
+                            (a.dinerLabel || a.dinerId || 'Guest').localeCompare(
+                              b.dinerLabel || b.dinerId || 'Guest',
+                            ),
+                          )
+                        : activeOrders;
+
+                      return orderedList.map((activeOrder, ordIdx) => {
+                        const prevKey =
+                          ordIdx > 0
+                            ? orderedList[ordIdx - 1]!.dinerLabel ||
+                              orderedList[ordIdx - 1]!.dinerId ||
+                              'Guest'
+                            : null;
+                        const currKey =
+                          activeOrder.dinerLabel || activeOrder.dinerId || 'Guest';
+                        const showGuestHeader = shouldGroupByGuest && currKey !== prevKey;
+
+                        return (
+                          <React.Fragment key={activeOrder.id}>
+                            {showGuestHeader && (
+                              <div
+                                style={{
+                                  fontSize: '0.76rem',
+                                  fontWeight: 800,
+                                  color: '#38bdf8',
+                                  margin: '10px 0 6px',
+                                  paddingBottom: '4px',
+                                  borderBottom: '1px solid rgba(56, 189, 248, 0.25)',
+                                }}
+                              >
+                                📱 {currKey}
+                              </div>
+                            )}
                       <div key={activeOrder.id} style={{ marginBottom: '18px', background: 'rgba(255,255,255,0.02)', padding: '10px 12px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.06)' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -2498,7 +4493,56 @@ export default function StaffWebApp() {
                               <div key={i.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '6px 0', borderBottom: '1px dashed rgba(255,255,255,0.06)' }}>
                                 <div style={{ flex: 1, minWidth: 0 }}>
                                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                    <span style={{ fontWeight: 700 }}>{i.quantity}× {i.name}</span>
+                                    <span style={{ fontWeight: 700 }}>
+                                      {i.quantity}× {i.name.replace(/\s*\(Half\)$/i, '').trim()}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontSize: '0.65rem',
+                                        padding: '1px 5px',
+                                        borderRadius: '4px',
+                                        background:
+                                          i.portion === 'HALF' || /\(Half\)/i.test(i.name)
+                                            ? 'rgba(59, 130, 246, 0.18)'
+                                            : 'rgba(148, 163, 184, 0.14)',
+                                        color:
+                                          i.portion === 'HALF' || /\(Half\)/i.test(i.name)
+                                            ? '#93c5fd'
+                                            : '#cbd5e1',
+                                        fontWeight: 800,
+                                      }}
+                                    >
+                                      {i.portion === 'HALF' || /\(Half\)/i.test(i.name) ? 'HALF' : 'FULL'}
+                                    </span>
+                                    {i.isComboItem && (
+                                      <span
+                                        style={{
+                                          fontSize: '0.66rem',
+                                          padding: '1px 5px',
+                                          borderRadius: '4px',
+                                          background: 'rgba(249, 115, 22, 0.18)',
+                                          color: '#fb923c',
+                                          border: '1px solid rgba(249, 115, 22, 0.35)',
+                                          fontWeight: 800,
+                                        }}
+                                      >
+                                        🔥 {i.comboName || 'Combo'}
+                                      </span>
+                                    )}
+                                    {i.targetTableNumber && i.targetTableNumber !== activeOrder.tableNumber && (
+                                      <span
+                                        style={{
+                                          fontSize: '0.66rem',
+                                          padding: '1px 5px',
+                                          borderRadius: '4px',
+                                          background: 'rgba(245, 158, 11, 0.2)',
+                                          color: '#fbbf24',
+                                          fontWeight: 800,
+                                        }}
+                                      >
+                                        → Table {i.targetTableNumber}
+                                      </span>
+                                    )}
                                     {i.dinerLabel && (
                                       <span style={{ fontSize: '0.68rem', padding: '1px 5px', borderRadius: '4px', background: 'rgba(56, 189, 248, 0.12)', color: '#38bdf8', fontWeight: 700 }}>
                                         👤 {i.dinerLabel}
@@ -2556,7 +4600,10 @@ export default function StaffWebApp() {
                           </div>
                         </div>
                       </div>
-                    ))}
+                          </React.Fragment>
+                        );
+                      });
+                    })()}
 
                     {activeOrders.length > 1 && (
                       <div style={{ background: 'rgba(6, 182, 212, 0.1)', border: '1px solid rgba(6, 182, 212, 0.3)', borderRadius: '8px', padding: '10px 12px', marginBottom: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 900 }}>
@@ -2601,6 +4648,25 @@ export default function StaffWebApp() {
                     )}
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      {!selectedTable.mergedIntoTableId && selectedTable.floorState !== 'DIRTY' && ['OWNER', 'MANAGER', 'CAPTAIN', 'WAITER'].includes(currentRole) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateTableFloorState(selectedTable, 'DIRTY')}
+                          style={{
+                            width: '100%',
+                            padding: '9px 14px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'rgba(244, 63, 94, 0.16)',
+                            color: '#fda4af',
+                            fontWeight: 700,
+                            fontSize: '0.82rem',
+                            border: '1px solid rgba(244, 63, 94, 0.45)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          🧹 Mark Table {selectedTable.number} Needs Cleaning (Dirty)
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={cleaningTableLoading}
@@ -2620,7 +4686,7 @@ export default function StaffWebApp() {
                       >
                         {cleaningTableLoading
                           ? 'Updating Table...'
-                          : `🧹 Mark Table ${selectedTable.number} Cleaned & Ready`}
+                          : `✨ Mark Table ${selectedTable.number} Cleaned & Available`}
                       </button>
                       <div style={{ display: 'flex', gap: '8px' }}>
                         {activeOrders.length > 0 && (
@@ -2788,6 +4854,162 @@ export default function StaffWebApp() {
         </div>
       )}
 
+      {unpaidCleanAlert && (
+        <div className="modal-overlay" onClick={() => setUnpaidCleanAlert(null)}>
+          <div className="modal-content" style={{ maxWidth: '480px' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+              <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 900, color: '#fbbf24' }}>
+                ⚠️ Unpaid Pay-at-End Balance ({unpaidCleanAlert.table.number})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setUnpaidCleanAlert(null)}
+                style={{ color: 'var(--text-muted)', fontSize: '18px', background: 'none', border: 'none', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div
+              style={{
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1px solid rgba(245, 158, 11, 0.4)',
+                borderRadius: '10px',
+                padding: '12px 14px',
+                marginBottom: '14px',
+              }}
+            >
+              <div style={{ fontSize: '0.84rem', color: '#fde68a', fontWeight: 700, marginBottom: '6px' }}>
+                {unpaidCleanAlert.message}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.92rem' }}>
+                <span style={{ color: '#cbd5e1' }}>
+                  Open Unpaid Orders ({unpaidCleanAlert.unpaidOrderCount}):
+                </span>
+                <strong style={{ color: '#fbbf24', fontSize: '1.15rem' }}>
+                  {formatPaise(unpaidCleanAlert.unpaidTotalPaise)}
+                </strong>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ flex: 1 }}
+                onClick={() => {
+                  const targetTable = unpaidCleanAlert.table;
+                  const unpaidOrder = orders.find(
+                    (o) =>
+                      o.status !== 'CANCELLED' &&
+                      o.status !== 'BILLED' &&
+                      o.paymentStatus === 'POSTPAID_OPEN' &&
+                      (o.tableId === targetTable.id || o.tableNumber === targetTable.number),
+                  );
+                  setUnpaidCleanAlert(null);
+                  setSelectedTable(null);
+                  if (ROLE_CONFIGS[currentRole]?.allowedTabs.includes('POS')) {
+                    setActiveTab('POS');
+                    setActiveView('CASHIER');
+                  } else if (unpaidOrder) {
+                    setCollectPaymentOrder(unpaidOrder);
+                  } else {
+                    showStaffToast(`Ask Cashier/Manager to settle Table ${targetTable.number} in Cashier POS.`);
+                  }
+                }}
+              >
+                💳 Open in Cashier POS
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setUnpaidCleanAlert(null)}
+              >
+                Close
+              </button>
+            </div>
+
+            {['OWNER', 'MANAGER'].includes(currentRole) ? (
+              <div
+                style={{
+                  borderTop: '1px solid rgba(255, 255, 255, 0.1)',
+                  paddingTop: '14px',
+                }}
+              >
+                <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#fda4af', marginBottom: '8px' }}>
+                  Manager / Owner Override: Force Write-Off &amp; Clean
+                </div>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={writeOffReasonInput}
+                  onChange={(e) => {
+                    setWriteOffReasonInput(e.target.value);
+                    if (writeOffError) setWriteOffError(null);
+                  }}
+                  placeholder="Mandatory write-off reason (min 5 chars)..."
+                  className="form-input"
+                  style={{ width: '100%', marginBottom: '8px' }}
+                />
+                {writeOffError && (
+                  <div style={{ fontSize: '0.76rem', color: '#f87171', fontWeight: 700, marginBottom: '8px' }}>
+                    ⚠️ {writeOffError}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={cleaningTableLoading || writeOffReasonInput.trim().length < 5}
+                  onClick={async () => {
+                    const reason = writeOffReasonInput.trim();
+                    if (reason.length < 5) {
+                      setWriteOffError('Write-off reason must be at least 5 characters.');
+                      return;
+                    }
+                    await executeCleanTableRequest(unpaidCleanAlert.table, {
+                      forceWriteOff: true,
+                      writeOffReason: reason,
+                    });
+                  }}
+                  style={{
+                    width: '100%',
+                    padding: '10px 14px',
+                    borderRadius: 'var(--radius-sm)',
+                    border: '1px solid rgba(244, 63, 94, 0.55)',
+                    background:
+                      writeOffReasonInput.trim().length >= 5 && !cleaningTableLoading
+                        ? 'rgba(244, 63, 94, 0.25)'
+                        : 'rgba(255, 255, 255, 0.06)',
+                    color:
+                      writeOffReasonInput.trim().length >= 5 && !cleaningTableLoading
+                        ? '#fecdd3'
+                        : '#64748b',
+                    fontWeight: 800,
+                    fontSize: '0.84rem',
+                    cursor:
+                      writeOffReasonInput.trim().length >= 5 && !cleaningTableLoading
+                        ? 'pointer'
+                        : 'not-allowed',
+                  }}
+                >
+                  {cleaningTableLoading ? 'Writing off & cleaning...' : '⚠️ Force Write-Off & Clean'}
+                </button>
+              </div>
+            ) : (
+              <div
+                style={{
+                  borderTop: '1px solid rgba(255, 255, 255, 0.1)',
+                  paddingTop: '10px',
+                  fontSize: '0.78rem',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                🔒 Manager or Owner role required to write off unpaid balances.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {staffToast && (
         <div
           style={{
@@ -2809,6 +5031,27 @@ export default function StaffWebApp() {
           {staffToast}
         </div>
       )}
+
+      <ThermalPrintModal
+        isOpen={kotPrintOpen}
+        isLoading={kotPrintLoading}
+        error={kotPrintError}
+        job={kotPrintJob}
+        onClose={() => setKotPrintOpen(false)}
+        onToast={showStaffToast}
+        onQueueForBridge={handleQueueKotForBridge}
+        onSwitchPaperWidth={
+          kotPrintTarget
+            ? (paperWidth) =>
+                handlePrintKot(
+                  kotPrintTarget.orderId,
+                  kotPrintTarget.itemId,
+                  kotPrintTarget.stationId,
+                  paperWidth,
+                )
+            : undefined
+        }
+      />
     </div>
   );
 }
