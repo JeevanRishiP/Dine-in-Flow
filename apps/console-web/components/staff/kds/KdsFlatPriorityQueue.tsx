@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import type { KdsItemTicket, StaffMember } from '../../../app/lib/restaurant-db';
 import { useStaffStore } from '../../../store/useStaffStore';
 import { consoleAuthFetch } from '../../../app/lib/auth-client';
+import { OrderContextModal } from './OrderContextModal';
 import {
   getCourseSequenceBadge,
   getFireUrgency,
@@ -31,6 +32,7 @@ export function KdsFlatPriorityQueue({
   const storeUser = useStaffStore((s) => s.currentUser);
   const user = propUser || storeUser;
   const kdsItems = useStaffStore((s) => s.kdsItems);
+  const orders = useStaffStore((s) => s.orders);
   const setKdsItems = useStaffStore((s) => s.setKdsItems);
   const updateKdsItemStatus = useStaffStore((s) => s.updateKdsItemStatus);
   const selectedOutletId = useStaffStore((s) => s.selectedOutletId);
@@ -42,6 +44,10 @@ export function KdsFlatPriorityQueue({
   const [searchQuery, setSearchQuery] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [actionMutatingId, setActionMutatingId] = useState<string | null>(null);
+  const [inspectedOrderTarget, setInspectedOrderTarget] = useState<{
+    orderId: string;
+    focusItemId: string | null;
+  } | null>(null);
 
   // 5-second ticker to re-evaluate urgency countdowns
   const [nowMs, setNowMs] = useState(Date.now());
@@ -65,7 +71,7 @@ export function KdsFlatPriorityQueue({
         setKdsItems(tickets);
       }
     } catch (err) {
-      console.error('Failed to fetch KDS items:', err);
+      console.warn('Failed to fetch KDS items:', err);
     } finally {
       setIsRefreshing(false);
     }
@@ -111,7 +117,7 @@ export function KdsFlatPriorityQueue({
           : `✓ Plated on Pass: ${ticket.dishName} (Table ${ticket.tableNumber})`,
       );
     } catch (err) {
-      console.error('Failed to transition item:', err);
+      console.warn('Failed to transition item:', err);
       showStaffToast('⚠️ Failed to update item status');
     } finally {
       setActionMutatingId(null);
@@ -415,9 +421,26 @@ export function KdsFlatPriorityQueue({
                     >
                       {ticket.orderType === 'TAKEAWAY' ? `🛍️ Takeaway · ${ticket.tableNumber}` : ticket.tableNumber}
                     </span>
-                    <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', fontWeight: 700 }}>
-                      {ticket.orderDisplayId}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setInspectedOrderTarget({ orderId: ticket.orderId, focusItemId: ticket.itemId })
+                      }
+                      title="Click to inspect full order & combo items"
+                      style={{
+                        fontSize: '0.78rem',
+                        color: '#fbbf24',
+                        fontWeight: 800,
+                        fontFamily: 'monospace',
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.3)',
+                        padding: '2px 7px',
+                        borderRadius: '5px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {ticket.orderDisplayId} ↗
+                    </button>
                   </div>
 
                   {/* Urgency Badge */}
@@ -437,14 +460,36 @@ export function KdsFlatPriorityQueue({
                   </span>
                 </div>
 
-                {/* ── Dish Name & Quantity ── */}
+                {/* ── Dish Name, Quantity & Portion Size ── */}
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: '1.25rem', fontWeight: 900, color: 'var(--accent-cyan)' }}>
                       {ticket.quantity}×
                     </span>
                     <span style={{ fontSize: '1.05rem', fontWeight: 800 }}>
-                      {ticket.dishName}
+                      {ticket.dishName.replace(/\s*\(Half\)$/i, '').trim()}
+                    </span>
+                    <span
+                      style={{
+                        background:
+                          ticket.portion === 'HALF' || /\(Half\)/i.test(ticket.dishName)
+                            ? 'rgba(59, 130, 246, 0.18)'
+                            : 'rgba(148, 163, 184, 0.14)',
+                        border:
+                          ticket.portion === 'HALF' || /\(Half\)/i.test(ticket.dishName)
+                            ? '1px solid rgba(59, 130, 246, 0.4)'
+                            : '1px solid rgba(148, 163, 184, 0.3)',
+                        color:
+                          ticket.portion === 'HALF' || /\(Half\)/i.test(ticket.dishName)
+                            ? '#93c5fd'
+                            : '#cbd5e1',
+                        fontSize: '0.68rem',
+                        fontWeight: 800,
+                        padding: '1px 6px',
+                        borderRadius: '4px',
+                      }}
+                    >
+                      {ticket.portion === 'HALF' || /\(Half\)/i.test(ticket.dishName) ? 'HALF PLATE' : 'FULL PLATE'}
                     </span>
                   </div>
 
@@ -478,7 +523,9 @@ export function KdsFlatPriorityQueue({
                       ⏱️ {ticket.prepTimeMinutes}m prep
                     </span>
 
-                    {ticket.spiceLevel && (
+                    {(typeof ticket.spiceLevel === 'number'
+                      ? ticket.spiceLevel > 0
+                      : Boolean(ticket.spiceLevel && ticket.spiceLevel !== '0' && ticket.spiceLevel.toUpperCase() !== 'NONE')) && (
                       <span
                         style={{
                           background: 'rgba(239, 68, 68, 0.15)',
@@ -513,21 +560,27 @@ export function KdsFlatPriorityQueue({
                 </div>
 
                 {/* ── Kitchen Notes / Modifiers ── */}
-                {ticket.notes && (
-                  <div
-                    style={{
-                      background: 'rgba(245, 158, 11, 0.12)',
-                      border: '1px solid rgba(245, 158, 11, 0.3)',
-                      borderRadius: '6px',
-                      padding: '6px 10px',
-                      fontSize: '0.76rem',
-                      color: '#fbbf24',
-                      fontWeight: 700,
-                    }}
-                  >
-                    ↳ Note: {ticket.notes}
-                  </div>
-                )}
+                {(() => {
+                  const cleanedNote = (ticket.notes || '')
+                    .replace(/\s*·?\s*\[RELEASED_TO_KITCHEN\]\s*/g, ' ')
+                    .replace(/^·\s*|\s*·$/g, '')
+                    .trim();
+                  return cleanedNote ? (
+                    <div
+                      style={{
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        border: '1px solid rgba(245, 158, 11, 0.3)',
+                        borderRadius: '6px',
+                        padding: '6px 10px',
+                        fontSize: '0.76rem',
+                        color: '#fbbf24',
+                        fontWeight: 700,
+                      }}
+                    >
+                      ↳ Note: {cleanedNote}
+                    </div>
+                  ) : null;
+                })()}
 
                 {/* ── Action Buttons ── */}
                 <div style={{ marginTop: 'auto', paddingTop: '6px', display: 'flex', gap: '8px' }}>
@@ -593,6 +646,18 @@ export function KdsFlatPriorityQueue({
           })}
         </div>
       )}
+      <OrderContextModal
+        isOpen={inspectedOrderTarget !== null}
+        orderId={inspectedOrderTarget?.orderId ?? null}
+        focusItemId={inspectedOrderTarget?.focusItemId ?? null}
+        order={
+          inspectedOrderTarget
+            ? (orders.find((o) => o.id === inspectedOrderTarget.orderId) ?? null)
+            : null
+        }
+        kdsTickets={kdsItems}
+        onClose={() => setInspectedOrderTarget(null)}
+      />
     </div>
   );
 }

@@ -5,7 +5,12 @@ import type { Order, OrderItem, StaffMember } from '../../../app/lib/restaurant-
 import { formatPaise } from '../../../app/lib/restaurant-db';
 import { useStaffStore } from '../../../store/useStaffStore';
 import { consoleAuthFetch } from '../../../app/lib/auth-client';
-import { isDessertOrPostMealDish, getCourseSequenceBadge, getFireUrgency } from './kds-utils';
+import {
+  isDessertOrPostMealDish,
+  getCourseSequenceBadge,
+  getFireUrgency,
+  canStaffMarkItemServed,
+} from './kds-utils';
 
 export { isDessertOrPostMealDish };
 
@@ -15,6 +20,7 @@ export interface OrderTicketCardProps {
   order: Order;
   columnType?: KdsColumnType;
   currentUser?: StaffMember | null;
+  kitchenCanMarkServed?: boolean;
   onTransitionItem?: (
     orderId: string,
     itemId: string,
@@ -26,6 +32,8 @@ export interface OrderTicketCardProps {
     reason?: string,
   ) => void | Promise<void>;
   onSettleOrder?: (order: Order) => void;
+  onPrintKot?: (orderId: string, itemId?: string, stationId?: string | null) => void | Promise<void>;
+  canPrintKot?: boolean;
   className?: string;
   style?: React.CSSProperties;
 }
@@ -34,9 +42,12 @@ export function OrderTicketCard({
   order,
   columnType = 'CONFIRMED',
   currentUser: propUser,
+  kitchenCanMarkServed = false,
   onTransitionItem,
   onTransitionOrder,
   onSettleOrder,
+  onPrintKot,
+  canPrintKot = false,
   className,
   style,
 }: OrderTicketCardProps) {
@@ -79,7 +90,7 @@ export function OrderTicketCard({
         body: JSON.stringify({ status: nextStatus }),
       });
     } catch (err) {
-      console.error('Failed to update item status:', err);
+      console.warn('Failed to update item status:', err);
     } finally {
       setIsMutating(false);
     }
@@ -178,6 +189,21 @@ export function OrderTicketCard({
             {order.tableNumber}
           </span>
           <span style={{ fontWeight: 800, fontSize: '0.85rem' }}>{order.displayId}</span>
+          {order.dinerLabel && (
+            <span
+              style={{
+                background: 'rgba(56, 189, 248, 0.16)',
+                color: '#38bdf8',
+                border: '1px solid rgba(56, 189, 248, 0.35)',
+                fontWeight: 700,
+                fontSize: '0.72rem',
+                padding: '2px 7px',
+                borderRadius: '999px',
+              }}
+            >
+              👤 {order.dinerLabel}
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setIsExpanded((prev) => !prev)}
@@ -307,7 +333,31 @@ export function OrderTicketCard({
                     <span style={{ fontWeight: 800, color: qtyColor }}>
                       {item.quantity}×
                     </span>
-                    <span style={{ fontWeight: 700 }}>{item.name}</span>
+                    <span style={{ fontWeight: 700 }}>
+                      {item.name.replace(/\s*\(Half\)$/i, '').trim()}
+                    </span>
+                    <span
+                      style={{
+                        background:
+                          item.portion === 'HALF' || /\(Half\)/i.test(item.name)
+                            ? 'rgba(59, 130, 246, 0.18)'
+                            : 'rgba(148, 163, 184, 0.14)',
+                        color:
+                          item.portion === 'HALF' || /\(Half\)/i.test(item.name)
+                            ? '#93c5fd'
+                            : '#cbd5e1',
+                        border:
+                          item.portion === 'HALF' || /\(Half\)/i.test(item.name)
+                            ? '1px solid rgba(59, 130, 246, 0.35)'
+                            : '1px solid rgba(148, 163, 184, 0.25)',
+                        padding: '1px 5px',
+                        borderRadius: '4px',
+                        fontSize: '0.66rem',
+                        fontWeight: 800,
+                      }}
+                    >
+                      {item.portion === 'HALF' || /\(Half\)/i.test(item.name) ? 'HALF' : 'FULL'}
+                    </span>
 
                     {courseBadge && (
                       <span
@@ -363,17 +413,23 @@ export function OrderTicketCard({
                     )}
                   </div>
 
-                  {item.notes && (
-                    <div
-                      style={{
-                        fontSize: '0.74rem',
-                        color: 'var(--accent-amber)',
-                        marginTop: '2px',
-                      }}
-                    >
-                      ↳ Note: {item.notes}
-                    </div>
-                  )}
+                  {(() => {
+                    const cleanedNote = (item.notes || '')
+                      .replace(/\s*·?\s*\[RELEASED_TO_KITCHEN\]\s*/g, ' ')
+                      .replace(/^·\s*|\s*·$/g, '')
+                      .trim();
+                    return cleanedNote ? (
+                      <div
+                        style={{
+                          fontSize: '0.74rem',
+                          color: 'var(--accent-amber)',
+                          marginTop: '2px',
+                        }}
+                      >
+                        ↳ Note: {cleanedNote}
+                      </div>
+                    ) : null;
+                  })()}
 
                   {isOnHold && (
                     <div style={{ marginTop: '4px', display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -552,7 +608,7 @@ export function OrderTicketCard({
                   )}
 
                   {isReady &&
-                    (user?.role === 'KITCHEN' ? (
+                    (!canStaffMarkItemServed(user?.role, kitchenCanMarkServed) ? (
                       <span
                         style={{
                           display: 'inline-block',
@@ -566,7 +622,7 @@ export function OrderTicketCard({
                           whiteSpace: 'nowrap',
                         }}
                       >
-                        ✓ On Pass
+                        ⏳ Waiting for Captain Pickup
                       </span>
                     ) : (
                       <button
@@ -642,6 +698,27 @@ export function OrderTicketCard({
             </div>
           )}
 
+          {canPrintKot && onPrintKot && (
+            <button
+              type="button"
+              disabled={isMutating}
+              onClick={() => void onPrintKot(order.id)}
+              style={{
+                width: '100%',
+                padding: '6px 10px',
+                borderRadius: '6px',
+                border: '1px solid rgba(56, 189, 248, 0.35)',
+                background: 'rgba(56, 189, 248, 0.1)',
+                color: '#38bdf8',
+                fontSize: '0.76rem',
+                fontWeight: 700,
+                cursor: isMutating ? 'not-allowed' : 'pointer',
+              }}
+            >
+              🖨️ Print Order KOT
+            </button>
+          )}
+
           {/* ── Ready Column Expediter Footer ── */}
           {columnType === 'READY' && (
             <>
@@ -668,7 +745,7 @@ export function OrderTicketCard({
                 </div>
               )}
 
-              {user?.role === 'KITCHEN' ? (
+              {!canStaffMarkItemServed(user?.role, kitchenCanMarkServed) ? (
                 <div
                   style={{
                     width: '100%',
@@ -682,7 +759,7 @@ export function OrderTicketCard({
                     textAlign: 'center',
                   }}
                 >
-                  ✓ Plated on Pass · Waiting for Runner
+                  ✓ Plated on Pass · Waiting for Captain Pickup
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>

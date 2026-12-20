@@ -32,7 +32,7 @@ export function ServeLaterPromptBanner() {
       dismissServeLaterPrompt(orderId);
       showStaffToast(`🔥 Released desserts & beverages for Table ${tableNumber} to kitchen!`);
     } catch (err: unknown) {
-      console.error('Failed to release hold items:', err);
+      console.warn('Failed to release hold items:', err);
       const msg = err instanceof Error ? err.message : 'Failed to release hold items';
       showStaffToast(`⚠️ ${msg}`);
     } finally {
@@ -51,7 +51,7 @@ export function ServeLaterPromptBanner() {
       dismissServeLaterPrompt(orderId);
       showStaffToast(`💤 Snoozed serve-later prompt for Table ${tableNumber} by 10 mins`);
     } catch (err) {
-      console.error('Failed to snooze prompt:', err);
+      console.warn('Failed to snooze prompt:', err);
       dismissServeLaterPrompt(orderId);
     } finally {
       setMutatingOrderId(null);

@@ -14,7 +14,15 @@ import {
   sortKdsItems,
   buildBatchSummary,
   formatOriginBadge,
+  computeSlaState,
+  filterKdsItemsByStation,
+  groupKdsItemsForExpo,
+  classifyKdsItemCustomizations,
+  canStaffMarkItemServed,
+  extractFoodPassReadyItems,
+  groupFoodPassReadyItems,
 } from './kds-utils.ts';
+import { getKdsAudioPrefs, setKdsAudioPrefs } from './kds-audio.ts';
 import { useStaffStore } from '../../../store/useStaffStore.ts';
 import type { Order, KdsItemTicket } from '../../../app/lib/restaurant-db.ts';
 
@@ -686,6 +694,425 @@ describe('KdsKanbanBoard & OrderTicketCard (KdsKanbanBoard.test.ts)', () => {
 
       assert.equal(comboTicket.isComboItem, true);
       assert.equal(comboTicket.comboName, 'Solo Executive Biryani Box');
+    });
+  });
+
+  describe('Phase 2: SLA Color Computation, Multi-Station Filter, Expo Grouping & Audio Prefs', () => {
+    const baseTime = new Date('2026-12-02T12:00:00.000Z').getTime();
+
+    const makeTicket = (overrides: Partial<KdsItemTicket>): KdsItemTicket => ({
+      itemId: 'item-1',
+      orderId: 'ord-1',
+      orderDisplayId: 'ORD-0001',
+      orderType: 'DINE_IN',
+      tableNumber: 'T04',
+      scheduledFor: null,
+      dishName: 'Garlic Naan',
+      quantity: 1,
+      modifiers: [],
+      spiceLevel: null,
+      notes: null,
+      isComboItem: false,
+      comboName: null,
+      courseSequence: 2,
+      prepTimeMinutes: 10,
+      targetFireAt: '2026-12-02T12:00:00.000Z',
+      holdStatus: 'ACTIVE',
+      itemStatus: 'PREPARING',
+      paidAt: '2026-12-02T12:00:00.000Z',
+      startedAt: '2026-12-02T12:00:00.000Z',
+      ...overrides,
+    });
+
+    it('computes GREEN (<70%), AMBER (70-99%), and RED (>=100%) item SLA thresholds', () => {
+      const ticket = makeTicket({ prepTimeMinutes: 10 });
+
+      const green = computeSlaState(ticket, baseTime + 5 * 60_000); // 50%
+      assert.equal(green.severity, 'GREEN');
+      assert.equal(green.percentUsed, 50);
+
+      const amber = computeSlaState(ticket, baseTime + 7 * 60_000); // 70%
+      assert.equal(amber.severity, 'AMBER');
+      assert.equal(amber.percentUsed, 70);
+
+      const red = computeSlaState(ticket, baseTime + 11 * 60_000); // 110%
+      assert.equal(red.severity, 'RED');
+      assert.equal(red.percentUsed, 110);
+    });
+
+    it('filters KDS tickets cleanly by ALL, specific DB station UUID, or UNASSIGNED', () => {
+      const t1 = makeTicket({ itemId: 'i1', stationId: 'st-a' });
+      const t2 = makeTicket({ itemId: 'i2', stationId: 'st-b' });
+      const t3 = makeTicket({ itemId: 'i3', stationId: null });
+      const list = [t1, t2, t3];
+
+      assert.equal(filterKdsItemsByStation(list, 'ALL').length, 3);
+      assert.deepEqual(
+        filterKdsItemsByStation(list, 'st-a').map((i) => i.itemId),
+        ['i1'],
+      );
+      assert.deepEqual(
+        filterKdsItemsByStation(list, 'UNASSIGNED').map((i) => i.itemId),
+        ['i3'],
+      );
+    });
+
+    it('groups active & ready dishes by Table -> Order for Expo View and surfaces allReadyForPass tables first', () => {
+      const items: KdsItemTicket[] = [
+        makeTicket({
+          itemId: 'i1',
+          orderId: 'ord-1',
+          orderDisplayId: 'ORD-0001',
+          tableNumber: 'T01',
+          itemStatus: 'PREPARING',
+          stationName: 'Station A',
+        }),
+        makeTicket({
+          itemId: 'i2',
+          orderId: 'ord-2',
+          orderDisplayId: 'ORD-0002',
+          tableNumber: 'T04',
+          itemStatus: 'READY',
+          stationName: 'Station B',
+        }),
+        makeTicket({
+          itemId: 'i3',
+          orderId: 'ord-2',
+          orderDisplayId: 'ORD-0002',
+          tableNumber: 'T04',
+          itemStatus: 'READY',
+          stationName: 'Station C',
+        }),
+        makeTicket({
+          itemId: 'i4',
+          orderId: 'ord-3',
+          orderDisplayId: 'ORD-0003',
+          tableNumber: 'T05',
+          itemStatus: 'SERVED', // Excluded
+        }),
+      ];
+
+      const groups = groupKdsItemsForExpo(items);
+      assert.equal(groups.length, 2);
+      // T04 (all ready) sorted before T01
+      assert.equal(groups[0]?.tableNumber, 'T04');
+      assert.equal(groups[0]?.allReadyForPass, true);
+      assert.equal(groups[0]?.readyItems, 2);
+      assert.equal(groups[1]?.tableNumber, 'T01');
+      assert.equal(groups[1]?.allReadyForPass, false);
+    });
+
+    it('persists and clamps KDS audio mute/volume preferences safely without DOM window', () => {
+      const updated = setKdsAudioPrefs({ muted: true, volume: 1.8 });
+      assert.equal(updated.muted, true);
+      assert.equal(updated.volume, 1);
+
+      const restored = setKdsAudioPrefs({ muted: false, volume: 0.45 });
+      assert.equal(restored.muted, false);
+      assert.equal(restored.volume, 0.45);
+      assert.deepEqual(getKdsAudioPrefs(), { muted: false, volume: 0.45 });
+    });
+
+    it('sortKdsItems uses COALESCE(paidAt, firedAt, createdAt) so postpaid orders with paidAt=null do not jump ahead of earlier paid orders', () => {
+      const paidEarlier = makeTicket({
+        itemId: 'paid-1200',
+        orderId: 'ord-paid',
+        orderDisplayId: 'ORD-0201',
+        courseSequence: 2,
+        prepTimeMinutes: 15,
+        targetFireAt: '2026-12-03T12:10:00.000Z',
+        paidAt: '2026-12-03T12:00:00.000Z',
+        firedAt: '2026-12-03T12:00:00.000Z',
+        createdAt: '2026-12-03T11:59:00.000Z',
+      });
+      const postpaidLater = makeTicket({
+        itemId: 'postpaid-1205',
+        orderId: 'ord-postpaid',
+        orderDisplayId: 'ORD-0202',
+        courseSequence: 2,
+        prepTimeMinutes: 15,
+        targetFireAt: '2026-12-03T12:10:00.000Z',
+        paidAt: null,
+        firedAt: '2026-12-03T12:05:00.000Z',
+        createdAt: '2026-12-03T12:04:00.000Z',
+      });
+
+      const sorted = sortKdsItems([postpaidLater, paidEarlier]);
+      assert.deepEqual(
+        sorted.map((item) => item.itemId),
+        ['paid-1200', 'postpaid-1205'],
+      );
+    });
+
+    it('classifyKdsItemCustomizations surfaces allergens, hides $0 default noise, deduplicates DB vs numeric spice, and cleans legacy boilerplate notes', () => {
+      const classified = classifyKdsItemCustomizations({
+        dishName: 'Paneer Tikka Masala',
+        portion: 'HALF',
+        spiceLevel: 2, // numeric catalog fallback — must be suppressed when DB SPICE_LEVEL modifier exists
+        holdStatus: 'RELEASED',
+        notes: '[Plate 1] · [HALF PLATE] · Spice: HOT · Add-ons: Regular Coriander · [RELEASED_TO_KITCHEN] · No capsicum please',
+        modifiers: [
+          {
+            id: 'm1',
+            name: 'Peanut Allergy',
+            groupName: 'Allergies',
+            pricePaise: 0,
+            isDefault: false,
+            preferenceKey: 'ALLERGEN_AVOID',
+            preferenceValue: 'PEANUT',
+          },
+          {
+            id: 'm2',
+            name: 'Extra Spicy',
+            groupName: 'Spice Level',
+            pricePaise: 0,
+            isDefault: false,
+            preferenceKey: 'SPICE_LEVEL',
+            preferenceValue: 'HOT',
+          },
+          {
+            id: 'm3',
+            name: 'Regular Coriander',
+            groupName: 'Garnish',
+            pricePaise: 0,
+            isDefault: true,
+            preferenceKey: 'GARNISH',
+            preferenceValue: 'REGULAR',
+          },
+          {
+            id: 'm4',
+            name: 'Extra Paneer',
+            groupName: 'Add-ons',
+            pricePaise: 6000,
+            isDefault: false,
+            preferenceKey: null,
+            preferenceValue: null,
+          },
+          {
+            id: 'm5',
+            name: 'Jain (No Onion/Garlic)',
+            groupName: 'Dietary',
+            pricePaise: 0,
+            isDefault: true,
+            preferenceKey: 'NO_ONION_GARLIC',
+            preferenceValue: 'YES',
+          },
+        ],
+      });
+
+      assert.deepEqual(classified.allergens, ['Peanut Allergy']);
+      assert.equal(classified.portionBadge, 'HALF');
+      assert.equal(classified.releasedFromServeLater, true);
+      assert.equal(classified.freeTextNote, 'No capsicum please');
+      assert.deepEqual(classified.defaultModifiers, ['Regular Coriander']);
+      assert.deepEqual(
+        classified.visibleCustomizations.map((c) => `${c.kind}:${c.label}`),
+        ['SPICE:Extra Spicy', 'ADDON:Extra Paneer', 'DIETARY:Jain (No Onion/Garlic)'],
+      );
+
+      // Even when customer keeps default spice modifier, numeric catalog spiceLevel=2 is suppressed
+      const defaultOnly = classifyKdsItemCustomizations({
+        dishName: 'Dal Tadka',
+        portion: 'FULL',
+        spiceLevel: 2,
+        holdStatus: 'ACTIVE',
+        notes: null,
+        modifiers: [
+          {
+            id: 'm-def-spice',
+            name: 'Medium Spice',
+            pricePaise: 0,
+            isDefault: true,
+            preferenceKey: 'SPICE_LEVEL',
+            preferenceValue: 'MEDIUM',
+          },
+        ],
+      });
+      assert.equal(defaultOnly.portionBadge, null);
+      assert.deepEqual(defaultOnly.visibleCustomizations, []);
+      assert.deepEqual(defaultOnly.defaultModifiers, ['Medium Spice']);
+      assert.equal(defaultOnly.freeTextNote, null);
+    });
+
+    it('buildBatchSummary splits identical dishes cleanly into standardQty, customQty, allergenQty, and halfQty', () => {
+      const batch = buildBatchSummary([
+        makeTicket({
+          itemId: 'b1',
+          dishName: 'Butter Chicken',
+          quantity: 2,
+          portion: 'FULL',
+          modifiers: [
+            { id: 'def-1', name: 'Medium Spice', pricePaise: 0, isDefault: true, preferenceKey: 'SPICE_LEVEL' },
+          ],
+          spiceLevel: 2,
+          notes: null,
+        }),
+        makeTicket({
+          itemId: 'b2',
+          dishName: 'Butter Chicken',
+          quantity: 1,
+          portion: 'HALF',
+          modifiers: [
+            { id: 'alg-1', name: 'Dairy Free', pricePaise: 0, isDefault: false, preferenceKey: 'ALLERGEN_AVOID' },
+          ],
+          spiceLevel: null,
+          notes: null,
+        }),
+        makeTicket({
+          itemId: 'b3',
+          dishName: 'Garlic Naan',
+          quantity: 4,
+          portion: 'FULL',
+          modifiers: [],
+          spiceLevel: null,
+          notes: null,
+        }),
+      ]);
+
+      assert.equal(batch.length, 2);
+      assert.deepEqual(batch[0], {
+        dishName: 'Garlic Naan',
+        totalQty: 4,
+        standardQty: 4,
+        customQty: 0,
+        allergenQty: 0,
+        halfQty: 0,
+      });
+      assert.deepEqual(batch[1], {
+        dishName: 'Butter Chicken',
+        totalQty: 3,
+        standardQty: 2,
+        customQty: 1,
+        allergenQty: 1,
+        halfQty: 1,
+      });
+    });
+
+    it('canStaffMarkItemServed enforces KITCHEN flag while always allowing CAPTAIN/WAITER/MANAGER/OWNER', () => {
+      assert.equal(canStaffMarkItemServed('KITCHEN', false), false);
+      assert.equal(canStaffMarkItemServed('KITCHEN', undefined), false);
+      assert.equal(canStaffMarkItemServed('KITCHEN', true), true);
+
+      assert.equal(canStaffMarkItemServed('CAPTAIN', false), true);
+      assert.equal(canStaffMarkItemServed('WAITER', false), true);
+      assert.equal(canStaffMarkItemServed('MANAGER', false), true);
+      assert.equal(canStaffMarkItemServed('OWNER', false), true);
+    });
+
+    it('extractFoodPassReadyItems & groupFoodPassReadyItems immediately surface single READY dishes even when sibling items are PREPARING or SERVED', () => {
+      const mixedOrder: Order = {
+        id: 'ord-mix-1',
+        displayId: 'ORD-0108',
+        outletId: 'out-1',
+        tableId: 'tbl-5',
+        tableNumber: 'T05',
+        dinerLabel: 'Rishi',
+        sessionId: 'sess-5',
+        status: 'PREPARING',
+        subtotalPaise: 50000,
+        taxPaise: 2500,
+        discountPaise: 0,
+        totalPaise: 52500,
+        createdAt: '12:30',
+        orderType: 'DINE_IN',
+        items: [
+          {
+            id: 'it-main-cooking',
+            orderId: 'ord-mix-1',
+            itemId: 'm-1',
+            name: 'Hyderabadi Dum Biryani',
+            pricePaise: 30000,
+            quantity: 1,
+            status: 'PREPARING',
+          },
+          {
+            id: 'it-starter-served',
+            orderId: 'ord-mix-1',
+            itemId: 'm-2',
+            name: 'Chicken 65',
+            pricePaise: 12000,
+            quantity: 1,
+            status: 'SERVED',
+          },
+          {
+            id: 'it-dessert-ready',
+            orderId: 'ord-mix-1',
+            itemId: 'm-3',
+            name: 'Warm Gulab Jamun',
+            pricePaise: 8000,
+            quantity: 2,
+            status: 'PREPARING', // orders state still lagging behind real-time kdsItems READY push
+          },
+        ],
+        events: [],
+      };
+
+      const kdsTickets: KdsItemTicket[] = [
+        {
+          itemId: 'it-main-cooking',
+          orderId: 'ord-mix-1',
+          orderDisplayId: 'ORD-0108',
+          orderType: 'DINE_IN',
+          tableNumber: 'T05',
+          scheduledFor: null,
+          dishName: 'Hyderabadi Dum Biryani',
+          quantity: 1,
+          modifiers: [],
+          spiceLevel: null,
+          notes: null,
+          isComboItem: false,
+          comboName: null,
+          courseSequence: 2,
+          prepTimeMinutes: 25,
+          targetFireAt: null,
+          holdStatus: 'ACTIVE',
+          itemStatus: 'PREPARING',
+          paidAt: null,
+        },
+        {
+          itemId: 'it-dessert-ready',
+          orderId: 'ord-mix-1',
+          orderDisplayId: 'ORD-0108',
+          orderType: 'DINE_IN',
+          tableNumber: 'T05',
+          dinerLabel: 'Rishi',
+          stationName: 'Dessert & Drinks',
+          stationColor: '#f59e0b',
+          scheduledFor: null,
+          dishName: 'Warm Gulab Jamun',
+          quantity: 2,
+          modifiers: [{ id: 'mod-1', name: 'Extra Rabri', pricePaise: 4000, isDefault: false }],
+          spiceLevel: null,
+          notes: '[RELEASED_TO_KITCHEN] Warm gently',
+          isComboItem: false,
+          comboName: null,
+          courseSequence: 3,
+          prepTimeMinutes: 6,
+          targetFireAt: null,
+          holdStatus: 'RELEASED',
+          itemStatus: 'READY',
+          readyAt: '2026-12-04T12:40:00.000Z',
+          paidAt: null,
+        },
+      ];
+
+      const ready = extractFoodPassReadyItems(kdsTickets, [mixedOrder]);
+      assert.equal(ready.length, 1);
+      assert.equal(ready[0]!.itemId, 'it-dessert-ready');
+      assert.equal(ready[0]!.dishName, 'Warm Gulab Jamun');
+      assert.equal(ready[0]!.quantity, 2);
+      assert.equal(ready[0]!.tableNumber, 'T05');
+      assert.equal(ready[0]!.dinerLabel, 'Rishi');
+      assert.equal(ready[0]!.stationName, 'Dessert & Drinks');
+
+      const grouped = groupFoodPassReadyItems(ready, [mixedOrder]);
+      assert.equal(grouped.length, 1);
+      assert.equal(grouped[0]!.tableNumber, 'T05');
+      assert.equal(grouped[0]!.totalReadyCount, 1);
+      assert.equal(grouped[0]!.orders[0]!.displayId, 'ORD-0108');
+      assert.deepEqual(grouped[0]!.orders[0]!.stillCookingDishes, [
+        { name: 'Hyderabadi Dum Biryani', quantity: 1 },
+      ]);
     });
   });
 });

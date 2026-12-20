@@ -3,9 +3,15 @@ import assert from 'node:assert/strict';
 import {
   deriveTableOccupancy,
   deriveTableChip,
+  deriveEffectiveFloorState,
+  deriveFloorStateAppearance,
+  groupTablesByDiningSections,
+  isTableAttentionOverdue,
+  formatStateDuration,
   extractUniqueSections,
   filterTablesBySection,
   findPendingCallForTable,
+  formatActiveDeviceBadge,
 } from './floor-utils.ts';
 import type { Table, TableSession, Order, ServiceCall } from '../../../app/lib/restaurant-db.ts';
 
@@ -144,6 +150,79 @@ describe('Floor Map Utilities (floor-utils.test.ts)', () => {
     it('ignores resolved service calls', () => {
       const call = findPendingCallForTable(mockCalls, 'T02');
       assert.equal(call, undefined);
+    });
+  });
+
+  describe('Phase 1 Floor State Machine Helpers', () => {
+    it('groups tables strictly by DB diningSections sort order without hardcoding room names', () => {
+      const tables: Table[] = [
+        { ...mockTable1, id: 't-bar', number: 'T10', section: 'Rooftop Bar' },
+        { ...mockTable1, id: 't-un', number: 'T99', section: '' },
+        { ...mockTable1, id: 't-deck', number: 'T01', section: 'Garden Deck' },
+      ];
+      const dbSections = [
+        { id: 'sec-1', name: 'Garden Deck', sort_order: 1 },
+        { id: 'sec-2', name: 'Rooftop Bar', sort_order: 2 },
+        { id: 'sec-empty', name: 'Private Suite', sort_order: 3 },
+      ];
+
+      const groups = groupTablesByDiningSections(tables, dbSections);
+      assert.deepEqual(
+        groups.map((g) => g.label),
+        ['Garden Deck', 'Rooftop Bar', 'Unassigned'],
+      );
+      assert.equal(groups[0]?.tables[0]?.number, 'T01');
+      assert.equal(groups[1]?.tables[0]?.number, 'T10');
+      assert.equal(groups[2]?.tables[0]?.number, 'T99');
+    });
+
+    it('detects attention overdue precisely for OCCUPIED vs BILL_REQUESTED outlet thresholds', () => {
+      const now = Date.parse('2026-12-02T12:00:00Z');
+      const minsAgo30 = new Date(now - 30 * 60000).toISOString();
+      const minsAgo16 = new Date(now - 16 * 60000).toISOString();
+
+      assert.equal(isTableAttentionOverdue('OCCUPIED', minsAgo30, 45, 15, now), false);
+      assert.equal(isTableAttentionOverdue('OCCUPIED', minsAgo30, 25, 15, now), true);
+      assert.equal(isTableAttentionOverdue('BILL_REQUESTED', minsAgo16, 45, 15, now), true);
+      assert.equal(isTableAttentionOverdue('DIRTY', minsAgo30, 10, 5, now), false);
+      assert.equal(formatStateDuration(minsAgo30, now), '30m');
+    });
+
+    it('derives effective 5-state visual states and appearances cleanly', () => {
+      const reservedTbl: Table = {
+        ...mockTable1,
+        floorState: 'AVAILABLE',
+        upcomingReservation: {
+          id: 'rsv-1',
+          customer_name: 'Vikram',
+          party_size: 4,
+          reserved_for: '2026-12-02T12:30:00Z',
+          duration_minutes: 90,
+          status: 'CONFIRMED',
+        },
+      };
+      const st = deriveEffectiveFloorState(reservedTbl, [], [], []);
+      assert.equal(st, 'RESERVED');
+      assert.equal(deriveFloorStateAppearance(st).label, 'RESERVED');
+      assert.equal(deriveFloorStateAppearance('BILL_REQUESTED').label, 'BILL REQUESTED');
+      assert.equal(deriveFloorStateAppearance('DIRTY').label, 'DIRTY · CLEAN NOW');
+    });
+
+    it('formats activeDeviceCount pill badge accurately for PRIVATE_PARTY and SHARED_COMMUNAL tables', () => {
+      assert.equal(formatActiveDeviceBadge({ activeDeviceCount: 0 }), null);
+      assert.equal(formatActiveDeviceBadge({}), null);
+      assert.equal(
+        formatActiveDeviceBadge({ activeDeviceCount: 1, tableSharingMode: 'PRIVATE_PARTY' }),
+        '📱 1 device',
+      );
+      assert.equal(
+        formatActiveDeviceBadge({ activeDeviceCount: 2, tableSharingMode: 'PRIVATE_PARTY' }),
+        '📱 2 devices',
+      );
+      assert.equal(
+        formatActiveDeviceBadge({ activeDeviceCount: 2, tableSharingMode: 'SHARED_COMMUNAL' }),
+        '📱 2 devices · Communal',
+      );
     });
   });
 });
