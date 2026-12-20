@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { PREFERENCE_TAXONOMY } from '@dineflow/contracts';
 import { consoleAuthFetch } from '../lib/auth-client';
-import { formatPaise } from '../lib/restaurant-db';
+import { scheduleUndoableAction } from '../lib/undo-queue';
+import { formatPaise, type KitchenStation } from '../lib/restaurant-db';
 import {
   type ComboComponentDraft,
   type DraftNewModifierGroup,
@@ -22,6 +23,7 @@ export interface ApiCategory {
   name_i18n?: Record<string, string>;
   outlet_id: string | null;
   sort_order: number;
+  gst_rate_bps?: number | null;
 }
 
 export interface ApiModifierOption {
@@ -95,12 +97,22 @@ export interface ApiMenuItem {
   comboDiscountBps?: number;
   comboComponents?: ApiComboComponent[];
   modifier_groups?: ApiModifierGroup[];
+  station_id?: string | null;
+  stationId?: string | null;
+  station_name?: string | null;
+  stationName?: string | null;
+  station_color?: string | null;
+  stationColor?: string | null;
+  gst_rate_bps?: number | null;
+  default_serve_timing?: 'IMMEDIATE' | 'SERVE_LATER' | null;
+  defaultServeTiming?: 'IMMEDIATE' | 'SERVE_LATER' | null;
 }
 
 interface MenuCatalogManagerProps {
   outletId?: string | null;
   outletName?: string;
   onToast?: (msg: string) => void;
+  canMultiStationKDS?: boolean;
 }
 
 /**
@@ -142,9 +154,11 @@ export default function MenuCatalogManager({
   outletId,
   outletName,
   onToast,
+  canMultiStationKDS,
 }: MenuCatalogManagerProps) {
   const [categories, setCategories] = useState<ApiCategory[]>([]);
   const [items, setItems] = useState<ApiMenuItem[]>([]);
+  const [kitchenStations, setKitchenStations] = useState<KitchenStation[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
@@ -196,6 +210,9 @@ export default function MenuCatalogManager({
   const [itemPrepTime, setItemPrepTime] = useState('15');
   const [itemCalories, setItemCalories] = useState('');
   const [itemAllergens, setItemAllergens] = useState('');
+  const [itemStationId, setItemStationId] = useState('');
+  const [itemGstRateBps, setItemGstRateBps] = useState('');
+  const [itemDefaultServeTiming, setItemDefaultServeTiming] = useState<'IMMEDIATE' | 'SERVE_LATER'>('IMMEDIATE');
   const [itemIsAvailable, setItemIsAvailable] = useState(true);
   const [itemImageUrl, setItemImageUrl] = useState('');
   const [pendingPhotoDataUrl, setPendingPhotoDataUrl] = useState<string | null>(null);
@@ -211,6 +228,7 @@ export default function MenuCatalogManager({
   const [editingCategory, setEditingCategory] = useState<ApiCategory | null>(null);
   const [catName, setCatName] = useState('');
   const [catSortOrder, setCatSortOrder] = useState('0');
+  const [catGstRateBps, setCatGstRateBps] = useState('');
   const [catError, setCatError] = useState('');
 
   const notify = (msg: string) => {
@@ -255,10 +273,60 @@ export default function MenuCatalogManager({
     }
   }, [outletId]);
 
+  const fetchKitchenStations = useCallback(async () => {
+    if (!outletId || canMultiStationKDS === false) {
+      setKitchenStations([]);
+      return;
+    }
+    try {
+      const res = await consoleAuthFetch(
+        `/api/v1/console/kitchen-stations?outlet_id=${encodeURIComponent(outletId)}`,
+      );
+      if (res.ok) {
+        const data = (await res.json()) as Array<{
+          id: string;
+          name?: string;
+          code?: string;
+          colorHex?: string;
+          color_hex?: string;
+          sortOrder?: number;
+          sort_order?: number;
+          isActive?: boolean;
+          is_active?: boolean;
+        }>;
+        setKitchenStations(
+          (Array.isArray(data) ? data : []).map((s) => ({
+            id: String(s.id),
+            name: String(s.name || ''),
+            code: String(s.code || ''),
+            colorHex: String(s.colorHex || s.color_hex || '#38bdf8'),
+            sortOrder: Number(s.sortOrder ?? s.sort_order ?? 0),
+            isActive: s.isActive !== false && s.is_active !== false,
+          })),
+        );
+      } else {
+        setKitchenStations([]);
+      }
+    } catch {
+      setKitchenStations([]);
+    }
+  }, [outletId, canMultiStationKDS]);
+
   useEffect(() => {
     void fetchCatalog();
     void fetchModifierGroups();
-  }, [fetchCatalog, fetchModifierGroups]);
+    void fetchKitchenStations();
+  }, [fetchCatalog, fetchModifierGroups, fetchKitchenStations]);
+
+  useEffect(() => {
+    const handleStationsUpdated = () => {
+      void fetchKitchenStations();
+    };
+    window.addEventListener('dineflow-stations-updated', handleStationsUpdated);
+    return () => {
+      window.removeEventListener('dineflow-stations-updated', handleStationsUpdated);
+    };
+  }, [fetchKitchenStations]);
 
   const resetInlineGroupForm = () => {
     setInlineGroupName('');
@@ -288,6 +356,10 @@ export default function MenuCatalogManager({
     setItemPrepTime('15');
     setItemCalories('');
     setItemAllergens('');
+    setItemStationId('');
+    setItemGstRateBps('');
+    setItemDefaultServeTiming('IMMEDIATE');
+    setItemStationId('');
     setItemIsAvailable(true);
     setItemIsCombo(defaultCombo);
     setItemComboDiscountPct('10');
@@ -330,6 +402,13 @@ export default function MenuCatalogManager({
     setItemPrepTime(item.prep_time_min != null ? String(item.prep_time_min) : '15');
     setItemCalories(item.calories != null ? String(item.calories) : '');
     setItemAllergens((item.allergens || []).join(', '));
+    setItemStationId(item.station_id ?? item.stationId ?? '');
+    setItemGstRateBps(item.gst_rate_bps !== null && item.gst_rate_bps !== undefined ? String(item.gst_rate_bps) : '');
+    setItemDefaultServeTiming(
+      item.default_serve_timing === 'SERVE_LATER' || item.defaultServeTiming === 'SERVE_LATER'
+        ? 'SERVE_LATER'
+        : 'IMMEDIATE',
+    );
     setItemIsAvailable(item.is_available !== false);
     setItemIsCombo(resolvedIsCombo);
     setItemComboDiscountPct(String(Math.round(bps / 100)));
@@ -425,6 +504,12 @@ export default function MenuCatalogManager({
       combo_discount_bps: comboDiscountBps,
     };
 
+    if (kitchenStations.length > 0 || itemStationId || editingItem?.station_id || editingItem?.stationId) {
+      payload['station_id'] = itemStationId ? itemStationId : null;
+    }
+    payload['gst_rate_bps'] = itemGstRateBps.trim() ? Number.parseInt(itemGstRateBps, 10) : null;
+    payload['default_serve_timing'] = itemDefaultServeTiming;
+
     if (!editingItem && outletId) {
       payload['outlet_id'] = outletId;
     }
@@ -439,215 +524,262 @@ export default function MenuCatalogManager({
       }
     }
 
-    setSaving(true);
-    try {
-      const endpoint = editingItem
-        ? `/api/v1/console/menu/items/${encodeURIComponent(editingItem.id)}`
-        : '/api/v1/console/menu/items';
-      const res = await consoleAuthFetch(endpoint, {
-        method: editingItem ? 'PATCH' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+    const editingSnapshot = editingItem;
+    const itemNameSnap = itemName.trim();
+    const pendingPhotoSnap = pendingPhotoDataUrl;
+    const clearPhotoSnap = clearPhotoOnSave;
+    const itemIsComboSnap = itemIsCombo;
+    const draftComboSnap = [...draftComboComponents];
+    const draftAttachedSnap = [...draftAttachedGroupIds];
+    const draftNewGroupsSnap = draftNewGroups.map((g) => ({
+      ...g,
+      options: [...g.options],
+    }));
 
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => null)) as { detail?: string; message?: string } | null;
-        setModalError(errBody?.detail || errBody?.message || 'Failed to save menu item.');
-        setSaving(false);
-        return;
-      }
+    setShowItemModal(false);
 
-      const saved = (await res.json()) as { id: string };
-      const targetItemId = saved.id || editingItem?.id;
-
-      if (targetItemId && pendingPhotoDataUrl) {
-        const photoRes = await consoleAuthFetch(
-          `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/photo`,
-          {
-            method: 'POST',
+    scheduleUndoableAction({
+      id: `menu-save-item-${editingSnapshot?.id || itemNameSnap}`,
+      label: `${editingSnapshot ? 'Update' : 'Add'} Dish: ${itemNameSnap}`,
+      onExecute: async () => {
+        setSaving(true);
+        try {
+          const endpoint = editingSnapshot
+            ? `/api/v1/console/menu/items/${encodeURIComponent(editingSnapshot.id)}`
+            : '/api/v1/console/menu/items';
+          const res = await consoleAuthFetch(endpoint, {
+            method: editingSnapshot ? 'PATCH' : 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ data_url: pendingPhotoDataUrl }),
-          },
-        );
-        if (!photoRes.ok) {
-          const errBody = (await photoRes.json().catch(() => null)) as { detail?: string; message?: string } | null;
-          setModalError(errBody?.detail || errBody?.message || 'Dish saved, but food photo upload failed.');
-          await fetchCatalog();
-          setSaving(false);
-          return;
-        }
-      } else if (targetItemId && clearPhotoOnSave && !pendingPhotoDataUrl) {
-        await consoleAuthFetch(
-          `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/photo`,
-          { method: 'DELETE' },
-        );
-      }
-
-      // Persist combo components whenever combo mode is active or cleared on an existing item
-      if (targetItemId && (itemIsCombo || Boolean(editingItem?.is_combo) || (editingItem?.comboComponents?.length ?? 0) > 0)) {
-        const comboRes = await consoleAuthFetch(
-          `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/combo-components`,
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ...(outletId ? { outlet_id: outletId } : {}),
-              components: itemIsCombo
-                ? draftComboComponents.map((c, idx) => ({ ...c, sort_order: idx }))
-                : [],
-            }),
-          },
-        );
-        if (!comboRes.ok) {
-          const errBody = (await comboRes.json().catch(() => null)) as { detail?: string; message?: string } | null;
-          setModalError(errBody?.detail || errBody?.message || 'Dish saved, but combo components failed to update.');
-          await fetchCatalog();
-          setSaving(false);
-          return;
-        }
-      }
-
-      // For brand-new dishes, attach any queued existing groups and create queued inline groups + options
-      if (!editingItem && targetItemId) {
-        for (const groupId of draftAttachedGroupIds) {
-          await consoleAuthFetch(
-            `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
-            { method: 'POST' },
-          );
-        }
-        for (let gIdx = 0; gIdx < draftNewGroups.length; gIdx++) {
-          const draftGroup = draftNewGroups[gIdx]!;
-          const gRes = await consoleAuthFetch('/api/v1/console/menu/modifier-groups', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ...(outletId ? { outlet_id: outletId } : {}),
-              name: draftGroup.name.trim(),
-              selection_type: draftGroup.selection_type,
-              is_required: draftGroup.is_required,
-              min_select: draftGroup.min_select,
-              max_select: draftGroup.selection_type === 'SINGLE' ? 1 : draftGroup.max_select,
-              sort_order: gIdx,
-              is_active: true,
-              preference_key: draftGroup.preference_key || null,
-            }),
+            body: JSON.stringify(payload),
           });
-          if (gRes.ok) {
-            const createdGroup = (await gRes.json()) as { id: string };
-            for (let oIdx = 0; oIdx < draftGroup.options.length; oIdx++) {
-              const opt = draftGroup.options[oIdx]!;
-              await consoleAuthFetch('/api/v1/console/menu/modifiers', {
+
+          if (!res.ok) {
+            const errBody = (await res.json().catch(() => null)) as { detail?: string; message?: string } | null;
+            notify(`⚠️ ${errBody?.detail || errBody?.message || 'Failed to save menu item.'}`);
+            return;
+          }
+
+          const saved = (await res.json()) as { id: string };
+          const targetItemId = saved.id || editingSnapshot?.id;
+
+          if (targetItemId && pendingPhotoSnap) {
+            const photoRes = await consoleAuthFetch(
+              `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/photo`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ data_url: pendingPhotoSnap }),
+              },
+            );
+            if (!photoRes.ok) {
+              notify('⚠️ Dish saved, but food photo upload failed.');
+              await fetchCatalog();
+              return;
+            }
+          } else if (targetItemId && clearPhotoSnap && !pendingPhotoSnap) {
+            await consoleAuthFetch(
+              `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/photo`,
+              { method: 'DELETE' },
+            );
+          }
+
+          if (
+            targetItemId &&
+            (itemIsComboSnap ||
+              Boolean(editingSnapshot?.is_combo) ||
+              (editingSnapshot?.comboComponents?.length ?? 0) > 0)
+          ) {
+            const comboRes = await consoleAuthFetch(
+              `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/combo-components`,
+              {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  ...(outletId ? { outlet_id: outletId } : {}),
+                  components: itemIsComboSnap
+                    ? draftComboSnap.map((c, idx) => ({ ...c, sort_order: idx }))
+                    : [],
+                }),
+              },
+            );
+            if (!comboRes.ok) {
+              notify('⚠️ Dish saved, but combo components failed to update.');
+              await fetchCatalog();
+              return;
+            }
+          }
+
+          if (!editingSnapshot && targetItemId) {
+            for (const groupId of draftAttachedSnap) {
+              await consoleAuthFetch(
+                `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
+                { method: 'POST' },
+              );
+            }
+            for (let gIdx = 0; gIdx < draftNewGroupsSnap.length; gIdx++) {
+              const draftGroup = draftNewGroupsSnap[gIdx]!;
+              const gRes = await consoleAuthFetch('/api/v1/console/menu/modifier-groups', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                  group_id: createdGroup.id,
-                  name: opt.name.trim(),
-                  price_paise: opt.price_paise,
-                  is_default: opt.is_default,
-                  is_available: opt.is_available,
-                  sort_order: oIdx,
-                  preference_value: opt.preference_value || null,
+                  ...(outletId ? { outlet_id: outletId } : {}),
+                  name: draftGroup.name.trim(),
+                  selection_type: draftGroup.selection_type,
+                  is_required: draftGroup.is_required,
+                  min_select: draftGroup.min_select,
+                  max_select: draftGroup.selection_type === 'SINGLE' ? 1 : draftGroup.max_select,
+                  sort_order: gIdx,
+                  is_active: true,
+                  preference_key: draftGroup.preference_key || null,
                 }),
               });
+              if (gRes.ok) {
+                const createdGroup = (await gRes.json()) as { id: string };
+                for (let oIdx = 0; oIdx < draftGroup.options.length; oIdx++) {
+                  const opt = draftGroup.options[oIdx]!;
+                  await consoleAuthFetch('/api/v1/console/menu/modifiers', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      group_id: createdGroup.id,
+                      name: opt.name.trim(),
+                      price_paise: opt.price_paise,
+                      is_default: opt.is_default,
+                      is_available: opt.is_available,
+                      sort_order: oIdx,
+                      preference_value: opt.preference_value || null,
+                    }),
+                  });
+                }
+                await consoleAuthFetch(
+                  `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/modifier-groups/${encodeURIComponent(createdGroup.id)}`,
+                  { method: 'POST' },
+                );
+              }
             }
-            await consoleAuthFetch(
-              `/api/v1/console/menu/items/${encodeURIComponent(targetItemId)}/modifier-groups/${encodeURIComponent(createdGroup.id)}`,
-              { method: 'POST' },
-            );
           }
+
+          await Promise.all([fetchCatalog(), fetchModifierGroups()]);
+          notify(`✅ ${editingSnapshot ? 'Updated' : 'Added'} dish: ${itemNameSnap}`);
+        } catch {
+          notify('⚠️ Network error while saving dish.');
+        } finally {
+          setSaving(false);
         }
-      }
-
-      await Promise.all([fetchCatalog(), fetchModifierGroups()]);
-      setShowItemModal(false);
-      notify(`✅ ${editingItem ? 'Updated' : 'Added'} dish: ${itemName.trim()}`);
-    } catch {
-      setModalError('Network error while saving dish.');
-    } finally {
-      setSaving(false);
-    }
+      },
+    });
   };
 
-  const handleToggleAvailability = async (item: ApiMenuItem) => {
+  const handleToggleAvailability = (item: ApiMenuItem) => {
     const next = !item.is_available;
-    const res = await consoleAuthFetch(`/api/v1/console/menu/items/${encodeURIComponent(item.id)}/stock`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ is_available: next }),
+    setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, is_available: next } : it)));
+    scheduleUndoableAction({
+      id: `menu-stock-${item.id}`,
+      label: `${next ? 'Mark In Stock' : 'Mark Out of Stock'}: ${item.name}`,
+      onUndo: () => {
+        setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, is_available: !next } : it)));
+      },
+      onExecute: async () => {
+        const res = await consoleAuthFetch(`/api/v1/console/menu/items/${encodeURIComponent(item.id)}/stock`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_available: next }),
+        });
+        if (res.ok) {
+          notify(`${next ? '✅ Marked available' : '🚫 Marked Out of Stock'}: ${item.name}`);
+        } else {
+          setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, is_available: !next } : it)));
+          notify('⚠️ Failed to update item stock status.');
+        }
+      },
     });
-    if (res.ok) {
-      setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, is_available: next } : it)));
-      notify(`${next ? '✅ Marked available' : '🚫 Marked 86 / Out of Stock'}: ${item.name}`);
-    } else {
-      notify('⚠️ Failed to update item stock status.');
-    }
   };
 
-  const handleArchiveItem = async (item: ApiMenuItem) => {
-    if (!confirm(`Remove "${item.name}" from the digital menu?`)) return;
-    const res = await consoleAuthFetch(`/api/v1/console/menu/items/${encodeURIComponent(item.id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ is_active: false }),
+  const handleArchiveItem = (item: ApiMenuItem) => {
+    const prevItems = items;
+    setItems((prev) => prev.filter((it) => it.id !== item.id));
+    scheduleUndoableAction({
+      id: `menu-archive-${item.id}`,
+      label: `Remove Dish: ${item.name}`,
+      onUndo: () => setItems(prevItems),
+      onExecute: async () => {
+        const res = await consoleAuthFetch(`/api/v1/console/menu/items/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_active: false }),
+        });
+        if (res.ok) {
+          notify(`🗑️ Removed "${item.name}" from menu`);
+        } else {
+          setItems(prevItems);
+          notify('⚠️ Failed to archive menu item.');
+        }
+      },
     });
-    if (res.ok) {
-      setItems((prev) => prev.filter((it) => it.id !== item.id));
-      notify(`🗑️ Removed "${item.name}" from menu`);
-    } else {
-      notify('⚠️ Failed to archive menu item.');
-    }
   };
 
-  const handleSaveCategory = async (e: React.FormEvent) => {
+  const handleSaveCategory = (e: React.FormEvent) => {
     e.preventDefault();
     setCatError('');
     if (!catName.trim()) {
       setCatError('Category name is required.');
       return;
     }
+    const editingCatSnap = editingCategory;
+    const catNameSnap = catName.trim();
     const sortOrderNum = Number.parseInt(catSortOrder || '0', 10) || 0;
-    try {
-      if (editingCategory) {
-        const res = await consoleAuthFetch(
-          `/api/v1/console/menu/categories/${encodeURIComponent(editingCategory.id)}`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: catName.trim(),
+    const gstRateNum = catGstRateBps.trim() ? Number.parseInt(catGstRateBps, 10) : null;
+    setShowCategoryModal(false);
+
+    scheduleUndoableAction({
+      id: `menu-save-cat-${editingCatSnap?.id || catNameSnap}`,
+      label: `${editingCatSnap ? 'Rename' : 'Create'} Category: ${catNameSnap}`,
+      onExecute: async () => {
+        try {
+          if (editingCatSnap) {
+            const res = await consoleAuthFetch(
+              `/api/v1/console/menu/categories/${encodeURIComponent(editingCatSnap.id)}`,
+              {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  name: catNameSnap,
+                  sort_order: sortOrderNum,
+                  gst_rate_bps: gstRateNum,
+                }),
+              },
+            );
+            if (!res.ok) {
+              const err = (await res.json().catch(() => null)) as { detail?: string } | null;
+              notify(`⚠️ ${err?.detail || 'Failed to update category.'}`);
+              return;
+            }
+            notify(`✅ Updated category: ${catNameSnap}`);
+          } else {
+            const payload: Record<string, unknown> = {
+              name: catNameSnap,
               sort_order: sortOrderNum,
-            }),
-          },
-        );
-        if (!res.ok) {
-          const err = (await res.json().catch(() => null)) as { detail?: string } | null;
-          setCatError(err?.detail || 'Failed to update category.');
-          return;
+              gst_rate_bps: gstRateNum,
+            };
+            if (outletId) payload['outlet_id'] = outletId;
+            const res = await consoleAuthFetch('/api/v1/console/menu/categories', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+              const err = (await res.json().catch(() => null)) as { detail?: string } | null;
+              notify(`⚠️ ${err?.detail || 'Failed to create category.'}`);
+              return;
+            }
+            notify(`✅ Created category: ${catNameSnap}`);
+          }
+          await fetchCatalog();
+        } catch {
+          notify('⚠️ Network error while saving category.');
         }
-        notify(`✅ Renamed category to: ${catName.trim()}`);
-      } else {
-        const payload: Record<string, unknown> = {
-          name: catName.trim(),
-          sort_order: sortOrderNum,
-        };
-        if (outletId) payload['outlet_id'] = outletId;
-        const res = await consoleAuthFetch('/api/v1/console/menu/categories', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) {
-          const err = (await res.json().catch(() => null)) as { detail?: string } | null;
-          setCatError(err?.detail || 'Failed to create category.');
-          return;
-        }
-        notify(`✅ Created category: ${catName.trim()}`);
-      }
-      setShowCategoryModal(false);
-      await fetchCatalog();
-    } catch {
-      setCatError('Network error while saving category.');
-    }
+      },
+    });
   };
 
   // ─── Inline Customization / Modifier & Combo Handlers ──────────────────────────
@@ -769,26 +901,31 @@ export default function MenuCatalogManager({
     }
   };
 
-  const handleDeleteGroupInline = async (group: ApiModifierGroup) => {
-    if (!confirm(`Delete customization group "${group.name}"? This removes it from all dishes.`)) return;
-    const res = await consoleAuthFetch(
-      `/api/v1/console/menu/modifier-groups/${encodeURIComponent(group.id)}`,
-      { method: 'DELETE' },
-    );
-    if (res.ok) {
-      await fetchModifierGroups();
-      if (editingItem) {
-        await refreshEditingItemFromServer(editingItem.id);
-      } else {
-        setDraftAttachedGroupIds((prev) => prev.filter((id) => id !== group.id));
-      }
-      notify(`🗑️ Deleted customization group: ${group.name}`);
-    } else {
-      notify('⚠️ Could not delete modifier group.');
-    }
+  const handleDeleteGroupInline = (group: ApiModifierGroup) => {
+    scheduleUndoableAction({
+      id: `menu-del-grp-${group.id}`,
+      label: `Delete Customization Group: ${group.name}`,
+      onExecute: async () => {
+        const res = await consoleAuthFetch(
+          `/api/v1/console/menu/modifier-groups/${encodeURIComponent(group.id)}`,
+          { method: 'DELETE' },
+        );
+        if (res.ok) {
+          await fetchModifierGroups();
+          if (editingItem) {
+            await refreshEditingItemFromServer(editingItem.id);
+          } else {
+            setDraftAttachedGroupIds((prev) => prev.filter((id) => id !== group.id));
+          }
+          notify(`🗑️ Deleted customization group: ${group.name}`);
+        } else {
+          notify('⚠️ Could not delete modifier group.');
+        }
+      },
+    });
   };
 
-  const handleAttachGroupToDish = async (itemId: string | null, groupId: string) => {
+  const handleAttachGroupToDish = (itemId: string | null, groupId: string) => {
     if (!groupId) return;
     if (!itemId) {
       if (!draftAttachedGroupIds.includes(groupId)) {
@@ -798,83 +935,106 @@ export default function MenuCatalogManager({
       notify('✅ Queued customization group for new dish.');
       return;
     }
-    const res = await consoleAuthFetch(
-      `/api/v1/console/menu/items/${encodeURIComponent(itemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
-      { method: 'POST' },
-    );
-    if (res.ok) {
-      await refreshEditingItemFromServer(itemId);
-      setSelectedGroupToAttach('');
-      notify('✅ Attached customization group to dish.');
-    } else {
-      notify('⚠️ Could not attach customization group.');
-    }
+    setSelectedGroupToAttach('');
+    scheduleUndoableAction({
+      id: `menu-attach-grp-${itemId}-${groupId}`,
+      label: 'Attach Customization Group to Dish',
+      onExecute: async () => {
+        const res = await consoleAuthFetch(
+          `/api/v1/console/menu/items/${encodeURIComponent(itemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
+          { method: 'POST' },
+        );
+        if (res.ok) {
+          await refreshEditingItemFromServer(itemId);
+          notify('✅ Attached customization group to dish.');
+        } else {
+          notify('⚠️ Could not attach customization group.');
+        }
+      },
+    });
   };
 
-  const handleDetachGroupFromDish = async (itemId: string | null, groupId: string) => {
+  const handleDetachGroupFromDish = (itemId: string | null, groupId: string) => {
     if (!itemId) {
       setDraftAttachedGroupIds((prev) => prev.filter((id) => id !== groupId));
       notify('🗑️ Removed group from new dish.');
       return;
     }
-    const res = await consoleAuthFetch(
-      `/api/v1/console/menu/items/${encodeURIComponent(itemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
-      { method: 'DELETE' },
-    );
-    if (res.ok) {
-      await fetchCatalog();
-      if (editingItem) {
-        setEditingItem({
-          ...editingItem,
-          modifier_groups: (editingItem.modifier_groups || []).filter((g) => g.id !== groupId),
-        });
-      }
-      notify('🗑️ Detached customization group from dish.');
-    } else {
-      notify('⚠️ Could not detach customization group.');
+    const prevEditing = editingItem;
+    if (editingItem) {
+      setEditingItem({
+        ...editingItem,
+        modifier_groups: (editingItem.modifier_groups || []).filter((g) => g.id !== groupId),
+      });
     }
+    scheduleUndoableAction({
+      id: `menu-detach-grp-${itemId}-${groupId}`,
+      label: 'Detach Customization Group from Dish',
+      onUndo: () => setEditingItem(prevEditing),
+      onExecute: async () => {
+        const res = await consoleAuthFetch(
+          `/api/v1/console/menu/items/${encodeURIComponent(itemId)}/modifier-groups/${encodeURIComponent(groupId)}`,
+          { method: 'DELETE' },
+        );
+        if (res.ok) {
+          await fetchCatalog();
+          notify('🗑️ Detached customization group from dish.');
+        } else {
+          setEditingItem(prevEditing);
+          notify('⚠️ Could not detach customization group.');
+        }
+      },
+    });
   };
 
-  const handleCreateOption = async (groupId: string) => {
+  const handleCreateOption = (groupId: string) => {
     const data = newOptionData[groupId];
     if (!data || !data.name.trim()) {
       notify('⚠️ Option name is required.');
       return;
     }
+    const optNameSnap = data.name.trim();
     const pricePaise = rupeesInputToPaise(data.priceRupees || '0');
+    const prefValSnap = data.preferenceValue || null;
+    setNewOptionData((prev) => ({
+      ...prev,
+      [groupId]: { name: '', priceRupees: '0', preferenceValue: '' },
+    }));
 
-    const res = await consoleAuthFetch('/api/v1/console/menu/modifiers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        group_id: groupId,
-        name: data.name.trim(),
-        price_paise: pricePaise,
-        is_default: false,
-        is_available: true,
-        sort_order: 0,
-        preference_value: data.preferenceValue || null,
-      }),
+    scheduleUndoableAction({
+      id: `menu-create-opt-${groupId}-${optNameSnap}`,
+      label: `Add Option: ${optNameSnap}`,
+      onExecute: async () => {
+        const res = await consoleAuthFetch('/api/v1/console/menu/modifiers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            group_id: groupId,
+            name: optNameSnap,
+            price_paise: pricePaise,
+            is_default: false,
+            is_available: true,
+            sort_order: 0,
+            preference_value: prefValSnap,
+          }),
+        });
+
+        if (res.ok) {
+          await fetchModifierGroups();
+          if (editingItem) {
+            await refreshEditingItemFromServer(editingItem.id);
+          } else {
+            await fetchCatalog();
+          }
+          notify(`✅ Added option: ${optNameSnap} (₹${paiseToRupeesInput(pricePaise)})`);
+        } else {
+          notify('⚠️ Failed to add option.');
+        }
+      },
     });
-
-    if (res.ok) {
-      setNewOptionData((prev) => ({
-        ...prev,
-        [groupId]: { name: '', priceRupees: '0', preferenceValue: '' },
-      }));
-      await fetchModifierGroups();
-      if (editingItem) {
-        await refreshEditingItemFromServer(editingItem.id);
-      } else {
-        await fetchCatalog();
-      }
-      notify(`✅ Added option: ${data.name.trim()} (₹${paiseToRupeesInput(pricePaise)})`);
-    } else {
-      notify('⚠️ Failed to add option.');
-    }
   };
 
-  const handleUpdateOption = async (
+  const handleUpdateOption = (
     optionId: string,
     updates: Partial<{
       name: string;
@@ -884,40 +1044,51 @@ export default function MenuCatalogManager({
       preference_value: string | null;
     }>,
   ) => {
-    const res = await consoleAuthFetch(`/api/v1/console/menu/modifiers/${encodeURIComponent(optionId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
+    scheduleUndoableAction({
+      id: `menu-upd-opt-${optionId}`,
+      label: `Update Option ${updates.name || ''}`.trim(),
+      onExecute: async () => {
+        const res = await consoleAuthFetch(`/api/v1/console/menu/modifiers/${encodeURIComponent(optionId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updates),
+        });
+        if (res.ok) {
+          await fetchModifierGroups();
+          if (editingItem) {
+            await refreshEditingItemFromServer(editingItem.id);
+          } else {
+            await fetchCatalog();
+          }
+          notify('✅ Customization option updated.');
+        } else {
+          notify('⚠️ Failed to update option.');
+        }
+      },
     });
-    if (res.ok) {
-      await fetchModifierGroups();
-      if (editingItem) {
-        await refreshEditingItemFromServer(editingItem.id);
-      } else {
-        await fetchCatalog();
-      }
-      notify('✅ Customization option updated.');
-    } else {
-      notify('⚠️ Failed to update option.');
-    }
   };
 
-  const handleDeleteOption = async (optionId: string) => {
-    if (!confirm('Delete this customization option?')) return;
-    const res = await consoleAuthFetch(`/api/v1/console/menu/modifiers/${encodeURIComponent(optionId)}`, {
-      method: 'DELETE',
+  const handleDeleteOption = (optionId: string) => {
+    scheduleUndoableAction({
+      id: `menu-del-opt-${optionId}`,
+      label: 'Delete Customization Option',
+      onExecute: async () => {
+        const res = await consoleAuthFetch(`/api/v1/console/menu/modifiers/${encodeURIComponent(optionId)}`, {
+          method: 'DELETE',
+        });
+        if (res.ok) {
+          await fetchModifierGroups();
+          if (editingItem) {
+            await refreshEditingItemFromServer(editingItem.id);
+          } else {
+            await fetchCatalog();
+          }
+          notify('🗑️ Deleted customization option.');
+        } else {
+          notify('⚠️ Failed to delete option.');
+        }
+      },
     });
-    if (res.ok) {
-      await fetchModifierGroups();
-      if (editingItem) {
-        await refreshEditingItemFromServer(editingItem.id);
-      } else {
-        await fetchCatalog();
-      }
-      notify('🗑️ Deleted customization option.');
-    } else {
-      notify('⚠️ Failed to delete option.');
-    }
   };
 
   const handleAddDraftGroupOption = (groupTempId: string) => {
@@ -1007,6 +1178,7 @@ export default function MenuCatalogManager({
               setEditingCategory(null);
               setCatName('');
               setCatSortOrder(String(categories.length + 1));
+              setCatGstRateBps('');
               setCatError('');
               setShowCategoryModal(true);
             }}
@@ -1084,6 +1256,11 @@ export default function MenuCatalogManager({
                       setEditingCategory(cat);
                       setCatName(cat.name);
                       setCatSortOrder(String(cat.sort_order ?? 0));
+                      setCatGstRateBps(
+                        cat.gst_rate_bps !== null && cat.gst_rate_bps !== undefined
+                          ? String(cat.gst_rate_bps)
+                          : '',
+                      );
                       setCatError('');
                       setShowCategoryModal(true);
                     }}
@@ -1104,18 +1281,28 @@ export default function MenuCatalogManager({
                   <button
                     type="button"
                     title="Remove empty category"
-                    onClick={async () => {
-                      if (!confirm(`Delete empty category "${cat.name}"?`)) return;
-                      const res = await consoleAuthFetch(`/api/v1/console/menu/categories/${encodeURIComponent(cat.id)}`, {
-                        method: 'DELETE',
+                    onClick={() => {
+                      const prevCats = categories;
+                      setCategories((prev) => prev.filter((c) => c.id !== cat.id));
+                      scheduleUndoableAction({
+                        id: `menu-delete-cat-${cat.id}`,
+                        label: `Remove Category: ${cat.name}`,
+                        onUndo: () => setCategories(prevCats),
+                        onExecute: async () => {
+                          const res = await consoleAuthFetch(
+                            `/api/v1/console/menu/categories/${encodeURIComponent(cat.id)}`,
+                            { method: 'DELETE' },
+                          );
+                          if (res.ok) {
+                            setSelectedCategoryId('ALL');
+                            await fetchCatalog();
+                            notify(`🗑️ Category "${cat.name}" removed.`);
+                          } else {
+                            setCategories(prevCats);
+                            notify('⚠️ Could not remove category.');
+                          }
+                        },
                       });
-                      if (res.ok) {
-                        setSelectedCategoryId('ALL');
-                        await fetchCatalog();
-                        notify(`🗑️ Category "${cat.name}" removed.`);
-                      } else {
-                        notify('⚠️ Could not remove category.');
-                      }
                     }}
                     style={{
                       padding: '6px 8px',
@@ -1223,6 +1410,28 @@ export default function MenuCatalogManager({
                                     COMBO ({item.comboComponents?.length ?? 0})
                                   </span>
                                 )}
+                                {(() => {
+                                  const stId = item.station_id ?? item.stationId;
+                                  const stMatch = stId ? kitchenStations.find((s) => s.id === stId) : undefined;
+                                  const stName = item.station_name || item.stationName || stMatch?.name;
+                                  if (!stName) return null;
+                                  const stColor = item.station_color || item.stationColor || stMatch?.colorHex || '#38bdf8';
+                                  return (
+                                    <span
+                                      style={{
+                                        background: `${stColor}22`,
+                                        color: stColor,
+                                        border: `1px solid ${stColor}55`,
+                                        borderRadius: '4px',
+                                        padding: '1px 6px',
+                                        fontSize: '0.68rem',
+                                        fontWeight: 800,
+                                      }}
+                                    >
+                                      🍳 {stName}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                               {item.description_i18n?.['en'] && (
                                 <div style={{ fontSize: '0.78rem', color: '#94a3b8', maxWidth: '320px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -1304,7 +1513,7 @@ export default function MenuCatalogManager({
                               border: `1px solid ${item.is_available ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
                             }}
                           >
-                            {item.is_available ? 'In Stock' : '86 Stock'}
+                            {item.is_available ? 'In Stock' : 'Out of Stock'}
                           </button>
                         </td>
                         <td style={{ textAlign: 'right' }}>
@@ -1585,6 +1794,67 @@ export default function MenuCatalogManager({
                 </div>
               </div>
 
+              <div>
+                <label className="form-label" htmlFor="dish-gst-rate">
+                  GST Rate Override (Optional)
+                </label>
+                <select
+                  id="dish-gst-rate"
+                  value={itemGstRateBps}
+                  onChange={(e) => setItemGstRateBps(e.target.value)}
+                  className="form-input"
+                >
+                  <option value="">Inherit Category / Outlet Default</option>
+                  <option value="0">0% (Exempt / Nil)</option>
+                  <option value="500">5% GST</option>
+                  <option value="1200">12% GST</option>
+                  <option value="1800">18% GST</option>
+                  <option value="2800">28% GST</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="form-label" htmlFor="dish-default-serve-timing">
+                  KDS Default Serve Timing
+                </label>
+                <select
+                  id="dish-default-serve-timing"
+                  value={itemDefaultServeTiming}
+                  onChange={(e) =>
+                    setItemDefaultServeTiming(
+                      e.target.value === 'SERVE_LATER' ? 'SERVE_LATER' : 'IMMEDIATE',
+                    )
+                  }
+                  className="form-input"
+                >
+                  <option value="IMMEDIATE">🔥 Immediate — Fire with Course / Coolers Now</option>
+                  <option value="SERVE_LATER">🍨 Serve Later — Hold Until Mains Finish</option>
+                </select>
+              </div>
+
+              {(kitchenStations.length > 0 || itemStationId) && (
+                <div>
+                  <label className="form-label" htmlFor="dish-kitchen-station">
+                    Kitchen Station Routing (KDS)
+                  </label>
+                  <select
+                    id="dish-kitchen-station"
+                    value={itemStationId}
+                    onChange={(e) => setItemStationId(e.target.value)}
+                    className="form-input"
+                  >
+                    <option value="">Unassigned (General Kitchen / All Screens)</option>
+                    {kitchenStations
+                      .filter((st) => st.isActive || st.id === itemStationId)
+                      .map((st) => (
+                        <option key={st.id} value={st.id}>
+                          {st.name} ({st.code})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', color: '#cbd5e1', cursor: 'pointer' }}>
                   <input
@@ -1592,7 +1862,7 @@ export default function MenuCatalogManager({
                     checked={itemIsAvailable}
                     onChange={(e) => setItemIsAvailable(e.target.checked)}
                   />
-                  Item Currently Available (uncheck to mark 86 Out of Stock)
+                  Item Currently Available (uncheck to mark Out of Stock)
                 </label>
 
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', fontWeight: 700, color: '#fbbf24', cursor: 'pointer' }}>
@@ -2498,6 +2768,21 @@ export default function MenuCatalogManager({
                   onChange={(e) => setCatSortOrder(e.target.value)}
                   className="form-input"
                 />
+              </div>
+              <div>
+                <label className="form-label">Category GST Rate Override (Optional)</label>
+                <select
+                  value={catGstRateBps}
+                  onChange={(e) => setCatGstRateBps(e.target.value)}
+                  className="form-input"
+                >
+                  <option value="">Inherit Outlet Default</option>
+                  <option value="0">0% (Exempt / Nil)</option>
+                  <option value="500">5% GST</option>
+                  <option value="1200">12% GST</option>
+                  <option value="1800">18% GST</option>
+                  <option value="2800">28% GST</option>
+                </select>
               </div>
               <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
                 <button type="submit" className="btn-primary" style={{ flex: 1 }}>
