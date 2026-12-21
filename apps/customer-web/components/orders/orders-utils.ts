@@ -185,10 +185,28 @@ export function getCourseBadge(seq?: number): {
   }
 }
 
+function isTrackedPaidOrPostpaidOrder(ord: TableOrderRecord): boolean {
+  if (
+    ord.status === 'AWAITING_PAYMENT' ||
+    ord.status === 'PAYMENT_FAILED' ||
+    ord.status === 'PAYMENT_CANCELLED' ||
+    ord.status === 'PAYMENT_EXPIRED'
+  ) {
+    return false;
+  }
+  if (ord.payment_status === 'PAID' || ord.payment_method === 'CASH_APPROVED') {
+    return true;
+  }
+  return (
+    ord.payment_status === 'POSTPAID_OPEN' &&
+    (!ord.order_type || ord.order_type === 'DINE_IN')
+  );
+}
+
 /**
  * Flattens multi-quantity session orders into individual granular plates with
  * per-plate modifiers, minor-unit (paise) pricing, and on-hold states.
- * Rule: Only PAID / Confirmed orders are tracked.
+ * Rule: Tracked orders must be PAID, CASH_APPROVED, or active DINE_IN POSTPAID_OPEN.
  */
 export function flattenPlates(
   sessionOrders: TableOrderRecord[],
@@ -198,11 +216,9 @@ export function flattenPlates(
   const list: FlattenedPlateItem[] = [];
 
   sessionOrders.forEach((ord) => {
-    // Strict rule (Zero-Leak Payment Gate): Only orders with payment_status === 'PAID' or approved cash are tracked
+    // Strict rule (Zero-Leak Payment Gate): Exclude unpaid/awaiting/failed checkouts
+    if (!isTrackedPaidOrPostpaidOrder(ord)) return;
     const isPaid = ord.payment_status === 'PAID' || ord.payment_method === 'CASH_APPROVED';
-
-    // Strict rule: Only paid orders are visible in this section.
-    if (!isPaid) return;
 
     const canonicalDisplayId =
       ord.displayId ||
@@ -232,12 +248,109 @@ export function flattenPlates(
       const rawHoldStatus = it.hold_status;
 
       // Calculate minor unit base price per plate (paise)
+      const isDecomposedComboRow = Boolean(it.combo_component_item_id || it.combo_group_id);
       const basePricePaise =
         it.unit_price_paise || (it.line_total_paise ? Math.round(it.line_total_paise / qty) : 0);
-      const plateTotalPaise = basePricePaise + modsTotalPaise;
+      const plateTotalPaise = isDecomposedComboRow ? basePricePaise : basePricePaise + modsTotalPaise;
 
       const dinerId = it.dinerId ?? it.diner_id ?? ord.dinerId ?? ord.diner_id ?? null;
       const dinerLabel = it.dinerLabel ?? it.diner_label ?? ord.dinerLabel ?? ord.diner_label ?? null;
+
+      const isLegacyPacked =
+        !isDecomposedComboRow &&
+        Array.isArray(it.combo_selections) &&
+        it.combo_selections.length > 0;
+
+      if (isLegacyPacked && Array.isArray(it.combo_selections)) {
+        const individualItemStatus =
+          it.status || (ord.status === 'CANCELLED' ? 'CANCELLED' : ord.status === 'SERVED' ? 'SERVED' : 'CONFIRMED');
+        const isPlateServed = individualItemStatus === 'SERVED';
+        const isPlateCancelled = individualItemStatus === 'CANCELLED';
+        const isScheduledWait = rawHoldStatus === 'SCHEDULED_WAIT';
+        const isReleased =
+          Boolean(releasedHoldPlateKeys[`${ord.id}-${it.id}-1`]) ||
+          Boolean(it.notes && it.notes.includes('[RELEASED_TO_KITCHEN]')) ||
+          rawHoldStatus === 'RELEASED';
+        const isOnHold =
+          !isPlateServed &&
+          !isPlateCancelled &&
+          !isReleased &&
+          (rawHoldStatus === 'SERVE_LATER_HOLD' || (!rawHoldStatus && isPostMeal));
+        const resolvedHoldStatus: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED' =
+          isReleased
+            ? 'RELEASED'
+            : isOnHold
+            ? 'SERVE_LATER_HOLD'
+            : isScheduledWait
+            ? 'SCHEDULED_WAIT'
+            : (rawHoldStatus || 'ACTIVE');
+
+        const activeComps = it.combo_selections.filter((c) => c && (c.quantity ?? 0) > 0);
+        const totalUnits = activeComps.reduce((s, c) => s + Math.max(1, c.quantity || 1) * qty, 0) || 1;
+        const totalLinePaise = it.line_total_paise || basePricePaise * qty;
+        const unitShare = Math.floor(totalLinePaise / totalUnits);
+        let remainderPaise = totalLinePaise - unitShare * totalUnits;
+
+        for (let boxIdx = 1; boxIdx <= qty; boxIdx++) {
+          for (const comp of activeComps) {
+            const compQty = Math.max(1, comp.quantity || 1);
+            for (let cPlateIdx = 1; cPlateIdx <= compQty; cPlateIdx++) {
+              const compPlateMeta = comp.plates?.[cPlateIdx - 1];
+              const share = unitShare + (remainderPaise > 0 ? 1 : 0);
+              if (remainderPaise > 0) remainderPaise--;
+              const compName = comp.name || comp.component_item_id;
+              const compPortion: 'FULL' | 'HALF' = compPlateMeta?.portion === 'HALF' ? 'HALF' : 'FULL';
+              const compMods = Array.isArray(compPlateMeta?.modifiers) ? compPlateMeta.modifiers : [];
+
+              list.push({
+                plateKey: `${ord.id}-${it.id}-legacy-${boxIdx}-${comp.component_item_id}-${cPlateIdx}`,
+                orderId: ord.id,
+                orderNumber,
+                displayId: canonicalDisplayId,
+                dinerId,
+                dinerLabel: compPlateMeta?.diner_label ?? dinerLabel,
+                tableId: it.target_table_id || null,
+                tableNumber: it.target_table_number || ord.table_number || selectedTable || '--',
+                orderCreatedAt: ord.created_at,
+                itemCreatedAt: it.created_at || ord.created_at,
+                orderStatus: isPlateServed ? 'SERVED' : isPlateCancelled ? 'CANCELLED' : ord.status,
+                isPaid,
+                paymentMethod: ord.payment_method || (isPaid ? 'UPI' : null),
+                paymentSettledAt: ord.payment_settled_at || (isPaid ? ord.created_at : null),
+                itemId: it.id,
+                itemName: compName,
+                plateName: compQty > 1 ? `Plate ${cPlateIdx}` : 'Plate 1',
+                portion: compPortion,
+                plateIndex: cPlateIdx,
+                totalPlatesForLine: compQty,
+                basePricePaise: share,
+                modifiers: compMods,
+                modifiersTotalPaise: 0,
+                plateTotalPaise: share,
+                spiceLevel: parsed.spiceLevel,
+                kitchenNote: compPlateMeta?.notes || null,
+                rawNotes: it.notes,
+                isOnHold,
+                itemStatus: individualItemStatus,
+                courseSequence,
+                prepTimeMinutes,
+                targetFireAt,
+                holdStatus: resolvedHoldStatus,
+                isScheduledWait,
+                isComboItem: true,
+                comboName: it.combo_name || it.name_snapshot,
+                parentComboItemId: it.parent_combo_item_id || null,
+                comboComponentItemId: comp.component_item_id,
+                isLegacyPackedCombo: true,
+                dinerProfileId: compPlateMeta?.diner_profile_id ?? it.diner_profile_id ?? null,
+                orderType: ord.order_type || 'DINE_IN',
+                scheduledFor: ord.scheduled_for || null,
+              });
+            }
+          }
+        }
+        return;
+      }
 
       for (let pIdx = 1; pIdx <= qty; pIdx++) {
         let resolvedPlateName: string;
@@ -298,7 +411,7 @@ export function flattenPlates(
           itemId: it.id,
           itemName: it.name_snapshot,
           plateName: resolvedPlateName,
-          portion: parsed.portion,
+          portion: it.portion === 'HALF' ? 'HALF' : parsed.portion,
           plateIndex: pIdx,
           totalPlatesForLine: qty,
           basePricePaise,
@@ -317,12 +430,15 @@ export function flattenPlates(
           isScheduledWait,
           isComboItem: Boolean(it.is_combo_item),
           comboName: it.combo_name || null,
+          comboGroupId: it.combo_group_id || null,
+          parentComboItemId: it.parent_combo_item_id || null,
+          comboComponentItemId: it.combo_component_item_id || null,
           dinerProfileId: it.diner_profile_id || null,
           ...(Array.isArray(it.combo_selections) && it.combo_selections.length > 0
             ? {
                 comboSelections: it.combo_selections.map((comp) => ({
                   componentItemId: comp.component_item_id,
-                  componentName: comp.component_item_id,
+                  componentName: comp.name || comp.component_item_id,
                   quantity: comp.quantity,
                   plates: (comp.plates || []).map((pl) => ({
                     portion: pl.portion || 'FULL',
@@ -420,7 +536,7 @@ export function getDishStatusBadge(
   }
   if (itemStatus === 'READY') {
     return {
-      label: '🍽️ Ready on Pass',
+      label: '🛵 Ready · On the Way',
       bg: 'rgba(16, 185, 129, 0.2)',
       color: '#34d399',
       border: 'rgba(16, 185, 129, 0.4)',
@@ -429,7 +545,7 @@ export function getDishStatusBadge(
   }
   if (itemStatus === 'PREPARING') {
     return {
-      label: '🔥 Cooking',
+      label: '🔥 Cooking Now',
       bg: 'rgba(245, 158, 11, 0.2)',
       color: '#fbbf24',
       border: 'rgba(245, 158, 11, 0.4)',
@@ -438,7 +554,7 @@ export function getDishStatusBadge(
   }
   if (holdStatus === 'SERVE_LATER_HOLD') {
     return {
-      label: '⏳ On Hold (Serve Later)',
+      label: '⏳ Held for Later',
       bg: 'rgba(168, 85, 247, 0.18)',
       color: '#c084fc',
       border: 'rgba(168, 85, 247, 0.35)',
@@ -455,12 +571,52 @@ export function getDishStatusBadge(
     };
   }
   return {
-    label: '📋 Queued (Waiting for Chef)',
+    label: '⏳ Waiting in Kitchen',
     bg: 'rgba(255, 255, 255, 0.08)',
     color: '#94a3b8',
     border: 'rgba(255, 255, 255, 0.15)',
     code: 'QUEUED',
   };
+}
+
+/**
+ * Splits paid customer orders cleanly into current table session orders
+ * and previous sessions' historical orders.
+ */
+export function partitionSessionAndPastOrders(
+  allOrders: TableOrderRecord[],
+  activeSessionId?: string | string[] | null,
+): {
+  currentSessionOrders: TableOrderRecord[];
+  pastSessionOrders: TableOrderRecord[];
+} {
+  const paidOrders = allOrders.filter((ord) => isTrackedPaidOrPostpaidOrder(ord));
+
+  const sessionSet = Array.isArray(activeSessionId)
+    ? new Set(activeSessionId.filter(Boolean))
+    : activeSessionId
+    ? new Set([activeSessionId])
+    : null;
+
+  if (!sessionSet || sessionSet.size === 0) {
+    return {
+      currentSessionOrders: paidOrders,
+      pastSessionOrders: [],
+    };
+  }
+
+  const currentSessionOrders: TableOrderRecord[] = [];
+  const pastSessionOrders: TableOrderRecord[] = [];
+
+  for (const ord of paidOrders) {
+    if (!ord.session_id || sessionSet.has(ord.session_id)) {
+      currentSessionOrders.push(ord);
+    } else {
+      pastSessionOrders.push(ord);
+    }
+  }
+
+  return { currentSessionOrders, pastSessionOrders };
 }
 
 /**

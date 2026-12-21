@@ -20,10 +20,30 @@ import { resolveDishImageUrl } from '../components/menu/menu-image.utils';
 import { DineInCheckoutModal, DineInBillBreakdown } from '../components/checkout/DineInCheckoutModal';
 import { CartDrawer } from '../components/cart/CartDrawer';
 import { ItemCustomizerModal } from '../components/modals/ItemCustomizerModal';
-import { buildPlaceOrderRequestBody } from '../components/modals/customizer-utils';
+import { buildPlaceOrderRequestBody, formatApiErrorMessage } from '../components/modals/customizer-utils';
 import { MenuGrid } from '../components/menu/MenuGrid';
 import { DEFAULT_CATEGORIES } from '../components/menu/menu-constants';
 import { OrdersHistoryView } from '../components/orders/OrdersHistoryView';
+import {
+  buildCanonicalServiceCallRequestBody,
+  buildWaiterCallRequestBody,
+  isCanonicalReasonList,
+  isServiceCallActiveStatus,
+  normalizeCustomerServiceCallList,
+  normalizeWaiterCallInput,
+  type CustomerServiceCallRecord,
+  type WaiterCallInput,
+} from '../components/orders/service-call-utils';
+import { TableServiceSheet } from '../components/modals/TableServiceSheet';
+import {
+  buildChefAiChatPayload,
+  formatChefAiServiceCallLabel,
+  getProposedServiceCallIcon,
+  getProposedServiceCallLabel,
+  mapProposedServiceCallToRequest,
+  normalizeProposedServiceCall,
+  type ProposedServiceCall,
+} from '../components/ai/chef-ai-utils';
 import { CustomerServeLaterModal } from '../components/orders/CustomerServeLaterModal';
 import { ServeLaterPromptModal } from '../components/modals/ServeLaterPromptModal';
 import {
@@ -31,6 +51,7 @@ import {
   filterPlatesByTab,
   deduplicateOrders,
   isDessertOrPostMealItem,
+  partitionSessionAndPastOrders,
 } from '../components/orders/orders-utils';
 import { BookingFlowModal } from '../components/booking/BookingFlowModal';
 import { CustomerAuthModal } from '../components/modals/CustomerAuthModal';
@@ -38,16 +59,23 @@ import { TableModal, getLiveTableValidation as validateLiveTable } from '../comp
 import { TopNavBar } from '../components/layout/TopNavBar';
 import { OrderTrackerBanner } from '../components/layout/OrderTrackerBanner';
 import {
+  isCustomerFeatureEnabled,
+  computeCustomerGstBreakdown,
+  type PublicOutletConfig,
+} from './lib/outlet-config';
+import {
   DEFAULT_DEV_OUTLET_ID,
   DEFAULT_DEV_ORG_ID,
   buildSignedQrTokenFromSearch,
   extractUrlTableAndOutlet,
   fetchOutletTableDirectory,
   fetchCurrentGuestSessionRemote,
+  resumeCustomerSessionRemote,
   openSignedTableSession,
   openManualTableSession,
   type GuestSessionState,
   loadGuestSession,
+  loadGuestDisplayName,
   clearGuestSession,
   loadCustomerAuth,
   saveCustomerAuth,
@@ -89,10 +117,24 @@ export default function CustomerDineInPage() {
   const setIsTableModalOpen = useOrderStore((s) => s.setIsTableModalOpen);
   const activeSessionId = useOrderStore((s) => s.activeSessionId);
   const activeTableId = useOrderStore((s) => s.activeTableId);
+  const activeTables = useOrderStore((s) => s.activeTables);
   const activeOrgId = useOrderStore((s) => s.activeOrgId || resolveTenantIds().orgId);
   const activeOutletId = useOrderStore((s) => s.activeOutletId || resolveTenantIds().outletId);
   const tablePax = useOrderStore((s) => s.tablePax);
   const setSessionDetails = useOrderStore((s) => s.setSessionDetails);
+
+  const dineInTableLabel = useMemo(() => {
+    if (activeTables.length > 1) {
+      return activeTables.map((t) => t.tableNumber).filter(Boolean).join(' + ');
+    }
+    if (activeTables.length === 1 && activeTables[0]?.tableNumber) {
+      return `Table ${activeTables[0].tableNumber}`;
+    }
+    if (selectedTable && selectedTable !== '--') {
+      return `Table ${selectedTable}`;
+    }
+    return 'Select Table';
+  }, [activeTables, selectedTable]);
 
   const setActiveSessionId = useCallback((id: string) => setSessionDetails({ sessionId: id }), [setSessionDetails]);
   const setActiveTableId = useCallback((id: string) => setSessionDetails({ tableId: id }), [setSessionDetails]);
@@ -282,6 +324,11 @@ export default function CustomerDineInPage() {
   const isCartOpen = useOrderStore((s) => s.isCartOpen);
   const setIsCartOpen = useOrderStore((s) => s.setIsCartOpen);
   const [isPlacingOrder, setIsPlacingOrder] = useState(false);
+  const pendingCheckoutOrderRef = useRef<{
+    sessionId: string;
+    cartKey: string;
+    order: any;
+  } | null>(null);
   const appliedCoupon = useOrderStore((s) => s.appliedCoupon);
   const setAppliedCoupon = useOrderStore((s) => s.setAppliedCoupon);
   const [couponInput, setCouponInput] = useState('');
@@ -308,6 +355,10 @@ export default function CustomerDineInPage() {
   // ── Item & Combo Customization State ──
   const activeCustomizingItem = useOrderStore((s) => s.customizingItem);
   const setActiveCustomizingItem = useOrderStore((s) => s.setCustomizingItem);
+  const [editingCartContext, setEditingCartContext] = useState<{
+    cartLineId: string;
+    focusedComponentId?: string | null;
+  } | null>(null);
   const activeProfileId = useOrderStore((s) => s.activeProfileId);
   const selectActiveProfile = useOrderStore((s) => s.selectActiveProfile);
   const clearActiveProfile = useOrderStore((s) => s.clearActiveProfile);
@@ -331,7 +382,7 @@ export default function CustomerDineInPage() {
   const [sessionOrders, setSessionOrders] = useState<TableOrderRecord[]>([]);
   const isOrdersHistoryOpen = useOrderStore((s) => s.isOrdersHistoryOpen);
   const setIsOrdersHistoryOpen = useOrderStore((s) => s.setIsOrdersHistoryOpen);
-  const [ordersFilterTab, setOrdersFilterTab] = useState<'PREPARING' | 'ON_HOLD' | 'SERVED' | 'CANCELLED'>('PREPARING');
+  const [ordersViewMode, setOrdersViewMode] = useState<'CURRENT' | 'PAST_HISTORY'>('CURRENT');
   const [releasedHoldPlateKeys, setReleasedHoldPlateKeys] = useState<Record<string, boolean>>(() => {
     if (typeof window === 'undefined') return {};
     try {
@@ -367,18 +418,28 @@ export default function CustomerDineInPage() {
     });
 
     let anySuccess = false;
+    const primaryPref: 'customer' | 'guest' = loadCustomerAuth()?.accessToken ? 'customer' : 'guest';
+    const fallbackPref: 'customer' | 'guest' = primaryPref === 'customer' ? 'guest' : 'customer';
+    const hasGuestToken = Boolean(loadGuestSession()?.guestSessionToken);
+    const hasCustomerToken = Boolean(loadCustomerAuth()?.accessToken);
+
     for (const pair of pairs) {
       const [orderId, itemId] = pair.split('::');
       if (orderId && itemId) {
         try {
-          const res = await customerApiFetch(
-            `/api/v1/customer/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}/release-hold`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-            },
-            { preferToken: loadCustomerAuth() ? 'customer' : 'guest' },
-          );
+          const url = `/api/v1/customer/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}/release-hold`;
+          const init: RequestInit = {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          };
+          let res = await customerApiFetch(url, init, { preferToken: primaryPref });
+          if (
+            (res.status === 401 || res.status === 403) &&
+            ((fallbackPref === 'guest' && hasGuestToken) || (fallbackPref === 'customer' && hasCustomerToken))
+          ) {
+            res = await customerApiFetch(url, init, { preferToken: fallbackPref });
+          }
           if (res.ok) {
             anySuccess = true;
           } else {
@@ -387,7 +448,7 @@ export default function CustomerDineInPage() {
             setTimeout(() => setToastMessage(null), 4000);
           }
         } catch (err) {
-          console.error('Failed to notify backend of hold release:', err);
+          console.warn('Failed to notify backend of hold release:', err);
           setToastMessage('Network error while firing dish to kitchen. Please retry.');
           setTimeout(() => setToastMessage(null), 4000);
         }
@@ -425,6 +486,7 @@ export default function CustomerDineInPage() {
   const setServeLaterPrompt = useOrderStore((s) => s.setServeLaterPrompt);
   const isBookingModalOpen = useOrderStore((s) => s.isBookingModalOpen);
   const setIsBookingModalOpen = useOrderStore((s) => s.setIsBookingModalOpen);
+  const openBookingModal = useOrderStore((s) => s.openBookingModal);
   const storeOrderType = useOrderStore((s) => s.orderType);
   const setOrderType = useOrderStore((s) => s.setOrderType);
   const [serveLaterModalDismissed, setServeLaterModalDismissed] = useState(false);
@@ -436,7 +498,11 @@ export default function CustomerDineInPage() {
     }
 
     return sessionOrders.find((ord) => {
-      if (ord.payment_status !== 'PAID') return false;
+      const isReleasedEligible =
+        ord.payment_status === 'PAID' ||
+        ord.payment_method === 'CASH_APPROVED' ||
+        (ord.payment_status === 'POSTPAID_OPEN' && ord.order_type === 'DINE_IN');
+      if (!isReleasedEligible) return false;
       const hasHeldItems = ord.items.some((it) => {
         const plateKey = `${ord.id}-${it.id}-1`;
         const isReleased =
@@ -520,11 +586,9 @@ export default function CustomerDineInPage() {
   const [editorPreferences, setEditorPreferences] = useState<Record<string, string | string[]>>({});
   const [editorNotes, setEditorNotes] = useState('');
 
-  // Payment Settlement State (sourced from Zustand store)
+  // Payment Settlement State (sourced from Zustand store — prepaid UPI only)
   const isPaymentModalOpen = useOrderStore((s) => s.isPaymentModalOpen);
   const setIsPaymentModalOpen = useOrderStore((s) => s.setIsPaymentModalOpen);
-  const selectedPaymentMethod = useOrderStore((s) => s.selectedPaymentMethod);
-  const setSelectedPaymentMethod = useOrderStore((s) => s.setSelectedPaymentMethod);
   const paymentLoading = useOrderStore((s) => s.paymentLoading);
   const setPaymentLoading = useOrderStore((s) => s.setPaymentLoading);
   const paymentQrData = useOrderStore((s) => s.paymentQrData);
@@ -540,6 +604,22 @@ export default function CustomerDineInPage() {
   const [selectedReviewTags, setSelectedReviewTags] = useState<string[]>([]);
   const [submittingReview, setSubmittingReview] = useState<boolean>(false);
   const [reviewedOrderIds, setReviewedOrderIds] = useState<Set<string>>(new Set());
+
+  // Outlet config & billing mode (strictly loaded from PostgreSQL /api/v1/public/outlet-config)
+  const [outletConfig, setOutletConfig] = useState<PublicOutletConfig | null>(null);
+  const [isPayingOpenBill, setIsPayingOpenBill] = useState(false);
+  const [isRequestingBill, setIsRequestingBill] = useState(false);
+
+  // Table Concierge Service Calls State
+  const [serviceCalls, setServiceCalls] = useState<CustomerServiceCallRecord[]>([]);
+  const [serviceCallsLoading, setServiceCallsLoading] = useState(false);
+  const [isTableServiceOpen, setIsTableServiceOpen] = useState(false);
+  const [cancellingCallId, setCancellingCallId] = useState<string | null>(null);
+  const [recallingCallId, setRecallingCallId] = useState<string | null>(null);
+  const activeServiceCallCount = useMemo(
+    () => serviceCalls.filter((c) => isServiceCallActiveStatus(c.status)).length,
+    [serviceCalls],
+  );
 
   // Chef AI Chat State
   const [isAiOpen, setIsAiOpen] = useState(false);
@@ -558,11 +638,15 @@ export default function CustomerDineInPage() {
         pricePaise: number;
         notes?: string;
       }>;
+      proposedServiceCall?: ProposedServiceCall;
+      serviceCallState?: 'IDLE' | 'SENDING' | 'SENT' | 'DISMISSED';
+      sentCallId?: string;
+      editedServiceNote?: string;
     }>
   >([
     {
       role: 'assistant',
-      text: "Namaste! I'm Chef AI at Royal Spice Bistro. 👨‍🍳 Looking for dish recommendations, spice customisations, or pairing ideas for your table?",
+      text: "Namaste! I'm Chef AI. 👨‍🍳 Looking for dish recommendations, spice customisations, or pairing ideas for your table?",
     },
   ]);
 
@@ -698,6 +782,16 @@ export default function CustomerDineInPage() {
       tableId: res.session.tableId,
       orgId: res.session.orgId,
       outletId: res.session.outletId,
+      activeTables: res.session.activeTables ?? [
+        {
+          tableId: res.session.tableId,
+          tableNumber: res.session.tableNumber || '',
+          sessionId: res.session.sessionId,
+          floorState: 'OCCUPIED',
+        },
+      ],
+      ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
+      joinCode: res.session.joinCode ?? null,
     });
     if (res.session.tableNumber) {
       useOrderStore.getState().setSelectedTable(res.session.tableNumber);
@@ -713,8 +807,9 @@ export default function CustomerDineInPage() {
     tableNumber: string,
     pax: number = 2,
     slugToUse?: string,
+    joinCode?: string,
   ) => {
-    const res = await openManualTableSession(outletIdToUse, tableNumber, pax, slugToUse ?? activeSlug);
+    const res = await openManualTableSession(outletIdToUse, tableNumber, pax, slugToUse ?? activeSlug, joinCode);
     if (!res.ok) {
       showToast(res.error);
       return null;
@@ -724,6 +819,16 @@ export default function CustomerDineInPage() {
       tableId: res.session.tableId,
       orgId: res.session.orgId,
       outletId: res.session.outletId,
+      activeTables: res.session.activeTables ?? [
+        {
+          tableId: res.session.tableId,
+          tableNumber: res.session.tableNumber || tableNumber,
+          sessionId: res.session.sessionId,
+          floorState: 'OCCUPIED',
+        },
+      ],
+      ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
+      joinCode: res.session.joinCode ?? null,
     });
     useOrderStore.getState().setSelectedTable(res.session.tableNumber || tableNumber);
     useOrderStore.getState().setIsTableVerified(true);
@@ -739,6 +844,16 @@ export default function CustomerDineInPage() {
         tableId: sess.tableId,
         orgId: sess.orgId,
         outletId: sess.outletId,
+        activeTables: sess.activeTables ?? [
+          {
+            tableId: sess.tableId,
+            tableNumber: sess.tableNumber || '',
+            sessionId: sess.sessionId,
+            floorState: 'OCCUPIED',
+          },
+        ],
+        ...(sess.dinerLabel !== undefined ? { dinerLabel: sess.dinerLabel } : {}),
+        ...(sess.joinCode !== undefined ? { joinCode: sess.joinCode } : {}),
       });
       if (sess.tableNumber) {
         useOrderStore.getState().setSelectedTable(sess.tableNumber);
@@ -756,11 +871,14 @@ export default function CustomerDineInPage() {
     async function initializeSession() {
       const urlParams = new URLSearchParams(window.location.search);
       const { signedQrToken, tableNumberParam, outletIdParam, slugParam } = extractUrlTableAndOutlet(urlParams);
-      const tenant = resolveTenantIds(loadGuestSession());
+      const tenant = resolveTenantIds(loadGuestSession(outletIdParam));
       const isDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV !== 'production';
       const devFallbackOutlet = isDev ? DEFAULT_DEV_OUTLET_ID : undefined;
       const targetOutletId = outletIdParam || tenant.outletId || devFallbackOutlet || undefined;
       if (slugParam) setActiveSlug(slugParam);
+
+      // Re-hydrate outlet-scoped localStorage state first so cart & booking survive tab closures
+      useOrderStore.getState().hydrateFromStorage(targetOutletId);
 
       // 1. Sync Table Selection immediately when URL params are parsed
       if (tableNumberParam) {
@@ -777,13 +895,16 @@ export default function CustomerDineInPage() {
       void loadOutletTablesForTenant(targetOutletId, slugParam || undefined);
 
       // 2. Pre-hydrate from local/session storage if existing guest session is present
-      const existing = loadGuestSession();
+      const existing = loadGuestSession(targetOutletId);
       if (existing?.sessionId) {
         useOrderStore.getState().setSessionDetails({
           sessionId: existing.sessionId,
           tableId: existing.tableId,
           orgId: existing.orgId,
           outletId: existing.outletId,
+          activeTables: Array.isArray(existing.activeTables) ? existing.activeTables : [],
+          ...(existing.dinerLabel !== undefined ? { dinerLabel: existing.dinerLabel } : {}),
+          ...(existing.joinCode !== undefined ? { joinCode: existing.joinCode } : {}),
         });
         if (existing.tableNumber) {
           useOrderStore.getState().setSelectedTable(existing.tableNumber);
@@ -791,70 +912,105 @@ export default function CustomerDineInPage() {
         useOrderStore.getState().setIsTableVerified(true);
       }
 
-      // 3. If signed QR token is present, establish signed session
+      // 3. If signed QR token is present, establish signed dine-in session as default (no mode prompt)
       if (signedQrToken) {
+        useOrderStore.getState().setOrderType('DINE_IN');
         await establishSignedTableSession(signedQrToken, tablePax);
         return;
       }
 
-      // 4. If table number param without QR token, establish manual session
+      // 4. If table number param without QR token, establish manual dine-in session as default
       if (tableNumberParam) {
+        useOrderStore.getState().setOrderType('DINE_IN');
         await establishManualTableSession(targetOutletId, tableNumberParam, tablePax, slugParam || undefined);
         return;
       }
 
-      // 5. Restore persistent temporary customer & active table from HttpOnly cookie (survives refresh & PhonePe tabs)
-      const remote = await fetchCurrentGuestSessionRemote();
+      // 5. Silently restore customer refresh cookie first so logged-in diners returning in a new tab
+      // also restore their active tables & orders before any table selection prompt is shown.
+      const orgHint = tenant.orgId || existing?.orgId || (isDev ? DEFAULT_DEV_ORG_ID : '');
+      if (!loadCustomerAuth()?.accessToken) {
+        const refreshed = await refreshCustomerSessionRemote(orgHint || undefined);
+        if (active && refreshed) {
+          setCustomerToken(refreshed.accessToken);
+          setCustomerId(refreshed.customerId);
+        }
+      }
+
+      const resumed = await resumeCustomerSessionRemote(orgHint || undefined);
       if (!active) return;
 
-      if (remote?.active && remote.session) {
-        if (remote.session.orgId === 'a0000000-0000-0000-0000-000000000001') {
-          clearGuestSession();
-          const isDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV !== 'production';
-          useOrderStore.getState().setSessionDetails({
-            sessionId: '',
-            tableId: '',
-            orgId: isDev ? DEFAULT_DEV_ORG_ID : '',
-            outletId: isDev ? DEFAULT_DEV_OUTLET_ID : '',
-          });
-          useOrderStore.getState().setSelectedTable('--');
-          useOrderStore.getState().setIsTableVerified(false);
+      if (resumed?.active && resumed.primaryTable) {
+        const resolvedOrg = resumed.orgId || orgHint;
+        const resolvedOutlet = resumed.outletId || targetOutletId || '';
+        if (resolvedOrg === 'a0000000-0000-0000-0000-000000000001') {
+          clearGuestSession(resolvedOutlet);
         } else {
-          applyActiveGuestSession(remote.session, slugParam || undefined);
-          void fetchSessionOrders(remote.session.sessionId);
+          useOrderStore.getState().setSessionDetails({
+            sessionId: resumed.primaryTable.sessionId,
+            tableId: resumed.primaryTable.tableId,
+            orgId: resolvedOrg,
+            outletId: resolvedOutlet,
+            activeTables: resumed.activeTables,
+            dinerLabel: resumed.dinerLabel ?? null,
+            ...(resumed.joinCode !== undefined ? { joinCode: resumed.joinCode } : {}),
+          });
+          if (resumed.primaryTable.tableNumber) {
+            useOrderStore.getState().setSelectedTable(
+              resumed.primaryTable.tableNumber,
+              tablePax,
+              resumed.primaryTable.tableId,
+              resumed.primaryTable.sessionId,
+            );
+          }
+          useOrderStore.getState().setIsTableVerified(true);
+          useOrderStore.getState().setOrderType('DINE_IN');
+          if (resolvedOutlet) {
+            void loadOutletTablesForTenant(resolvedOutlet, slugParam || undefined);
+          }
+          if (resumed.orders.length > 0) {
+            setSessionOrders(deduplicateOrders(resumed.orders as unknown as TableOrderRecord[]));
+          }
+          void fetchSessionOrders(resumed.primaryTable.sessionId);
           return;
         }
       }
 
-      if (remote?.dissolved) {
-        clearGuestSession();
-        const isDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV !== 'production';
+      if (resumed && !resumed.active && (resumed.reason === 'ALL_TABLES_CLEANED' || resumed.dissolved)) {
+        clearGuestSession(targetOutletId || existing?.outletId);
+        const isDevEnv = process.env.NODE_ENV === 'development' || process.env.NODE_ENV !== 'production';
         useOrderStore.getState().setSessionDetails({
           sessionId: '',
           tableId: '',
-          orgId: isDev ? DEFAULT_DEV_ORG_ID : '',
-          outletId: isDev ? DEFAULT_DEV_OUTLET_ID : '',
+          orgId: isDevEnv ? DEFAULT_DEV_ORG_ID : '',
+          outletId: isDevEnv ? DEFAULT_DEV_OUTLET_ID : '',
+          activeTables: [],
+          dinerLabel: null,
+          joinCode: null,
         });
         useOrderStore.getState().setSelectedTable('--');
         useOrderStore.getState().setIsTableVerified(false);
-        if (!loadCustomerAuth()) {
-          setSessionOrders([]);
+        setSessionOrders([]);
+        setServiceCalls([]);
+        setIsTableServiceOpen(false);
+        if (existing?.sessionId) {
+          showToast('Your table session has ended — thank you for dining with us!');
         }
         if (!urlParams.get('payment_success')) {
-          setIsTableModalOpen(true);
+          useOrderStore.getState().openBookingModal('DINE_IN');
         }
         return;
       }
 
-      if (existing && remote === null) {
+      if (existing && resumed === null) {
         applyActiveGuestSession(existing, slugParam || undefined);
         void fetchSessionOrders(existing.sessionId);
         return;
       }
 
-      // No table detected from QR, NFC link, or active cookie -> slide down top table drawer BEFORE login UI.
+      // No table detected from QR, NFC link, or active cookie -> open unified Dine-In / Pre-Book / Takeaway selector.
       if (!urlParams.get('payment_success')) {
-        setIsTableModalOpen(true);
+        useOrderStore.getState().openBookingModal('DINE_IN');
       }
     }
 
@@ -873,11 +1029,11 @@ export default function CustomerDineInPage() {
         try {
           localStorage.removeItem('dineflow_customer_cart_v2');
         } catch {}
-        setOrdersFilterTab('PREPARING');
+        setOrdersViewMode('CURRENT');
         setIsOrdersHistoryOpen(true);
         showToast('Payment confirmed via PhonePe! Kitchen is preparing your dishes 🍳');
         window.history.replaceState({}, '', window.location.pathname);
-        void fetchSessionOrders();
+        void fetchSessionOrders(loadGuestSession()?.sessionId);
       } else if (urlParams.get('payment_cancelled') || urlParams.get('payment_failed')) {
         setIsCartOpen(true);
         showToast('⚠️ Payment was not completed. Your dishes are saved in your cart — tap below to retry!');
@@ -897,7 +1053,38 @@ export default function CustomerDineInPage() {
       }
       if (!orgToFetch) return;
 
-      void fetchLiveCoupons(outletToFetch, orgToFetch);
+      if (outletToFetch) {
+        try {
+          const cfgRes = await fetch(
+            `/api/v1/public/outlet-config?outlet_id=${encodeURIComponent(outletToFetch)}`,
+          );
+          if (cfgRes.ok) {
+            const cfg = (await cfgRes.json()) as PublicOutletConfig;
+            setOutletConfig(cfg);
+            useOrderStore.getState().setOutletTaxConfig({
+              gstRegime: cfg.gstRegime,
+              gstMode: cfg.gstMode,
+              defaultGstRateBps: cfg.defaultGstRateBps,
+              gstin: cfg.gstin,
+              fssaiNumber: cfg.fssaiNumber,
+            });
+            if (cfg.features?.COUPONS_LOYALTY) {
+              void fetchLiveCoupons(outletToFetch, orgToFetch);
+            } else {
+              setAvailableCoupons([]);
+              useOrderStore.getState().setCoupons([]);
+            }
+            const curType = useOrderStore.getState().orderType;
+            if (curType === 'PRE_BOOK_DINE_IN' && !cfg.features?.PRE_BOOK_RESERVATIONS) {
+              useOrderStore.getState().setOrderType('DINE_IN');
+            } else if (curType === 'TAKEAWAY' && !cfg.features?.TAKEAWAY_ORDERING) {
+              useOrderStore.getState().setOrderType('DINE_IN');
+            }
+          }
+        } catch {
+          // Leave outletConfig null on transient failure (default-deny UI)
+        }
+      }
 
       try {
         const query = outletToFetch ? `?outlet_id=${encodeURIComponent(outletToFetch)}` : '';
@@ -1046,6 +1233,10 @@ export default function CustomerDineInPage() {
                   it.prep_time_min !== undefined && it.prep_time_min !== null
                     ? Number(it.prep_time_min)
                     : 15,
+                defaultServeTiming:
+                  it.defaultServeTiming === 'SERVE_LATER' || it.default_serve_timing === 'SERVE_LATER'
+                    ? 'SERVE_LATER'
+                    : 'IMMEDIATE',
                 imageUrl: resolvedImage,
                 isCombo: Boolean(it.isCombo ?? it.is_combo) || liveComboComponents.length > 0,
                 comboDiscountBps: Number(it.comboDiscountBps ?? it.combo_discount_bps ?? 1000),
@@ -1072,41 +1263,523 @@ export default function CustomerDineInPage() {
     };
   }, [activeOrgId, activeOutletId]);
 
-  // ── 4. Fetch Orders History (Scoped strictly to logged-in account OR active temp customer ID) ──
-  const fetchSessionOrders = async (_sessionId?: string, customerTokenOverride?: string) => {
-    const custAuth = loadCustomerAuth();
-    const guestSess = loadGuestSession();
-    const hasCustomer = Boolean(customerTokenOverride || custAuth?.accessToken);
-    const hasGuest = Boolean(guestSess?.guestSessionToken);
-    if (!hasCustomer && !hasGuest) return;
+  // ── 4. Fetch Orders & Real-Time SSE Auto-Refresh ──────────────────────────
+  const activeSessionIdsForPartition = useMemo(() => {
+    const ids = new Set<string>();
+    if (activeSessionId) ids.add(activeSessionId);
+    activeTables.forEach((t) => {
+      if (t.sessionId) ids.add(t.sessionId);
+    });
+    return Array.from(ids);
+  }, [activeSessionId, activeTables]);
 
-    try {
-      const res = await customerApiFetch('/api/v1/customer/orders/my', undefined, {
-        preferToken: hasCustomer ? 'customer' : 'guest',
-        ...(customerTokenOverride ? { tokenOverride: customerTokenOverride } : {}),
+  const { currentSessionOrders, pastSessionOrders } = useMemo(
+    () => partitionSessionAndPastOrders(sessionOrders, activeSessionIdsForPartition),
+    [sessionOrders, activeSessionIdsForPartition],
+  );
+
+  const syncResumeTablesHealth = useCallback(async () => {
+    const storeState = useOrderStore.getState();
+    if (!storeState.activeSessionId && storeState.activeTables.length === 0) return;
+    const resumed = await resumeCustomerSessionRemote(storeState.activeOrgId || undefined);
+    if (!resumed) return;
+    if (resumed.active && resumed.primaryTable) {
+      storeState.setSessionDetails({
+        sessionId: resumed.primaryTable.sessionId,
+        tableId: resumed.primaryTable.tableId,
+        ...(resumed.orgId ? { orgId: resumed.orgId } : {}),
+        ...(resumed.outletId ? { outletId: resumed.outletId } : {}),
+        activeTables: resumed.activeTables,
+        dinerLabel: resumed.dinerLabel ?? null,
+        ...(resumed.joinCode !== undefined ? { joinCode: resumed.joinCode } : {}),
       });
+      if (resumed.primaryTable.tableNumber) {
+        storeState.setSelectedTable(resumed.primaryTable.tableNumber);
+      }
+      storeState.setIsTableVerified(true);
+      if (resumed.orders.length > 0) {
+        setSessionOrders((prev) =>
+          deduplicateOrders([...prev, ...(resumed.orders as unknown as TableOrderRecord[])]),
+        );
+      }
+      return;
+    }
+    if (resumed.reason === 'ALL_TABLES_CLEANED' || resumed.dissolved) {
+      clearGuestSession(storeState.activeOutletId || undefined);
+      storeState.setSessionDetails({
+        sessionId: '',
+        tableId: '',
+        activeTables: [],
+        dinerLabel: null,
+        joinCode: null,
+      });
+      storeState.setSelectedTable('--');
+      storeState.setIsTableVerified(false);
+      setSessionOrders([]);
+      setServiceCalls([]);
+      setIsTableServiceOpen(false);
+      showToast('Your table session has ended — thank you for dining with us!');
+    }
+  }, []);
+
+  const fetchSessionOrders = useCallback(
+    async (sessionIdArg?: string, customerTokenOverride?: string) => {
+      const custAuth = loadCustomerAuth();
+      const guestSess = loadGuestSession();
+      const hasCustomer = Boolean(customerTokenOverride || custAuth?.accessToken);
+      const hasGuest = Boolean(guestSess?.guestSessionToken);
+      if (!hasCustomer && !hasGuest) return;
+
+      const storeState = useOrderStore.getState();
+      const effectiveSessionId = sessionIdArg || storeState.activeSessionId || guestSess?.sessionId || '';
+      if (guestSess?.sessionId && !storeState.activeSessionId) {
+        storeState.setSessionDetails({
+          sessionId: guestSess.sessionId,
+          tableId: guestSess.tableId,
+          orgId: guestSess.orgId,
+          outletId: guestSess.outletId,
+        });
+      }
+
+      try {
+        const merged: TableOrderRecord[] = [];
+        let gotSuccess = false;
+
+        const primaryPref: 'customer' | 'guest' = hasCustomer ? 'customer' : 'guest';
+        let myRes = await customerApiFetch('/api/v1/customer/orders/my', undefined, {
+          preferToken: primaryPref,
+          ...(customerTokenOverride ? { tokenOverride: customerTokenOverride } : {}),
+        });
+        if ((myRes.status === 401 || myRes.status === 403) && primaryPref === 'customer' && hasGuest && !customerTokenOverride) {
+          myRes = await customerApiFetch('/api/v1/customer/orders/my', undefined, {
+            preferToken: 'guest',
+          });
+        }
+        if (myRes.ok) {
+          const data = await myRes.json();
+          if (Array.isArray(data)) {
+            gotSuccess = true;
+            merged.push(...(data as TableOrderRecord[]));
+          }
+        }
+
+        // Only reconcile full session orders when sharing mode is not strict communal separation
+        if (
+          effectiveSessionId &&
+          hasGuest &&
+          !customerTokenOverride &&
+          outletConfig?.tableSharingMode !== 'SHARED_COMMUNAL'
+        ) {
+          const sessRes = await customerApiFetch(
+            `/api/v1/customer/orders/session/${encodeURIComponent(effectiveSessionId)}`,
+            undefined,
+            { preferToken: 'guest' },
+          ).catch(() => null);
+          if (sessRes && sessRes.ok) {
+            const sessData = await sessRes.json();
+            if (Array.isArray(sessData)) {
+              gotSuccess = true;
+              merged.push(...(sessData as TableOrderRecord[]));
+            }
+          }
+        }
+
+        if (gotSuccess) {
+          setSessionOrders(deduplicateOrders(merged));
+        }
+      } catch {}
+    },
+    [outletConfig?.tableSharingMode],
+  );
+
+  const fetchCustomerServiceCalls = useCallback(async () => {
+    const guestSess = loadGuestSession();
+    const custAuth = loadCustomerAuth();
+    const hasGuest = Boolean(guestSess?.guestSessionToken);
+    const hasCustomer = Boolean(custAuth?.accessToken);
+    if (!hasGuest && !hasCustomer) {
+      setServiceCalls([]);
+      return;
+    }
+
+    const storeState = useOrderStore.getState();
+    const effectiveSessionId = storeState.activeSessionId || guestSess?.sessionId || '';
+    if (!effectiveSessionId) {
+      setServiceCalls([]);
+      return;
+    }
+
+    setServiceCallsLoading(true);
+    try {
+      const primaryPref: 'guest' | 'customer' = hasGuest ? 'guest' : 'customer';
+      const qs = new URLSearchParams({ sessionId: effectiveSessionId }).toString();
+      const url = `/api/v1/customer/tables/service-calls?${qs}`;
+
+      let res = await customerApiFetch(url, undefined, { preferToken: primaryPref });
+      if ((res.status === 401 || res.status === 403) && hasCustomer && primaryPref !== 'customer') {
+        res = await customerApiFetch(url, undefined, { preferToken: 'customer' });
+      }
       if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          setSessionOrders(deduplicateOrders(data));
+        const raw = await res.json().catch(() => []);
+        setServiceCalls(normalizeCustomerServiceCallList(raw));
+      } else if (res.status === 401 || res.status === 403) {
+        setServiceCalls([]);
+      }
+    } catch {
+      // Preserve last known service calls on transient network blip
+    } finally {
+      setServiceCallsLoading(false);
+    }
+  }, []);
+
+  const handleCreateServiceCall = useCallback(
+    async (input: WaiterCallInput | string) => {
+      const normalized = normalizeWaiterCallInput(input);
+      const guest = loadGuestSession();
+      let sessionId = useOrderStore.getState().activeSessionId || guest?.sessionId || null;
+      let tableId = useOrderStore.getState().activeTableId || guest?.tableId || null;
+
+      if (!sessionId || !guest?.guestSessionToken) {
+        const resumed = await resumeCustomerSessionRemote(activeOrgId || undefined);
+        if (resumed?.active && resumed.primaryTable) {
+          sessionId = resumed.primaryTable.sessionId;
+          tableId = resumed.primaryTable.tableId || tableId;
         }
       }
-    } catch {}
-  };
+
+      const payload =
+        isCanonicalReasonList(normalized.reasons) || Boolean(normalized.note)
+          ? buildCanonicalServiceCallRequestBody({
+              sessionId,
+              tableId,
+              reasons: normalized.reasons,
+              note: normalized.note ?? normalized.message,
+            })
+          : buildWaiterCallRequestBody({
+              sessionId,
+              tableId,
+              selectedReasons: normalized.reasons,
+              customMessage: normalized.message ?? '',
+            });
+
+      const primaryTokenPref: 'guest' | 'customer' = loadGuestSession()?.guestSessionToken
+        ? 'guest'
+        : 'customer';
+      const bodyStr = JSON.stringify(payload);
+
+      let res = await customerApiFetch(
+        '/api/v1/customer/session/service-call',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr,
+        },
+        { preferToken: primaryTokenPref },
+      );
+
+      if (
+        (res.status === 401 || res.status === 403) &&
+        loadCustomerAuth()?.accessToken &&
+        primaryTokenPref !== 'customer'
+      ) {
+        res = await customerApiFetch(
+          '/api/v1/customer/session/service-call',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: bodyStr,
+          },
+          { preferToken: 'customer' },
+        );
+      }
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        const msg = formatApiErrorMessage(errJson, `Unable to notify staff (HTTP ${res.status}).`);
+        showToast(msg);
+        throw new Error(msg);
+      }
+
+      const createdRaw = await res.json().catch(() => null);
+      const createdList = normalizeCustomerServiceCallList(createdRaw ? [createdRaw] : []);
+      const createdCall = createdList[0];
+      if (createdCall) {
+        setServiceCalls((prev) => [createdCall, ...prev.filter((c) => c.id !== createdCall.id)]);
+      }
+      void fetchCustomerServiceCalls();
+      const tblDisplay = useOrderStore.getState().selectedTable;
+      showToast(
+        tblDisplay && tblDisplay !== '--'
+          ? `🔔 Staff notified for Table ${tblDisplay} (${normalized.summary})`
+          : `🔔 Staff notified (${normalized.summary})`,
+      );
+      return createdCall;
+    },
+    [activeOrgId, fetchCustomerServiceCalls],
+  );
+
+  const handleCancelServiceCall = useCallback(
+    async (callId: string) => {
+      if (!callId || cancellingCallId === callId) return;
+      setCancellingCallId(callId);
+      try {
+        const primaryTokenPref: 'guest' | 'customer' = loadGuestSession()?.guestSessionToken
+          ? 'guest'
+          : 'customer';
+        const url = `/api/v1/customer/tables/service-calls/${encodeURIComponent(callId)}/cancel`;
+
+        let res = await customerApiFetch(
+          url,
+          { method: 'POST' },
+          { preferToken: primaryTokenPref },
+        );
+        if (
+          (res.status === 401 || res.status === 403) &&
+          loadCustomerAuth()?.accessToken &&
+          primaryTokenPref !== 'customer'
+        ) {
+          res = await customerApiFetch(
+            url,
+            { method: 'POST' },
+            { preferToken: 'customer' },
+          );
+        }
+
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          const msg = formatApiErrorMessage(
+            errJson,
+            `Unable to cancel request (HTTP ${res.status}).`,
+          );
+          showToast(msg);
+          throw new Error(msg);
+        }
+
+        const updatedRaw = await res.json().catch(() => null);
+        const updated = normalizeCustomerServiceCallList(updatedRaw ? [updatedRaw] : [])[0];
+        if (updated) {
+          setServiceCalls((prev) => prev.map((c) => (c.id === callId ? updated : c)));
+        } else {
+          setServiceCalls((prev) =>
+            prev.map((c) => (c.id === callId ? { ...c, status: 'CANCELLED' } : c)),
+          );
+        }
+        void fetchCustomerServiceCalls();
+        showToast('Service request cancelled.');
+      } finally {
+        setCancellingCallId(null);
+      }
+    },
+    [cancellingCallId, fetchCustomerServiceCalls],
+  );
+
+  const handleRecallServiceCall = useCallback(
+    async (callId: string) => {
+      if (!callId || recallingCallId === callId) return;
+      setRecallingCallId(callId);
+      try {
+        const primaryTokenPref: 'guest' | 'customer' = loadGuestSession()?.guestSessionToken
+          ? 'guest'
+          : 'customer';
+        const url = `/api/v1/customer/tables/service-calls/${encodeURIComponent(callId)}/recall`;
+
+        let res = await customerApiFetch(
+          url,
+          { method: 'POST' },
+          { preferToken: primaryTokenPref },
+        );
+        if (
+          (res.status === 401 || res.status === 403) &&
+          loadCustomerAuth()?.accessToken &&
+          primaryTokenPref !== 'customer'
+        ) {
+          res = await customerApiFetch(
+            url,
+            { method: 'POST' },
+            { preferToken: 'customer' },
+          );
+        }
+
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          const msg = formatApiErrorMessage(
+            errJson,
+            `Unable to recall staff (HTTP ${res.status}).`,
+          );
+          showToast(msg);
+          throw new Error(msg);
+        }
+
+        const updatedRaw = await res.json().catch(() => null);
+        const updated = normalizeCustomerServiceCallList(updatedRaw ? [updatedRaw] : [])[0];
+        if (updated) {
+          setServiceCalls((prev) => prev.map((c) => (c.id === callId ? updated : c)));
+        }
+        void fetchCustomerServiceCalls();
+        showToast('⚡ Staff re-notified!');
+      } finally {
+        setRecallingCallId(null);
+      }
+    },
+    [recallingCallId, fetchCustomerServiceCalls],
+  );
+
+  // Sync table concierge service calls when active session or login state changes
+  useEffect(() => {
+    if (!activeSessionId) {
+      setServiceCalls([]);
+      setIsTableServiceOpen(false);
+      return;
+    }
+    void fetchCustomerServiceCalls();
+  }, [activeSessionId, customerToken, fetchCustomerServiceCalls]);
+
+  // Fast live status polling while sheet is open or active requests are pending/acknowledged
+  useEffect(() => {
+    if (!activeSessionId || (!isTableServiceOpen && activeServiceCallCount === 0)) return;
+    const fastTimer = setInterval(() => {
+      void fetchCustomerServiceCalls();
+    }, 4000);
+    return () => clearInterval(fastTimer);
+  }, [activeSessionId, activeServiceCallCount, isTableServiceOpen, fetchCustomerServiceCalls]);
+
+  // Real-time Server-Sent Events (SSE) subscription for active orders in current session
+  const activeRealtimeOrderIdsKey = useMemo(
+    () =>
+      currentSessionOrders
+        .filter((o) => o.status !== 'BILLED' && o.status !== 'CANCELLED')
+        .map((o) => o.id)
+        .sort()
+        .join(','),
+    [currentSessionOrders],
+  );
 
   useEffect(() => {
     if (!activeSessionId && !customerToken) return;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchSessionOrders(activeSessionId);
+        void syncResumeTablesHealth();
+        if (activeSessionId) {
+          void fetchCustomerServiceCalls();
+        }
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    // Lightweight background reconciliation heartbeat (SSE below pushes live changes immediately)
     const timer = setInterval(() => {
       void fetchSessionOrders(activeSessionId);
-    }, 4000);
-    return () => clearInterval(timer);
-  }, [activeSessionId, customerToken]);
+      void syncResumeTablesHealth();
+      if (activeSessionId) {
+        void fetchCustomerServiceCalls();
+      }
+    }, 8000);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      clearInterval(timer);
+    };
+  }, [activeSessionId, customerToken, fetchSessionOrders, fetchCustomerServiceCalls, syncResumeTablesHealth]);
+
+  useEffect(() => {
+    if (!activeRealtimeOrderIdsKey) return;
+    const tenant = resolveTenantIds(loadGuestSession());
+    const orgToSubscribe = activeOrgId || tenant.orgId;
+    if (!orgToSubscribe) return;
+
+    const orderIds = activeRealtimeOrderIdsKey.split(',').filter(Boolean).slice(0, 3);
+    const controllers: AbortController[] = [];
+
+    for (const orderId of orderIds) {
+      const controller = new AbortController();
+      controllers.push(controller);
+
+      void (async () => {
+        try {
+          const res = await customerApiFetch(
+            `/api/v1/customer/orders/${encodeURIComponent(orgToSubscribe)}/${encodeURIComponent(orderId)}/events`,
+            { signal: controller.signal },
+            { preferToken: loadCustomerAuth() ? 'customer' : 'guest' },
+          );
+          if (!res.ok || !res.body) return;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done || controller.signal.aborted) break;
+            buffer += decoder.decode(value, { stream: true });
+            if (buffer.includes('\n\n')) {
+              const frames = buffer.split('\n\n');
+              buffer = frames.pop() ?? '';
+              const hasOrderEvent = frames.some((f) => f.includes('data:'));
+              if (hasOrderEvent) {
+                void fetchSessionOrders(activeSessionId);
+                void syncResumeTablesHealth();
+              }
+            }
+          }
+        } catch {
+          // Stream closed or aborted cleanly
+        }
+      })();
+    }
+
+    return () => {
+      controllers.forEach((c) => c.abort());
+    };
+  }, [activeRealtimeOrderIdsKey, activeOrgId, activeSessionId, fetchSessionOrders, syncResumeTablesHealth]);
+
+  // Real-time SSE stream for active table session service-call updates
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const tenant = resolveTenantIds(loadGuestSession());
+    const orgToSubscribe = activeOrgId || tenant.orgId;
+    if (!orgToSubscribe) return;
+    const hasToken = Boolean(loadGuestSession()?.guestSessionToken || loadCustomerAuth()?.accessToken);
+    if (!hasToken) return;
+
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await customerApiFetch(
+          `/api/v1/customer/session/${encodeURIComponent(orgToSubscribe)}/${encodeURIComponent(activeSessionId)}/events`,
+          { signal: controller.signal },
+          { preferToken: loadGuestSession()?.guestSessionToken ? 'guest' : 'customer' },
+        );
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          buffer += decoder.decode(value, { stream: true });
+          if (buffer.includes('\n\n')) {
+            const frames = buffer.split('\n\n');
+            buffer = frames.pop() ?? '';
+            if (frames.some((f) => f.includes('data:'))) {
+              void fetchCustomerServiceCalls();
+            }
+          }
+        }
+      } catch {
+        // Stream closed or aborted cleanly
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeOrgId, activeSessionId, customerToken, fetchCustomerServiceCalls]);
 
   // ── 5. Fetch Diner Profiles Strictly from Real Database ─────────────────
   const fetchCustomerDinerProfiles = useCallback(async (custTargetId?: string | null, tokenOverride?: string | null) => {
     const targetId = custTargetId || customerId;
     const authToken = tokenOverride || customerToken;
-    if (!targetId || !authToken) {
+    if (!targetId || !authToken || (outletConfig && !outletConfig.features.SAVED_TASTE_PROFILES)) {
       setDinerProfiles([]);
       return;
     }
@@ -1137,7 +1810,7 @@ export default function CustomerDineInPage() {
     } catch {
       setDinerProfiles([]);
     }
-  }, [customerId, customerToken, activeOrgId]);
+  }, [customerId, customerToken, activeOrgId, outletConfig]);
 
   // Restore Customer Profile & Diner Profiles on mount (via sessionStorage OR HttpOnly refresh cookie)
   useEffect(() => {
@@ -1199,14 +1872,14 @@ export default function CustomerDineInPage() {
     };
   }, [fetchCustomerDinerProfiles, activeOrgId]);
 
-  // Sync Diner Profiles: Only active when a customer is authenticated, strictly from database
+  // Sync Diner Profiles: Only active when customer is authenticated and feature is enabled
   useEffect(() => {
-    if (!customerToken || !customerId) {
+    if (!customerToken || !customerId || !isCustomerFeatureEnabled(outletConfig, 'SAVED_TASTE_PROFILES')) {
       setDinerProfiles([]);
       return;
     }
     fetchCustomerDinerProfiles(customerId);
-  }, [customerToken, customerId, fetchCustomerDinerProfiles]);
+  }, [customerToken, customerId, outletConfig, fetchCustomerDinerProfiles]);
 
   // ── 6. Filtered Menu Items ─────────────────────────────────────────────────
   const activeFilterCount = useMemo(() => {
@@ -1290,6 +1963,12 @@ export default function CustomerDineInPage() {
 
   const cartSubtotalPaise = useMemo(() => {
     return cartLines.reduce((acc, c) => {
+      if (c.comboSelections && typeof c.computedTotalPricePaise === 'number') {
+        return acc + c.computedTotalPricePaise;
+      }
+      if (c.comboSelections && typeof c.computedUnitPricePaise === 'number') {
+        return acc + c.computedUnitPricePaise * c.quantity;
+      }
       const modsTotal = c.selectedModifiers.reduce((mAcc, m) => mAcc + m.pricePaise, 0);
       return acc + (c.item.pricePaise + modsTotal) * c.quantity;
     }, 0);
@@ -1305,14 +1984,15 @@ export default function CustomerDineInPage() {
   }, [appliedCoupon, availableCoupons, cartSubtotalPaise]);
 
   const netSubtotalPaise = Math.max(0, cartSubtotalPaise - discountPaise);
-  const gstPaise = Math.round(netSubtotalPaise * 0.05);
-  const cartGrandTotalPaise = netSubtotalPaise + gstPaise;
+  const outletGstBreakdown = computeCustomerGstBreakdown(netSubtotalPaise, outletConfig ?? undefined);
+  const gstPaise = outletGstBreakdown.taxPaise;
+  const cartGrandTotalPaise = outletGstBreakdown.totalPaise;
 
   // ── Flatten Session Orders into Individual Plates with Customisations & Note to Kitchen ──
   // Rule: Only PAID orders are visible in this section. If an order is not paid, it remains in the cart only.
   const flattenedPlates: FlattenedPlateItem[] = useMemo(() => {
-    return flattenPlates(sessionOrders, selectedTable, releasedHoldPlateKeys);
-  }, [sessionOrders, selectedTable, releasedHoldPlateKeys]);
+    return flattenPlates(currentSessionOrders, selectedTable, releasedHoldPlateKeys);
+  }, [currentSessionOrders, selectedTable, releasedHoldPlateKeys]);
 
   // Keep Zustand store activeOrderCount in sync with flattened active plates
   useEffect(() => {
@@ -1417,17 +2097,7 @@ export default function CustomerDineInPage() {
 
   const handleQuickDecrement = (itemId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setCartLines((prev) => {
-      const idx = prev.findIndex((c) => c.item.id === itemId);
-      if (idx < 0) return prev;
-      const target = prev[idx]!;
-      if (target.quantity <= 1) {
-        return prev.filter((_, i) => i !== idx);
-      }
-      const copy = [...prev];
-      copy[idx] = { ...target, quantity: target.quantity - 1 };
-      return copy;
-    });
+    useOrderStore.getState().quickDecrement(itemId);
   };
 
   // Customizer Open / Configure (handles both standalone dishes and database-composed Combos)
@@ -1687,6 +2357,15 @@ export default function CustomerDineInPage() {
     setCartLines((prev) => prev.filter((c) => c.cartLineId !== cartLineId));
   };
 
+  const copyTextSafely = useCallback((text: string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    try {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    } catch {
+      // Clipboard API may be unavailable or denied in headless/restricted browsers
+    }
+  }, []);
+
   // Apply Coupon (database-validated with customer auth requirement)
   const handleApplyCoupon = async (code: string, overrideToken?: string, overrideCustomerId?: string) => {
     const trimmed = (code || '').trim().toUpperCase();
@@ -1697,16 +2376,17 @@ export default function CustomerDineInPage() {
     const tenant = resolveTenantIds(loadGuestSession());
     const isDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV !== 'production';
     const targetOutlet = activeOutletId || tenant.outletId || (isDev ? DEFAULT_DEV_OUTLET_ID : '');
+    const targetOrg = activeOrgId || tenant.orgId || (isDev ? DEFAULT_DEV_ORG_ID : '');
 
     const token = overrideToken || customerToken || loadCustomerAuth()?.accessToken;
     const cid = overrideCustomerId || customerId || loadCustomerAuth()?.customerId;
 
-    // Requirement 2: Must be authenticated to apply coupons
+    // Requirement 2: Must be authenticated to apply coupons (avoid unauthenticated 401 calls)
     if (!token) {
       useOrderStore.getState().setPendingCouponCode(trimmed);
       useOrderStore.getState().setIsAuthModalOpen(true);
       setCouponError(`Log in or sign up to apply coupon ${trimmed}`);
-      showToast(`Please log in or sign up to apply coupon ${trimmed}`);
+      showToast(`Copied ${trimmed}! Sign in or sign up to apply it at checkout.`);
       return;
     }
 
@@ -1716,6 +2396,7 @@ export default function CustomerDineInPage() {
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...(targetOrg ? { 'x-org-id': targetOrg } : {}),
         },
         body: JSON.stringify({
           code: trimmed,
@@ -1796,18 +2477,26 @@ export default function CustomerDineInPage() {
     if (editingOrderPlateLoading) return;
     setEditingOrderPlateLoading(true);
     try {
-      const res = await customerApiFetch(
-        `/api/v1/customer/orders/${encodeURIComponent(plate.orderId)}/items/${encodeURIComponent(plate.itemId)}/table`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            target_table_id: targetTable.id,
-            plate_index: plate.plateIndex,
-          }),
-        },
-        { preferToken: 'guest' },
-      );
+      const url = `/api/v1/customer/orders/${encodeURIComponent(plate.orderId)}/items/${encodeURIComponent(plate.itemId)}/table`;
+      const init: RequestInit = {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_table_id: targetTable.id,
+          plate_index: plate.plateIndex,
+        }),
+      };
+      const primaryPref: 'customer' | 'guest' = loadCustomerAuth()?.accessToken ? 'customer' : 'guest';
+      const fallbackPref: 'customer' | 'guest' = primaryPref === 'customer' ? 'guest' : 'customer';
+      const hasGuestToken = Boolean(loadGuestSession()?.guestSessionToken);
+      const hasCustomerToken = Boolean(loadCustomerAuth()?.accessToken);
+      let res = await customerApiFetch(url, init, { preferToken: primaryPref });
+      if (
+        (res.status === 401 || res.status === 403) &&
+        ((fallbackPref === 'guest' && hasGuestToken) || (fallbackPref === 'customer' && hasCustomerToken))
+      ) {
+        res = await customerApiFetch(url, init, { preferToken: fallbackPref });
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         showToast(err.detail || err.message || 'Unable to change plate table right now.');
@@ -1826,7 +2515,137 @@ export default function CustomerDineInPage() {
     }
   };
 
-  const handlePlaceOrder = async () => {
+  const refreshLiveCheckoutQuote = useCallback(
+    async (
+      targetSessionId: string,
+      opts?: { fromSubmit?: boolean; forceQuiet?: boolean },
+    ): Promise<{
+      drifted: boolean;
+      priceFingerprint: string | null;
+      totalPaise: number | null;
+    }> => {
+      const store = useOrderStore.getState();
+      if (!targetSessionId || store.cartLines.length === 0) {
+        return { drifted: false, priceFingerprint: null, totalPaise: null };
+      }
+
+      const bodyPreview = buildPlaceOrderRequestBody({
+        sessionId: targetSessionId,
+        idempotencyKey: '00000000-0000-4000-8000-000000000000',
+        cartLines: store.cartLines,
+        menuItems,
+        isCustomerAuthenticated: Boolean(loadCustomerAuth()?.accessToken),
+        orderType: store.orderType || 'DINE_IN',
+      });
+      if (bodyPreview.items.length === 0) {
+        return { drifted: false, priceFingerprint: null, totalPaise: null };
+      }
+
+      try {
+        const primaryPref: 'customer' | 'guest' = loadCustomerAuth()?.accessToken
+          ? 'customer'
+          : 'guest';
+        const quotePayload = JSON.stringify({
+          session_id: targetSessionId,
+          items: bodyPreview.items,
+          tip_paise: 0,
+        });
+        let qRes = await customerApiFetch(
+          '/api/v1/customer/orders/quote',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: quotePayload,
+          },
+          { preferToken: primaryPref },
+        );
+        if (
+          (qRes.status === 401 || qRes.status === 403) &&
+          primaryPref === 'customer' &&
+          loadGuestSession()?.guestSessionToken
+        ) {
+          qRes = await customerApiFetch(
+            '/api/v1/customer/orders/quote',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: quotePayload,
+            },
+            { preferToken: 'guest' },
+          );
+        }
+
+        if (!qRes.ok) {
+          return { drifted: false, priceFingerprint: null, totalPaise: null };
+        }
+
+        const qData = (await qRes.json()) as {
+          subtotal_paise?: number;
+          tax_paise?: number;
+          total_paise?: number;
+          price_fingerprint?: string;
+        };
+        if (typeof qData.total_paise !== 'number' || !qData.price_fingerprint) {
+          return { drifted: false, priceFingerprint: null, totalPaise: null };
+        }
+
+        const prevSnapshot = useOrderStore.getState().liveServerQuote;
+        const discountPaise = useOrderStore.getState().getDiscountPaise();
+        const clientSubtotal = useOrderStore.getState().getCartSubtotalPaise();
+        const clientGrandTotal = useOrderStore.getState().getCartGrandTotalPaise();
+
+        const serverSubtotal = qData.subtotal_paise ?? clientSubtotal;
+        const serverTax = qData.tax_paise ?? 0;
+        const serverTotal = qData.total_paise;
+
+        const hasBaselineSnapshot = Boolean(
+          prevSnapshot && prevSnapshot.sessionId === targetSessionId,
+        );
+        const driftedAgainstDisplay = hasBaselineSnapshot
+          ? serverTotal !== prevSnapshot!.totalPaise || serverSubtotal !== prevSnapshot!.subtotalPaise
+          : discountPaise === 0
+            ? serverTotal !== clientGrandTotal
+            : serverSubtotal !== clientSubtotal;
+
+        const refreshedMessage = `Menu prices were updated — total refreshed to ₹${(serverTotal / 100).toFixed(2)}`;
+        const isDriftActive =
+          driftedAgainstDisplay || Boolean(prevSnapshot?.priceDriftDetected && !opts?.fromSubmit);
+
+        useOrderStore.getState().setLiveServerQuote({
+          sessionId: targetSessionId,
+          subtotalPaise: serverSubtotal,
+          taxPaise: serverTax,
+          totalPaise: serverTotal,
+          priceFingerprint: qData.price_fingerprint,
+          priceDriftDetected: isDriftActive,
+          refreshedMessage: isDriftActive ? refreshedMessage : null,
+        });
+
+        if (driftedAgainstDisplay && !opts?.forceQuiet) {
+          showToast(refreshedMessage);
+        }
+
+        return {
+          drifted: driftedAgainstDisplay,
+          priceFingerprint: qData.price_fingerprint,
+          totalPaise: serverTotal,
+        };
+      } catch {
+        return { drifted: false, priceFingerprint: null, totalPaise: null };
+      }
+    },
+    [menuItems],
+  );
+
+  useEffect(() => {
+    const sid = activeSessionId || loadGuestSession()?.sessionId || '';
+    if ((!isCartOpen && (!isPaymentModalOpen || paymentQrData)) || cartLines.length === 0 || !sid) {
+      return;
+    }
+    void refreshLiveCheckoutQuote(sid);
+  }, [isCartOpen, isPaymentModalOpen, paymentQrData, activeSessionId, cartLines, refreshLiveCheckoutQuote]);
+
+  const handlePlaceOrder = async (checkoutTableOverride?: string) => {
     if (cartLines.length === 0 || isPlacingOrder) return;
     let guestSession = loadGuestSession();
     let currentSessionId = activeSessionId || guestSession?.sessionId || '';
@@ -1837,6 +2656,7 @@ export default function CustomerDineInPage() {
       const isTakeaway = currentOrderType === 'TAKEAWAY';
       const isPreBook = currentOrderType === 'PRE_BOOK_DINE_IN';
       const allocatedTables = useOrderStore.getState().allocatedTableNumbers;
+      const storeSelectedTable = useOrderStore.getState().selectedTable;
 
       const tenant = resolveTenantIds(guestSession);
       const targetOutlet = activeOutletId || tenant.outletId || undefined;
@@ -1852,13 +2672,17 @@ export default function CustomerDineInPage() {
         guestSession = created;
         currentSessionId = created.sessionId;
       } else {
-        if (!cartCheckoutTableValidation.matched) {
+        const matchedTableNum =
+          checkoutTableOverride ||
+          cartCheckoutTableValidation.matched?.table_number ||
+          (storeSelectedTable && storeSelectedTable !== '--' ? storeSelectedTable : '');
+        if (!matchedTableNum) {
           showToast('Please enter a valid hotel table number in the checkout box below before paying.');
           return;
         }
         const created = await establishManualTableSession(
           targetOutlet,
-          cartCheckoutTableValidation.matched.table_number,
+          matchedTableNum,
           tablePax,
         );
         if (!created) return;
@@ -1877,97 +2701,308 @@ export default function CustomerDineInPage() {
       const storeGuestCount = useOrderStore.getState().guestCount;
       const storeReservationId = useOrderStore.getState().reservationId;
       const isCustomerAuthenticated = Boolean(loadCustomerAuth()?.accessToken);
-
-      const orderBody = buildPlaceOrderRequestBody({
-        sessionId: currentSessionId,
-        idempotencyKey: crypto.randomUUID(),
-        cartLines,
-        menuItems,
-        isCustomerAuthenticated,
+      const guestNameForOrder =
+        !isCustomerAuthenticated && (storeOrderType || 'DINE_IN') !== 'TAKEAWAY'
+          ? loadGuestDisplayName(currentSessionId)
+          : '';
+      const cartKey = JSON.stringify({
+        lines: cartLines.map((l) => ({
+          id: l.item.id,
+          q: l.quantity,
+          p: l.portion,
+          n: l.notes,
+          m: l.selectedModifiers.map((mod) => mod.id),
+          c: l.comboSelections,
+        })),
         orderType: storeOrderType || 'DINE_IN',
-        scheduledFor: storeScheduledFor || null,
-        guestCount: storeGuestCount || tablePax || null,
-        reservationId: storeReservationId || null,
+        coupon: appliedCoupon || '',
+        table: selectedTable,
+        guestName: guestNameForOrder,
       });
 
-      if (orderBody.items.length === 0) {
-        showToast('Menu items are still syncing from restaurant catalog. Please try again.');
-        setIsPlacingOrder(false);
+      const liveQuoteCheck = await refreshLiveCheckoutQuote(currentSessionId, { fromSubmit: true });
+      if (liveQuoteCheck.drifted) {
+        pendingCheckoutOrderRef.current = null;
         return;
       }
 
-      const res = await customerApiFetch(
-        '/api/v1/customer/orders',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(orderBody),
-        },
-        { preferToken: loadCustomerAuth() ? 'customer' : 'guest' },
-      );
+      let orderData: any = null;
+      if (
+        pendingCheckoutOrderRef.current &&
+        pendingCheckoutOrderRef.current.sessionId === currentSessionId &&
+        pendingCheckoutOrderRef.current.cartKey === cartKey &&
+        pendingCheckoutOrderRef.current.order?.id
+      ) {
+        orderData = pendingCheckoutOrderRef.current.order;
+      } else {
+        const orderBody = buildPlaceOrderRequestBody({
+          sessionId: currentSessionId,
+          idempotencyKey: crypto.randomUUID(),
+          cartLines,
+          menuItems,
+          isCustomerAuthenticated,
+          guestName: guestNameForOrder || null,
+          orderType: storeOrderType || 'DINE_IN',
+          scheduledFor: storeScheduledFor || null,
+          guestCount: storeGuestCount || tablePax || null,
+          reservationId: storeReservationId || null,
+          priceFingerprint: liveQuoteCheck.priceFingerprint,
+        });
 
-      if (res.ok) {
-        const orderData = await res.json();
-        if (orderData && orderData.id) {
-          setSessionOrders((prev) => deduplicateOrders([orderData, ...prev]));
+        if (orderBody.items.length === 0) {
+          showToast('Menu items are still syncing from restaurant catalog. Please try again.');
+          setIsPlacingOrder(false);
+          return;
         }
 
+        const primaryOrderTokenPref: 'customer' | 'guest' = loadCustomerAuth()?.accessToken
+          ? 'customer'
+          : 'guest';
+        let res = await customerApiFetch(
+          '/api/v1/customer/orders',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(orderBody),
+          },
+          { preferToken: primaryOrderTokenPref },
+        );
+        if (
+          (res.status === 401 || res.status === 403) &&
+          primaryOrderTokenPref === 'customer' &&
+          loadGuestSession()?.guestSessionToken
+        ) {
+          res = await customerApiFetch(
+            '/api/v1/customer/orders',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(orderBody),
+            },
+            { preferToken: 'guest' },
+          );
+        }
+
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          const freshQuote = errJson?.details?.quote || errJson?.quote;
+          if (res.status === 409 && freshQuote && typeof freshQuote.total_paise === 'number') {
+            const refreshedMsg = `Menu prices were updated — total refreshed to ₹${(freshQuote.total_paise / 100).toFixed(2)}`;
+            useOrderStore.getState().setLiveServerQuote({
+              sessionId: currentSessionId,
+              subtotalPaise: freshQuote.subtotal_paise ?? freshQuote.total_paise,
+              taxPaise: freshQuote.tax_paise ?? 0,
+              totalPaise: freshQuote.total_paise,
+              priceFingerprint: freshQuote.price_fingerprint || '',
+              priceDriftDetected: true,
+              refreshedMessage: refreshedMsg,
+            });
+            pendingCheckoutOrderRef.current = null;
+            showToast(refreshedMsg);
+            return;
+          }
+          const friendlyError = formatApiErrorMessage(errJson, 'Unable to place order. Please review your cart.');
+          console.warn('Order placement rejected:', res.status, friendlyError);
+          showToast(friendlyError);
+          return;
+        }
+
+        orderData = await res.json();
+        if (orderData && orderData.id) {
+          pendingCheckoutOrderRef.current = { sessionId: currentSessionId, cartKey, order: orderData };
+          setSessionOrders((prev) => deduplicateOrders([orderData, ...prev]));
+        }
+      }
+
+      if (orderData?.id && orderData?.payment_status === 'POSTPAID_OPEN') {
+        pendingCheckoutOrderRef.current = null;
         try {
-          const payRes = await customerApiFetch(
+          localStorage.removeItem('dineflow_customer_cart_v2');
+        } catch {}
+        setCartLines([]);
+        setIsCartOpen(false);
+        setIsBookingModalOpen(false);
+        await fetchSessionOrders(currentSessionId);
+        setOrdersViewMode('CURRENT');
+        setIsOrdersHistoryOpen(true);
+        showToast('🔥 Order sent directly to kitchen! Pay your open table bill anytime.');
+        return;
+      }
+
+      if (orderData?.id) {
+        try {
+          const primaryTokenPref: 'customer' | 'guest' = loadGuestSession()?.guestSessionToken
+            ? 'guest'
+            : 'customer';
+          const returnUrl =
+            typeof window !== 'undefined'
+              ? `${window.location.origin}/payment/phonepe/return`
+              : undefined;
+          const payPayload = JSON.stringify({
+            order_id: orderData.id,
+            idempotency_key: crypto.randomUUID(),
+            method: 'UPI',
+            ...(returnUrl ? { return_url: returnUrl } : {}),
+          });
+          let payRes = await customerApiFetch(
             '/api/v1/customer/payments',
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                order_id: orderData.id,
-                idempotency_key: crypto.randomUUID(),
-                method: selectedPaymentMethod === 'UPI' ? 'UPI' : 'PAY_AT_COUNTER',
-              }),
+              body: payPayload,
             },
-            { preferToken: 'guest' },
+            { preferToken: primaryTokenPref },
           );
 
+          if ((payRes.status === 401 || payRes.status === 403) && loadCustomerAuth()?.accessToken && primaryTokenPref !== 'customer') {
+            payRes = await customerApiFetch(
+              '/api/v1/customer/payments',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: payPayload,
+              },
+              { preferToken: 'customer' },
+            );
+          }
+
           if (payRes.ok) {
+            pendingCheckoutOrderRef.current = null;
             const payData = await payRes.json();
-            if (selectedPaymentMethod === 'CASH') {
-              setCartLines([]);
-              setIsCartOpen(false);
-              fetchSessionOrders(currentSessionId);
-              setOrdersFilterTab('PREPARING');
-              setIsOrdersHistoryOpen(true);
-              showToast('Order placed! Counter/cash payment request sent — staff will confirm settlement 💵');
-            } else {
-              const checkout = payData.checkoutPayload || {};
-              if (!checkout.redirectUrl && !checkout.qrCodeUrl && !checkout.upiString) {
-                showToast('Payment gateway session created, awaiting checkout details.');
-              }
-              setPaymentQrData({
-                paymentId: payData.id,
-                orderId: orderData.id,
-                sessionId: currentSessionId,
-                redirectUrl: checkout.redirectUrl,
-                qrCodeUrl: checkout.qrCodeUrl || '',
-                upiString: checkout.upiString || '',
-              });
-              setIsPaymentModalOpen(true);
+            const checkout = payData.checkoutPayload || {};
+            if (!checkout.redirectUrl && !checkout.qrCodeUrl && !checkout.upiString) {
+              showToast('Payment gateway session created, awaiting checkout details.');
             }
+            setPaymentQrData({
+              paymentId: payData.id,
+              orderId: orderData.id,
+              sessionId: currentSessionId,
+              redirectUrl: checkout.redirectUrl,
+              qrCodeUrl: checkout.qrCodeUrl || '',
+              upiString: checkout.upiString || '',
+              merchantOrderId: checkout.merchantOrderId,
+              amountPaise: typeof checkout.amountPaise === 'number' ? checkout.amountPaise : undefined,
+              expiresAt: checkout.expiresAt,
+              sandboxMode: Boolean(checkout.sandboxMode),
+            });
+            setIsPaymentModalOpen(true);
           } else {
             const payErr = await payRes.json().catch(() => ({}));
-            showToast(payErr.detail || payErr.message || 'Unable to initialize payment. Your order is saved.');
+            showToast(payErr.detail || payErr.message || 'Unable to initialize payment. Please retry UPI payment.');
+            setPaymentQrData(null);
+            setIsPaymentModalOpen(true);
           }
         } catch {
-          showToast('Unable to initialize payment gateway.');
+          showToast('Unable to initialize payment gateway. Please retry UPI payment below.');
+          setPaymentQrData(null);
+          setIsPaymentModalOpen(true);
         }
-      } else {
-        const errJson = await res.json().catch(() => ({}));
-        console.error('Order placement failed:', errJson);
-        showToast(errJson.detail || errJson.message || 'Unable to place order. Please review your cart.');
       }
     } catch (e) {
-      console.error('Order error:', e);
+      console.warn('Order error:', e);
       showToast('Network error while placing order.');
     } finally {
       setIsPlacingOrder(false);
+    }
+  };
+
+  const handlePayOpenTableBill = async () => {
+    const sid = useOrderStore.getState().activeSessionId || loadGuestSession()?.sessionId || '';
+    if (!sid || isPayingOpenBill) return;
+    setIsPayingOpenBill(true);
+    useOrderStore.getState().resetCheckoutState();
+    try {
+      const primaryTokenPref: 'customer' | 'guest' = loadGuestSession()?.guestSessionToken
+        ? 'guest'
+        : 'customer';
+      const returnUrl =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/payment/phonepe/return`
+          : undefined;
+      const body = JSON.stringify({
+        session_id: sid,
+        idempotency_key: crypto.randomUUID(),
+        method: 'UPI',
+        ...(returnUrl ? { return_url: returnUrl } : {}),
+      });
+      let payRes = await customerApiFetch(
+        '/api/v1/customer/payments',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
+        { preferToken: primaryTokenPref },
+      );
+      if ((payRes.status === 401 || payRes.status === 403) && loadCustomerAuth()?.accessToken && primaryTokenPref !== 'customer') {
+        payRes = await customerApiFetch(
+          '/api/v1/customer/payments',
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
+          { preferToken: 'customer' },
+        );
+      }
+      if (!payRes.ok) {
+        const err = await payRes.json().catch(() => ({}));
+        showToast(err.detail || err.message || 'Unable to start consolidated bill payment.');
+        return;
+      }
+      const payData = await payRes.json();
+      const checkout = payData.checkoutPayload || {};
+      const leadOrderId = Array.isArray(payData.orderIds) && payData.orderIds[0] ? payData.orderIds[0] : '';
+      setPaymentQrData({
+        paymentId: payData.id,
+        orderId: leadOrderId,
+        sessionId: sid,
+        redirectUrl: checkout.redirectUrl,
+        qrCodeUrl: checkout.qrCodeUrl || '',
+        upiString: checkout.upiString || '',
+        merchantOrderId: checkout.merchantOrderId,
+        amountPaise: typeof checkout.amountPaise === 'number' ? checkout.amountPaise : undefined,
+        expiresAt: checkout.expiresAt,
+        sandboxMode: Boolean(checkout.sandboxMode),
+      });
+      setIsPaymentModalOpen(true);
+    } catch {
+      showToast('Network error starting open table bill settlement.');
+    } finally {
+      setIsPayingOpenBill(false);
+    }
+  };
+
+  const handleRequestTableBill = async () => {
+    const sid = useOrderStore.getState().activeSessionId || loadGuestSession()?.sessionId || '';
+    if (!sid || isRequestingBill) return;
+    setIsRequestingBill(true);
+    try {
+      const primaryTokenPref: 'customer' | 'guest' = loadGuestSession()?.guestSessionToken
+        ? 'guest'
+        : 'customer';
+      let res = await customerApiFetch(
+        `/api/v1/customer/sessions/${encodeURIComponent(sid)}/request-bill`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+        { preferToken: primaryTokenPref },
+      );
+      if ((res.status === 401 || res.status === 403) && loadCustomerAuth()?.accessToken && primaryTokenPref !== 'customer') {
+        res = await customerApiFetch(
+          `/api/v1/customer/sessions/${encodeURIComponent(sid)}/request-bill`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          },
+          { preferToken: 'customer' },
+        );
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || err.message || 'Could not send bill request.');
+        return;
+      }
+      showToast('🧾 Bill requested! Your Captain / Cashier has been notified.');
+    } catch {
+      showToast('Network error sending bill request.');
+    } finally {
+      setIsRequestingBill(false);
     }
   };
 
@@ -2064,47 +3099,62 @@ export default function CustomerDineInPage() {
 
     setPaymentLoading(true);
     try {
-      const res = await customerApiFetch(
+      const primaryTokenPref: 'customer' | 'guest' = loadGuestSession()?.guestSessionToken
+        ? 'guest'
+        : 'customer';
+      const returnUrl =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/payment/phonepe/return`
+          : undefined;
+      const payBody = JSON.stringify({
+        order_id: targetOrder.id,
+        idempotency_key: crypto.randomUUID(),
+        method: 'UPI',
+        ...(returnUrl ? { return_url: returnUrl } : {}),
+      });
+      let res = await customerApiFetch(
         '/api/v1/customer/payments',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            order_id: targetOrder.id,
-            idempotency_key: crypto.randomUUID(),
-            method: selectedPaymentMethod === 'UPI' ? 'UPI' : 'PAY_AT_COUNTER',
-          }),
+          body: payBody,
         },
-        { preferToken: 'guest' },
+        { preferToken: primaryTokenPref },
       );
+      if ((res.status === 401 || res.status === 403) && loadCustomerAuth()?.accessToken && primaryTokenPref !== 'customer') {
+        res = await customerApiFetch(
+          '/api/v1/customer/payments',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payBody,
+          },
+          { preferToken: 'customer' },
+        );
+      }
 
       if (res.ok) {
         const payData = await res.json();
-        if (selectedPaymentMethod === 'CASH') {
-          setCartLines([]);
-          setIsCartOpen(false);
-          if (activeSessionId) fetchSessionOrders(activeSessionId);
-          setOrdersFilterTab('PREPARING');
-          setIsOrdersHistoryOpen(true);
-          showToast('Counter payment request sent — please pay staff at table/counter 💵');
-        } else {
-          const checkout = payData.checkoutPayload || {};
-          setPaymentQrData({
-            paymentId: payData.id,
-            orderId: targetOrder.id,
-            sessionId: activeSessionId,
-            redirectUrl: checkout.redirectUrl,
-            qrCodeUrl: checkout.qrCodeUrl || '',
-            upiString: checkout.upiString || '',
-          });
-          setIsPaymentModalOpen(true);
-        }
+        const checkout = payData.checkoutPayload || {};
+        setPaymentQrData({
+          paymentId: payData.id,
+          orderId: targetOrder.id,
+          sessionId: activeSessionId,
+          redirectUrl: checkout.redirectUrl,
+          qrCodeUrl: checkout.qrCodeUrl || '',
+          upiString: checkout.upiString || '',
+          merchantOrderId: checkout.merchantOrderId,
+          amountPaise: typeof checkout.amountPaise === 'number' ? checkout.amountPaise : undefined,
+          expiresAt: checkout.expiresAt,
+          sandboxMode: Boolean(checkout.sandboxMode),
+        });
+        setIsPaymentModalOpen(true);
       } else {
         const err = await res.json().catch(() => ({}));
         showToast(err.detail || err.message || 'Unable to start payment.');
       }
     } catch (err) {
-      console.error('Payment initiation error:', err);
+      console.warn('Payment initiation error:', err);
       showToast('Payment initiation failed.');
     } finally {
       setPaymentLoading(false);
@@ -2133,11 +3183,11 @@ export default function CustomerDineInPage() {
       if (targetSessionId) {
         await fetchSessionOrders(targetSessionId);
       }
-      setOrdersFilterTab('PREPARING');
+      setOrdersViewMode('CURRENT');
       setIsOrdersHistoryOpen(true);
       showToast('Payment confirmed! Kitchen is preparing your dishes 🍳');
     } catch (err) {
-      console.error('Payment confirmation error:', err);
+      console.warn('Payment confirmation error:', err);
     } finally {
       setPaymentLoading(false);
     }
@@ -2148,13 +3198,22 @@ export default function CustomerDineInPage() {
     const promptToSend = customPrompt || aiInput;
     if (!promptToSend.trim() || aiLoading) return;
 
-    const guestSession = loadGuestSession();
+    let guestSession = loadGuestSession();
+    const customerAuth = loadCustomerAuth();
+    if (!guestSession?.guestSessionToken && !customerAuth?.accessToken) {
+      const resumed = await resumeCustomerSessionRemote(activeOrgId || undefined);
+      if (resumed?.active) {
+        guestSession = loadGuestSession();
+      }
+    }
+
     const tenant = resolveTenantIds(guestSession);
     const targetOrgId = activeOrgId || tenant.orgId;
     const targetOutletId = activeOutletId || tenant.outletId;
+    const hasAuthToken = Boolean(guestSession?.guestSessionToken || customerAuth?.accessToken);
 
-    if (!guestSession?.guestSessionToken || !targetOrgId || !targetOutletId) {
-      showToast('Scan your table QR code to chat with the AI concierge.');
+    if (!hasAuthToken || !targetOrgId || !targetOutletId) {
+      showToast('Select your table or sign in to chat with Chef AI.');
       return;
     }
 
@@ -2169,29 +3228,38 @@ export default function CustomerDineInPage() {
         .filter(Boolean) as string[];
 
       const sendRequest = async (sessionIdToUse: string | null) => {
-        const payload: Record<string, unknown> = {
-          org_id: targetOrgId,
-          outlet_id: targetOutletId,
+        const payload = buildChefAiChatPayload({
+          outletId: targetOutletId,
+          tableSessionId: activeSessionId || guestSession?.sessionId || null,
+          sessionId: sessionIdToUse,
           message: userMsg,
-        };
-        if (wishlistNames.length > 0) {
-          payload['wishlistDishNames'] = wishlistNames;
-        }
-        if (sessionIdToUse) {
-          payload['session_id'] = sessionIdToUse;
-        }
-        if (activeSessionId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeSessionId)) {
-          payload['table_session_id'] = activeSessionId;
-        }
-        return customerApiFetch(
+          wishlistDishNames: wishlistNames,
+        });
+        const preferToken: 'guest' | 'customer' = guestSession?.guestSessionToken
+          ? 'guest'
+          : 'customer';
+        const bodyStr = JSON.stringify(payload);
+        let res = await customerApiFetch(
           '/api/v1/public/ai/chat',
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
+            body: bodyStr,
           },
-          { preferToken: 'guest' },
+          { preferToken },
         );
+        if ((res.status === 401 || res.status === 403) && customerAuth?.accessToken && preferToken !== 'customer') {
+          res = await customerApiFetch(
+            '/api/v1/public/ai/chat',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: bodyStr,
+            },
+            { preferToken: 'customer' },
+          );
+        }
+        return res;
       };
 
       let res = await sendRequest(aiSessionId);
@@ -2210,6 +3278,7 @@ export default function CustomerDineInPage() {
           data.reply ||
           data.message ||
           'How can I help you explore our menu today?';
+        const proposedServiceCall = normalizeProposedServiceCall(data.proposedServiceCall);
         setAiMessages((prev) => [
           ...prev,
           {
@@ -2218,6 +3287,13 @@ export default function CustomerDineInPage() {
             proposedCartItems: Array.isArray(data.proposedCartItems) && data.proposedCartItems.length > 0
               ? data.proposedCartItems
               : undefined,
+            ...(proposedServiceCall
+              ? {
+                  proposedServiceCall,
+                  serviceCallState: 'IDLE' as const,
+                  editedServiceNote: proposedServiceCall.note ?? '',
+                }
+              : {}),
           },
         ]);
       } else {
@@ -2243,6 +3319,35 @@ export default function CustomerDineInPage() {
       ]);
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  const handleConfirmAiServiceCall = async (
+    msgIndex: number,
+    proposal: ProposedServiceCall,
+    editedNote?: string,
+  ) => {
+    setAiMessages((prev) =>
+      prev.map((m, idx) => (idx === msgIndex ? { ...m, serviceCallState: 'SENDING' } : m)),
+    );
+    try {
+      const req = mapProposedServiceCallToRequest(proposal, editedNote);
+      const created = await handleCreateServiceCall(req);
+      setAiMessages((prev) =>
+        prev.map((m, idx) =>
+          idx === msgIndex
+            ? {
+                ...m,
+                serviceCallState: 'SENT',
+                ...(created?.id ? { sentCallId: created.id } : {}),
+              }
+            : m,
+        ),
+      );
+    } catch {
+      setAiMessages((prev) =>
+        prev.map((m, idx) => (idx === msgIndex ? { ...m, serviceCallState: 'IDLE' } : m)),
+      );
     }
   };
 
@@ -2400,8 +3505,8 @@ export default function CustomerDineInPage() {
   // Deep link action from Hero Carousel
   const handleHeroAction = (slide: HeroSlideItem) => {
     if (slide.couponCode) {
-      navigator.clipboard.writeText(slide.couponCode);
-      handleApplyCoupon(slide.couponCode);
+      copyTextSafely(slide.couponCode);
+      void handleApplyCoupon(slide.couponCode);
       return;
     }
     if (slide.categoryTarget) {
@@ -2471,8 +3576,15 @@ export default function CustomerDineInPage() {
           {/* 1. Top Nav Bar */}
           <TopNavBar
             view="home"
+            restaurantName={outletConfig?.outletName || 'DineFlow'}
             onOpenProfile={() => setIsProfileOpen(true)}
-            onOpenBookingModal={() => setIsBookingModalOpen(true)}
+            onOpenTableModal={() => openBookingModal('DINE_IN')}
+            onOpenBookingModal={() => openBookingModal(storeOrderType)}
+            onOpenTableService={() => {
+              void fetchCustomerServiceCalls();
+              setIsTableServiceOpen(true);
+            }}
+            activeServiceCallCount={activeServiceCallCount}
             customerToken={customerToken}
             customerDisplayName={customerProfile?.displayName}
             cartPulse={cartPulse}
@@ -2481,10 +3593,15 @@ export default function CustomerDineInPage() {
           />
 
           {/* Omnichannel Ordering Mode Bar */}
+          {(() => {
+            const allowPreBook = isCustomerFeatureEnabled(outletConfig, 'PRE_BOOK_RESERVATIONS');
+            const allowTakeaway = isCustomerFeatureEnabled(outletConfig, 'TAKEAWAY_ORDERING');
+            const modeCount = 1 + (allowPreBook ? 1 : 0) + (allowTakeaway ? 1 : 0);
+            return (
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(3, 1fr)',
+              gridTemplateColumns: `repeat(${modeCount}, 1fr)`,
               gap: '6px',
               margin: '10px 0 14px',
               padding: '4px',
@@ -2495,12 +3612,7 @@ export default function CustomerDineInPage() {
           >
             <button
               type="button"
-              onClick={() => {
-                if (storeOrderType !== 'DINE_IN') {
-                  setOrderType('DINE_IN');
-                }
-                setIsTableModalOpen(true);
-              }}
+              onClick={() => openBookingModal('DINE_IN')}
               style={{
                 padding: '8px 4px',
                 borderRadius: '8px',
@@ -2518,16 +3630,17 @@ export default function CustomerDineInPage() {
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
               }}
-              title={selectedTable ? `Table ${selectedTable}` : 'Select Table'}
+              title={dineInTableLabel}
             >
               <span>🪑</span>
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {selectedTable ? `Dine-In · Table ${selectedTable} ▾` : 'Dine-In · Select Table ▾'}
+                {`Dine-In · ${dineInTableLabel} ▾`}
               </span>
             </button>
+            {allowPreBook && (
             <button
               type="button"
-              onClick={() => setIsBookingModalOpen(true)}
+              onClick={() => openBookingModal('PRE_BOOK_DINE_IN')}
               style={{
                 padding: '8px 4px',
                 borderRadius: '8px',
@@ -2546,9 +3659,11 @@ export default function CustomerDineInPage() {
               <span>📅</span>
               <span>Pre-Book</span>
             </button>
+            )}
+            {allowTakeaway && (
             <button
               type="button"
-              onClick={() => setIsBookingModalOpen(true)}
+              onClick={() => openBookingModal('TAKEAWAY')}
               style={{
                 padding: '8px 4px',
                 borderRadius: '8px',
@@ -2567,7 +3682,10 @@ export default function CustomerDineInPage() {
               <span>🛍️</span>
               <span>Takeaway</span>
             </button>
+            )}
           </div>
+            );
+          })()}
 
           {/* Active Order Tracker Banner */}
           <OrderTrackerBanner />
@@ -2624,6 +3742,7 @@ export default function CustomerDineInPage() {
           )}
 
           {/* 3. Offers and Coupons */}
+          {isCustomerFeatureEnabled(outletConfig, 'COUPONS_LOYALTY') && (
           <section className="home-section">
             <div className="home-section-header">
               <div className="section-title-wrap">
@@ -2695,8 +3814,8 @@ export default function CustomerDineInPage() {
                       <button
                         className="offer-apply-btn"
                         onClick={() => {
-                          navigator.clipboard.writeText(off.code);
-                          handleApplyCoupon(off.code);
+                          copyTextSafely(off.code);
+                          void handleApplyCoupon(off.code);
                         }}
                       >
                         {appliedCoupon === off.code ? 'Applied ✓' : 'Copy & Apply'}
@@ -2729,8 +3848,8 @@ export default function CustomerDineInPage() {
                       <button
                         className="offer-apply-btn"
                         onClick={() => {
-                          navigator.clipboard.writeText(off.code);
-                          handleApplyCoupon(off.code);
+                          copyTextSafely(off.code);
+                          void handleApplyCoupon(off.code);
                         }}
                       >
                         {appliedCoupon === off.code ? 'Applied ✓' : 'Copy & Apply'}
@@ -2741,8 +3860,10 @@ export default function CustomerDineInPage() {
               </div>
             )}
           </section>
+          )}
 
           {/* 🔥 Top Combos & Feasts Horizontal Rail */}
+          {isCustomerFeatureEnabled(outletConfig, 'COMPOSED_COMBOS') && (
           <section className="home-section">
             <div className="home-section-header">
               <div className="section-title-wrap">
@@ -2857,6 +3978,7 @@ export default function CustomerDineInPage() {
             })}
             </div>
           </section>
+          )}
 
           {/* 4. Top Sellers */}
           <section className="home-section">
@@ -3084,10 +4206,17 @@ export default function CustomerDineInPage() {
           {/* 1. Top Nav Bar */}
           <TopNavBar
             view="menu"
+            restaurantName={outletConfig?.outletName || 'DineFlow'}
             onNavigateView={setCurrentView}
             onOpenFilterSheet={() => setIsFilterSheetOpen(true)}
-            onOpenBookingModal={() => setIsBookingModalOpen(true)}
+            onOpenTableModal={() => openBookingModal('DINE_IN')}
+            onOpenBookingModal={() => openBookingModal(storeOrderType)}
+            onOpenTableService={() => {
+              void fetchCustomerServiceCalls();
+              setIsTableServiceOpen(true);
+            }}
             activeFilterCount={activeFilterCount}
+            activeServiceCallCount={activeServiceCallCount}
             onOpenProfile={() => setIsProfileOpen(true)}
             customerToken={customerToken}
             customerDisplayName={customerProfile?.displayName}
@@ -3097,10 +4226,15 @@ export default function CustomerDineInPage() {
           />
 
           {/* Omnichannel Ordering Mode Bar */}
+          {(() => {
+            const allowPreBook = isCustomerFeatureEnabled(outletConfig, 'PRE_BOOK_RESERVATIONS');
+            const allowTakeaway = isCustomerFeatureEnabled(outletConfig, 'TAKEAWAY_ORDERING');
+            const modeCount = 1 + (allowPreBook ? 1 : 0) + (allowTakeaway ? 1 : 0);
+            return (
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(3, 1fr)',
+              gridTemplateColumns: `repeat(${modeCount}, 1fr)`,
               gap: '6px',
               margin: '8px 16px 12px 16px',
               padding: '4px',
@@ -3111,12 +4245,7 @@ export default function CustomerDineInPage() {
           >
             <button
               type="button"
-              onClick={() => {
-                if (storeOrderType !== 'DINE_IN') {
-                  setOrderType('DINE_IN');
-                }
-                setIsTableModalOpen(true);
-              }}
+              onClick={() => openBookingModal('DINE_IN')}
               style={{
                 padding: '8px 4px',
                 borderRadius: '8px',
@@ -3134,16 +4263,17 @@ export default function CustomerDineInPage() {
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
               }}
-              title={selectedTable ? `Table ${selectedTable}` : 'Select Table'}
+              title={dineInTableLabel}
             >
               <span>🪑</span>
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {selectedTable ? `Dine-In · Table ${selectedTable} ▾` : 'Dine-In · Select Table ▾'}
+                {`Dine-In · ${dineInTableLabel} ▾`}
               </span>
             </button>
+            {allowPreBook && (
             <button
               type="button"
-              onClick={() => setIsBookingModalOpen(true)}
+              onClick={() => openBookingModal('PRE_BOOK_DINE_IN')}
               style={{
                 padding: '8px 4px',
                 borderRadius: '8px',
@@ -3162,9 +4292,11 @@ export default function CustomerDineInPage() {
               <span>📅</span>
               <span>Pre-Book</span>
             </button>
+            )}
+            {allowTakeaway && (
             <button
               type="button"
-              onClick={() => setIsBookingModalOpen(true)}
+              onClick={() => openBookingModal('TAKEAWAY')}
               style={{
                 padding: '8px 4px',
                 borderRadius: '8px',
@@ -3183,7 +4315,10 @@ export default function CustomerDineInPage() {
               <span>🛍️</span>
               <span>Takeaway</span>
             </button>
+            )}
           </div>
+            );
+          })()}
 
           {/* Active Order Tracker Banner */}
           <OrderTrackerBanner
@@ -3233,6 +4368,7 @@ export default function CustomerDineInPage() {
         }}
       >
         {/* Sticky Chatbot Button (Bottom-left) */}
+        {isCustomerFeatureEnabled(outletConfig, 'CHEF_AI_ASSISTANT') && (
         <button
           className="floating-circular-btn floating-chat-btn"
           onClick={() => setIsAiOpen(true)}
@@ -3241,6 +4377,7 @@ export default function CustomerDineInPage() {
           <span style={{ fontSize: '1.2rem' }}>👨‍🍳</span>
           <span>Chef AI</span>
         </button>
+        )}
 
 
         {/* Sticky Menu Button (Bottom-right - jumps to Menu view) */}
@@ -4111,13 +5248,66 @@ export default function CustomerDineInPage() {
                 variant="card"
                 onViewOrders={() => {
                   setIsProfileOpen(false);
+                  setOrdersViewMode('CURRENT');
                   setIsOrdersHistoryOpen(true);
                 }}
                 alwaysShow
               />
 
-              {/* Saved Table Diners & Dining Preferences (ONLY VISIBLE WHEN SIGNED IN) */}
-              {customerToken ? (
+              {/* Previous Sessions Order History under Profile */}
+              <div
+                style={{
+                  background: 'rgba(255,255,255,0.03)',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  borderRadius: '12px',
+                  padding: '12px 14px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '10px',
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: '0.86rem', fontWeight: 800, color: '#fff', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span>🕒</span>
+                    <span>Order History (Previous Sessions)</span>
+                  </div>
+                  <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '2px' }}>
+                    {customerToken
+                      ? `${pastSessionOrders.length} previous order${pastSessionOrders.length === 1 ? '' : 's'} saved to your account`
+                      : 'Sign in to view past dining sessions & receipts'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsProfileOpen(false);
+                    if (!customerToken) {
+                      openBottomAuthSheet('SIGNIN');
+                      showToast('Please sign in to view your previous order history.');
+                      return;
+                    }
+                    setOrdersViewMode('PAST_HISTORY');
+                    setIsOrdersHistoryOpen(true);
+                  }}
+                  style={{
+                    background: 'rgba(245, 158, 11, 0.16)',
+                    border: '1px solid rgba(245, 158, 11, 0.45)',
+                    borderRadius: '8px',
+                    color: '#fbbf24',
+                    fontSize: '0.74rem',
+                    fontWeight: 800,
+                    padding: '6px 12px',
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {customerToken ? 'View History →' : 'Sign In'}
+                </button>
+              </div>
+
+              {/* Saved Table Diners & Dining Preferences (ONLY VISIBLE WHEN ENTITLED & SIGNED IN) */}
+              {!isCustomerFeatureEnabled(outletConfig, 'SAVED_TASTE_PROFILES') ? null : customerToken ? (
                 <div className="profile-diners-section">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <div>
@@ -4357,7 +5547,7 @@ export default function CustomerDineInPage() {
       )}
 
       {/* Chef AI Chat Modal / Sheet (Always accessible from bottom-left circular button) */}
-      {isAiOpen && (
+      {isAiOpen && isCustomerFeatureEnabled(outletConfig, 'CHEF_AI_ASSISTANT') && (
         <div className="filter-sheet-overlay" onClick={() => setIsAiOpen(false)}>
           <div
             className="filter-sheet-panel"
@@ -4369,7 +5559,11 @@ export default function CustomerDineInPage() {
                 <span style={{ fontSize: '1.4rem' }}>👨‍🍳</span>
                 <div>
                   <h3 style={{ fontSize: '1.05rem', fontWeight: 800, color: '#fff' }}>Chef AI Assistant</h3>
-                  <span style={{ fontSize: '0.72rem', color: '#10b981' }}>● Online · Table {selectedTable}</span>
+                  <span style={{ fontSize: '0.72rem', color: '#10b981' }}>
+                    {selectedTable && selectedTable !== '--'
+                      ? `● Online · Table ${selectedTable}`
+                      : '● Online · Menu Assistant'}
+                  </span>
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -4380,7 +5574,9 @@ export default function CustomerDineInPage() {
                     setAiMessages([
                       {
                         role: 'assistant',
-                        text: "Namaste! I'm Chef AI at Royal Spice Bistro. 👨‍🍳 Looking for dish recommendations, spice customisations, or pairing ideas for your table?",
+                        text: outletConfig?.outletName
+                          ? `Namaste! I'm Chef AI at ${outletConfig.outletName}. 👨‍🍳 Looking for dish recommendations, spice customisations, or pairing ideas for your table?`
+                          : "Namaste! I'm Chef AI. 👨‍🍳 Looking for dish recommendations, spice customisations, or pairing ideas for your table?",
                       },
                     ]);
                   }}
@@ -4457,6 +5653,193 @@ export default function CustomerDineInPage() {
                   }}
                 >
                   <div>{msg.text}</div>
+                  {msg.proposedServiceCall && msg.serviceCallState !== 'DISMISSED' && (() => {
+                    const isSeatedDineIn =
+                      storeOrderType === 'DINE_IN' &&
+                      isTableVerified &&
+                      Boolean(activeSessionId) &&
+                      Boolean(selectedTable) &&
+                      selectedTable !== '--';
+                    const proposal = msg.proposedServiceCall;
+                    const cardLabel = formatChefAiServiceCallLabel(
+                      proposal,
+                      isSeatedDineIn ? dineInTableLabel : null,
+                    );
+                    return (
+                      <div
+                        data-testid="ai-service-call-card"
+                        style={{
+                          marginTop: '10px',
+                          padding: '10px 12px',
+                          borderRadius: '10px',
+                          background: 'rgba(15, 23, 42, 0.78)',
+                          border: '1px solid rgba(245, 158, 11, 0.35)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          <span style={{ fontSize: '0.72rem', color: '#fbbf24', fontWeight: 800 }}>
+                            Table Service Request
+                          </span>
+                          <span style={{ fontSize: '0.84rem', fontWeight: 700, color: '#f8fafc' }}>
+                            {cardLabel}
+                          </span>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                            {proposal.reasons.map((r) => (
+                              <span
+                                key={r}
+                                style={{
+                                  fontSize: '0.72rem',
+                                  fontWeight: 700,
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                  background: 'rgba(245, 158, 11, 0.16)',
+                                  border: '1px solid rgba(245, 158, 11, 0.4)',
+                                  color: '#fde68a',
+                                }}
+                              >
+                                {getProposedServiceCallIcon(r)} {getProposedServiceCallLabel(r)}
+                              </span>
+                            ))}
+                          </div>
+                          {isSeatedDineIn && msg.serviceCallState !== 'SENT' ? (
+                            <input
+                              type="text"
+                              data-testid="ai-service-call-note-input"
+                              maxLength={160}
+                              placeholder="Optional note for staff..."
+                              value={msg.editedServiceNote ?? proposal.note ?? ''}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setAiMessages((prev) =>
+                                  prev.map((m, idx) =>
+                                    idx === i ? { ...m, editedServiceNote: nextVal } : m,
+                                  ),
+                                );
+                              }}
+                              style={{
+                                width: '100%',
+                                padding: '6px 9px',
+                                borderRadius: '8px',
+                                background: 'rgba(0, 0, 0, 0.35)',
+                                border: '1px solid rgba(255, 255, 255, 0.14)',
+                                color: '#f8fafc',
+                                fontSize: '0.74rem',
+                                boxSizing: 'border-box',
+                              }}
+                            />
+                          ) : (
+                            (msg.editedServiceNote || proposal.note) && (
+                              <span style={{ fontSize: '0.72rem', color: '#cbd5e1' }}>
+                                “{msg.editedServiceNote || proposal.note}”
+                              </span>
+                            )
+                          )}
+                        </div>
+                        {isSeatedDineIn ? (
+                          msg.serviceCallState === 'SENT' ? (
+                            <button
+                              type="button"
+                              data-testid="ai-service-call-manage-btn"
+                              onClick={() => {
+                                setIsAiOpen(false);
+                                void fetchCustomerServiceCalls();
+                                setIsTableServiceOpen(true);
+                              }}
+                              style={{
+                                width: '100%',
+                                padding: '7px 10px',
+                                borderRadius: '8px',
+                                background: 'rgba(16, 185, 129, 0.16)',
+                                border: '1px solid rgba(16, 185, 129, 0.4)',
+                                color: '#34d399',
+                                fontSize: '0.76rem',
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              ✓ Request Sent · Tap to Manage
+                            </button>
+                          ) : (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <button
+                                type="button"
+                                data-testid="ai-service-call-send-btn"
+                                disabled={msg.serviceCallState === 'SENDING'}
+                                onClick={() =>
+                                  void handleConfirmAiServiceCall(
+                                    i,
+                                    proposal,
+                                    msg.editedServiceNote ?? proposal.note,
+                                  )
+                                }
+                                style={{
+                                  flex: 1,
+                                  padding: '7px 12px',
+                                  borderRadius: '8px',
+                                  border: 'none',
+                                  background: 'linear-gradient(135deg, #f59e0b, #ea580c)',
+                                  color: '#000',
+                                  fontSize: '0.78rem',
+                                  fontWeight: 800,
+                                  cursor: msg.serviceCallState === 'SENDING' ? 'wait' : 'pointer',
+                                }}
+                              >
+                                {msg.serviceCallState === 'SENDING' ? 'Sending...' : 'Send Request'}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="ai-service-call-dismiss-btn"
+                                onClick={() =>
+                                  setAiMessages((prev) =>
+                                    prev.map((m, idx) =>
+                                      idx === i ? { ...m, serviceCallState: 'DISMISSED' } : m,
+                                    ),
+                                  )
+                                }
+                                style={{
+                                  padding: '7px 10px',
+                                  borderRadius: '8px',
+                                  background: 'transparent',
+                                  border: 'none',
+                                  color: '#94a3b8',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="ai-service-call-select-table-btn"
+                            onClick={() => {
+                              setIsAiOpen(false);
+                              openTopTableDrawer();
+                            }}
+                            style={{
+                              width: '100%',
+                              padding: '7px 12px',
+                              borderRadius: '8px',
+                              background: 'rgba(245, 158, 11, 0.16)',
+                              border: '1px solid rgba(245, 158, 11, 0.45)',
+                              color: '#fbbf24',
+                              fontSize: '0.76rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Select Table First
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {msg.proposedCartItems && msg.proposedCartItems.length > 0 && (
                     <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
                       <span style={{ fontSize: '0.72rem', color: 'var(--accent-gold)', fontWeight: 700 }}>
@@ -5011,7 +6394,7 @@ export default function CustomerDineInPage() {
           ══════════════════════════════════════════════════════════════════════ */}
       {/* 1. Slide-Out Cart Drawer */}
       <CartDrawer
-        onPlaceOrder={handlePlaceOrder}
+        onPlaceOrder={(tbl) => void handlePlaceOrder(tbl)}
         isPlacingOrder={isPlacingOrder}
         onViewOrders={() => setIsOrdersHistoryOpen(true)}
         flattenedPlatesCount={flattenedPlates.length}
@@ -5019,16 +6402,28 @@ export default function CustomerDineInPage() {
         onOpenAvailableCoupons={() => setIsAvailableCouponsOpen(true)}
         outletTables={outletTables}
         outletTablesLoaded={outletTablesLoaded}
+        outletConfig={outletConfig}
         showToast={showToast}
         onApplyCoupon={handleApplyCoupon}
+        onEditCartLine={(line, focusedComponentId) => {
+          setEditingCartContext({
+            cartLineId: line.cartLineId,
+            focusedComponentId: focusedComponentId ?? null,
+          });
+          setActiveCustomizingItem(line.item);
+          setIsCartOpen(false);
+        }}
       />
 
       {/* 2. Interactive MenuItem Customizer Modal */}
       <ItemCustomizerModal
         item={activeCustomizingItem}
         isOpen={Boolean(activeCustomizingItem)}
+        editingCartLineId={editingCartContext?.cartLineId ?? null}
+        initialFocusedComponentId={editingCartContext?.focusedComponentId ?? null}
         onClose={() => {
           setActiveCustomizingItem(null);
+          setEditingCartContext(null);
           setExpandedAccordionItemId(null);
         }}
         showToast={showToast}
@@ -5037,23 +6432,74 @@ export default function CustomerDineInPage() {
         onToggleWishlist={(e) => {
           if (activeCustomizingItem) toggleWishlist(activeCustomizingItem.id, e);
         }}
-        dinerProfiles={dinerProfiles}
+        dinerProfiles={
+          isCustomerFeatureEnabled(outletConfig, 'SAVED_TASTE_PROFILES') ? dinerProfiles : []
+        }
       />
 
       {/* 3. Dine-In Payment Settlement Modal */}
       <DineInCheckoutModal
-        onPaymentSuccess={async () => {
-          if (activeSessionId) {
-            await fetchSessionOrders(activeSessionId);
+        onPaymentSuccess={async (_paymentId, _totalPaise, meta) => {
+          pendingCheckoutOrderRef.current = null;
+          try {
+            localStorage.removeItem('dineflow_customer_cart_v2');
+          } catch {}
+          const targetSessionId =
+            meta?.sessionId ||
+            useOrderStore.getState().activeSessionId ||
+            loadGuestSession()?.sessionId ||
+            '';
+          if (meta?.orderId) {
+            setSessionOrders((prev) =>
+              prev.map((o) =>
+                o.id === meta.orderId
+                  ? {
+                      ...o,
+                      status: o.status === 'PENDING' ? 'CONFIRMED' : o.status,
+                      payment_status: 'PAID',
+                      payment_method: 'UPI',
+                    }
+                  : o,
+              ),
+            );
           }
-          setOrdersFilterTab('PREPARING');
+          await fetchSessionOrders(targetSessionId);
+          if (meta?.orderId) {
+            setSessionOrders((prev) =>
+              prev.map((o) =>
+                o.id === meta.orderId && o.payment_status !== 'PAID'
+                  ? {
+                      ...o,
+                      status: o.status === 'PENDING' ? 'CONFIRMED' : o.status,
+                      payment_status: 'PAID',
+                      payment_method: 'UPI',
+                    }
+                  : o,
+              ),
+            );
+          }
+          setOrdersViewMode('CURRENT');
           setIsOrdersHistoryOpen(true);
           showToast('Payment confirmed! Kitchen is preparing your dishes 🍳');
         }}
         onPaymentInitiate={handleInitiatePayment}
+        onSwitchToCash={async () => {
+          showToast('Pay Cash at Counter / Pay Later is coming soon — please complete UPI online payment.');
+        }}
         onPostponePayment={() => {
-          setSessionOrders((prev) => prev.filter((o) => o.payment_status === 'PAID' || o.payment_method === 'CASH_APPROVED'));
-          showToast('Payment not completed — your order was NOT sent to the kitchen. Items remain saved in your cart.');
+          setSessionOrders((prev) =>
+            prev.filter(
+              (o) =>
+                o.payment_status === 'PAID' ||
+                o.payment_method === 'CASH_APPROVED' ||
+                (o.payment_status === 'POSTPAID_OPEN' && (!o.order_type || o.order_type === 'DINE_IN')),
+            ),
+          );
+          showToast(
+            outletConfig?.billingMode === 'PAY_AT_END'
+              ? 'Payment postponed — your open table bill remains active.'
+              : 'Payment not completed — your order was NOT sent to the kitchen. Items remain saved in your cart.',
+          );
         }}
         showToast={showToast}
       />
@@ -5061,31 +6507,40 @@ export default function CustomerDineInPage() {
       {/* 4. Active Table Orders History Drawer & Settlement */}
       <OrdersHistoryView
         isOpen={isOrdersHistoryOpen}
-        onClose={() => setIsOrdersHistoryOpen(false)}
-        sessionOrders={sessionOrders}
+        onClose={() => {
+          setIsOrdersHistoryOpen(false);
+          setOrdersViewMode('CURRENT');
+        }}
+        sessionOrders={currentSessionOrders}
+        pastOrders={pastSessionOrders}
         flattenedPlates={flattenedPlates}
         menuItems={menuItems}
-        selectedTable={selectedTable}
+        selectedTable={activeTables.length > 1 ? activeTables.map((t) => t.tableNumber).filter(Boolean).join(' + ') : selectedTable}
+        billingMode={outletConfig?.billingMode ?? 'PAY_UPFRONT'}
+        isCustomerAuthenticated={Boolean(customerToken)}
+        initialViewMode={ordersViewMode}
+        onPayOpenTableBill={handlePayOpenTableBill}
+        onRequestTableBill={handleRequestTableBill}
+        isPayingOpenBill={isPayingOpenBill}
+        isRequestingBill={isRequestingBill}
+        onRequireLogin={() => {
+          setIsOrdersHistoryOpen(false);
+          openBottomAuthSheet('SIGNIN');
+          showToast('Please sign in to view previous sessions order history.');
+        }}
         onRefreshOrders={async () => {
           if (activeSessionId) {
             await fetchSessionOrders(activeSessionId);
           }
         }}
-        onCallWaiter={async (reason) => {
-          try {
-            await customerApiFetch('/api/v1/customer/session/service-call', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                table_number: selectedTable,
-                session_id: activeSessionId,
-                reason,
-              }),
-            });
-            showToast(`🔔 Staff notified for Table ${selectedTable} (${reason})`);
-          } catch {
-            showToast(`🔔 Waiter call registered for Table ${selectedTable}`);
-          }
+        onOpenTableService={() => {
+          setIsOrdersHistoryOpen(false);
+          void fetchCustomerServiceCalls();
+          setIsTableServiceOpen(true);
+        }}
+        activeServiceCallCount={activeServiceCallCount}
+        onCallWaiter={async (input: WaiterCallInput | string) => {
+          await handleCreateServiceCall(input);
         }}
         onReviewOrder={(order) => openReviewModal(order)}
         onOrderMore={() => setIsOrdersHistoryOpen(false)}
@@ -5093,6 +6548,22 @@ export default function CustomerDineInPage() {
         releasedHoldPlateKeys={releasedHoldPlateKeys}
         onReleaseHold={handleReleaseHold}
         onMoveOrderPlateTable={handleMoveOrderPlateTable}
+      />
+
+      {/* 4b. Unified Table Concierge Service Sheet */}
+      <TableServiceSheet
+        isOpen={isTableServiceOpen}
+        onClose={() => setIsTableServiceOpen(false)}
+        tableLabel={dineInTableLabel}
+        serviceCalls={serviceCalls}
+        isLoading={serviceCallsLoading}
+        cancellingCallId={cancellingCallId}
+        recallingCallId={recallingCallId}
+        onSendRequest={async (input) => {
+          await handleCreateServiceCall(input);
+        }}
+        onCancelCall={handleCancelServiceCall}
+        onRecallCall={handleRecallServiceCall}
       />
 
       {/* 5. Smart Kitchen Serve-Later Auto-Prompt Dialog */}
@@ -5121,8 +6592,16 @@ export default function CustomerDineInPage() {
         isOpen={isBookingModalOpen}
         onClose={() => setIsBookingModalOpen(false)}
         outletId={activeOutletId}
+        outletConfig={outletConfig}
         showToast={showToast}
         onNavigateMenu={() => setCurrentView('menu')}
+        outletTables={outletTables}
+        outletTablesLoaded={outletTablesLoaded}
+        onLoadTables={loadOutletTablesForTenant}
+        activeSlug={activeSlug}
+        onTableConfirmed={(session) => {
+          void fetchSessionOrders(session.sessionId);
+        }}
       />
     </div>
   );

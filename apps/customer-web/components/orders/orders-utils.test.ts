@@ -10,6 +10,7 @@ import {
   getCourseSequenceLabel,
   getDishStatusBadge,
   deduplicateOrders,
+  partitionSessionAndPastOrders,
 } from './orders-utils.ts';
 import type { TableOrderRecord } from '../../types/index.ts';
 
@@ -541,5 +542,203 @@ describe('OrdersHistoryView pure domain & formatting logic', () => {
     assert.equal(getDishStatusBadge('SERVED', 'ACTIVE').code, 'SERVED');
     assert.equal(getDishStatusBadge('CONFIRMED', 'SERVE_LATER_HOLD').code, 'ON_HOLD');
     assert.equal(getDishStatusBadge('CONFIRMED', 'SCHEDULED_WAIT').code, 'SCHEDULED');
+  });
+
+  test('partitions current session orders from previous sessions order history', () => {
+    const orders: TableOrderRecord[] = [
+      {
+        id: 'ord-current-1',
+        session_id: 'sess-current',
+        table_number: '4',
+        status: 'PREPARING',
+        payment_status: 'PAID',
+        subtotal_paise: 10000,
+        tax_paise: 500,
+        total_paise: 10500,
+        created_at: '2026-11-30T10:00:00Z',
+        items: [],
+      },
+      {
+        id: 'ord-past-1',
+        session_id: 'sess-old-99',
+        table_number: '8',
+        status: 'SERVED',
+        payment_status: 'PAID',
+        subtotal_paise: 20000,
+        tax_paise: 1000,
+        total_paise: 21000,
+        created_at: '2026-11-20T18:00:00Z',
+        items: [],
+      },
+    ];
+
+    const partitioned = partitionSessionAndPastOrders(orders, 'sess-current');
+    assert.equal(partitioned.currentSessionOrders.length, 1);
+    assert.equal(partitioned.currentSessionOrders[0]?.id, 'ord-current-1');
+    assert.equal(partitioned.pastSessionOrders.length, 1);
+    assert.equal(partitioned.pastSessionOrders[0]?.id, 'ord-past-1');
+  });
+
+  test('flattens decomposed combo items individually with size, combo badge, per-item table and exact paise', () => {
+    const comboGroupId = 'grp-1111-2222-3333-4444-555555555555';
+    const order: TableOrderRecord = {
+      id: 'ord-comp-1111-2222-3333-444444444444',
+      table_number: 'T07',
+      displayId: 'ORD-0009',
+      status: 'PREPARING',
+      payment_status: 'PAID',
+      subtotal_paise: 75600,
+      tax_paise: 3780,
+      total_paise: 79380,
+      created_at: '2026-12-02T17:00:00Z',
+      items: [
+        {
+          id: 'item-aaa11111-1111-4000-8000-000000000001',
+          name_snapshot: 'Butter Chicken',
+          unit_price_paise: 50000,
+          quantity: 1,
+          line_total_paise: 50000,
+          status: 'PREPARING',
+          portion: 'FULL',
+          is_combo_item: true,
+          combo_name: 'Shahi Feast',
+          combo_group_id: comboGroupId,
+          combo_component_item_id: 'comp-1',
+          target_table_id: 'tbl-7',
+          target_table_number: 'T07',
+          modifiers: [{ modifier_id: 'm1', name: 'Medium Spice', price_paise: 2500 }],
+        },
+        {
+          id: 'item-bbb22222-2222-4000-8000-000000000002',
+          name_snapshot: 'Butter Naan (Half)',
+          unit_price_paise: 12800,
+          quantity: 2,
+          line_total_paise: 25600,
+          status: 'CONFIRMED',
+          portion: 'HALF',
+          is_combo_item: true,
+          combo_name: 'Shahi Feast',
+          combo_group_id: comboGroupId,
+          combo_component_item_id: 'comp-2',
+          target_table_id: 'tbl-8',
+          target_table_number: 'T08',
+        },
+      ],
+    };
+
+    const plates = flattenPlates([order], 'T07');
+    assert.equal(plates.length, 3);
+    assert.equal(plates[0]?.itemName, 'Butter Chicken');
+    assert.equal(plates[0]?.portion, 'FULL');
+    assert.equal(plates[0]?.comboName, 'Shahi Feast');
+    assert.equal(plates[0]?.comboGroupId, comboGroupId);
+    assert.equal(plates[0]?.tableNumber, 'T07');
+    assert.equal(plates[0]?.plateTotalPaise, 50000);
+
+    assert.equal(plates[1]?.itemName, 'Butter Naan (Half)');
+    assert.equal(plates[1]?.portion, 'HALF');
+    assert.equal(plates[1]?.tableNumber, 'T08');
+    assert.equal(plates[1]?.plateTotalPaise, 12800);
+    assert.equal(plates[2]?.plateIndex, 2);
+  });
+
+  test('expands legacy single-row packed combo_selections cleanly in display with exact integer total', () => {
+    const legacyOrder: TableOrderRecord = {
+      id: 'ord-leg-1111',
+      table_number: 'T07',
+      status: 'PREPARING',
+      payment_status: 'PAID',
+      subtotal_paise: 278900,
+      tax_paise: 13945,
+      total_paise: 292845,
+      created_at: '2026-12-02T17:00:00Z',
+      items: [
+        {
+          id: 'item-legacy-1',
+          name_snapshot: 'Shahi Family Grand Feast',
+          unit_price_paise: 278900,
+          quantity: 1,
+          line_total_paise: 278900,
+          status: 'PREPARING',
+          is_combo_item: true,
+          combo_name: 'Shahi Family Grand Feast',
+          combo_selections: [
+            {
+              component_item_id: 'c1',
+              name: 'Butter Chicken',
+              quantity: 1,
+              plates: [{ portion: 'FULL' }],
+            },
+            {
+              component_item_id: 'c2',
+              name: 'Butter Naan',
+              quantity: 2,
+              plates: [{ portion: 'HALF' }, { portion: 'FULL' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const plates = flattenPlates([legacyOrder], 'T07');
+    assert.equal(plates.length, 3);
+    assert.equal(plates[0]?.itemName, 'Butter Chicken');
+    assert.equal(plates[1]?.itemName, 'Butter Naan');
+    assert.equal(plates[1]?.portion, 'HALF');
+    assert.equal(plates[2]?.portion, 'FULL');
+    assert.equal(plates[0]?.isLegacyPackedCombo, true);
+    const total = plates.reduce((s, p) => s + p.plateTotalPaise, 0);
+    assert.equal(total, 278900);
+  });
+
+  test('partitions orders across multiple active tables (T04 + T05) into currentSessionOrders', () => {
+    const orders: TableOrderRecord[] = [
+      {
+        id: 'ord-t4',
+        session_id: 'sess-t04',
+        table_number: 'T04',
+        status: 'PREPARING',
+        payment_status: 'POSTPAID_OPEN',
+        subtotal_paise: 15000,
+        tax_paise: 750,
+        total_paise: 15750,
+        created_at: '2026-12-04T12:00:00Z',
+        items: [],
+      },
+      {
+        id: 'ord-t5',
+        session_id: 'sess-t05',
+        table_number: 'T05',
+        status: 'CONFIRMED',
+        payment_status: 'POSTPAID_OPEN',
+        subtotal_paise: 20000,
+        tax_paise: 1000,
+        total_paise: 21000,
+        created_at: '2026-12-04T12:05:00Z',
+        items: [],
+      },
+      {
+        id: 'ord-old',
+        session_id: 'sess-old',
+        table_number: 'T01',
+        status: 'SERVED',
+        payment_status: 'PAID',
+        subtotal_paise: 10000,
+        tax_paise: 500,
+        total_paise: 10500,
+        created_at: '2026-12-01T12:00:00Z',
+        items: [],
+      },
+    ];
+
+    const partitioned = partitionSessionAndPastOrders(orders, ['sess-t04', 'sess-t05']);
+    assert.deepEqual(
+      partitioned.currentSessionOrders.map((o) => o.id),
+      ['ord-t4', 'ord-t5'],
+    );
+    assert.deepEqual(
+      partitioned.pastSessionOrders.map((o) => o.id),
+      ['ord-old'],
+    );
   });
 });
