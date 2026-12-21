@@ -350,6 +350,7 @@ export function bankersRound(n: number): number {
 
 export interface ComboBoxPriceBreakdown {
   unitPricePaise: number;
+  totalPricePaise: number;
   baseComboPricePaise: number;
   sizeAdjustmentPaise: number;
   removedAdjustmentPaise: number;
@@ -359,15 +360,18 @@ export interface ComboBoxPriceBreakdown {
 }
 
 /**
- * Exact client-side mirror of `computeComboUnitPricePaise` in `apps/api/src/modules/orders/pricing.engine.ts`.
- * Integer paise only. Preserves Rule 5 size downgrade (`H - F_combo`), removable deduction (`-F_combo`),
- * full a-la-carte charge for extra items beyond `defaultQuantity`, and paid modifier add-ons.
+ * Computes exact integer-paise total and per-unit price across `comboQuantity` combos.
+ * Mirrors `computeComboUnitPricePaise` in `apps/api/src/modules/orders/pricing.engine.ts`:
+ *  - `includedTotal = comp.defaultQuantity * comboQuantity` included in `baseComboPricePaise * comboQuantity`.
+ *  - Rule 5 size downgrade (`H - F_combo`) for included units, `-F_combo` deduction for removed included units,
+ *    full a-la-carte charge for extra units beyond `includedTotal`, and paid modifier add-ons.
  */
-export function computeComboBoxUnitPricePaise(opts: {
+export function computeComboBoxTotalPricePaise(opts: {
   baseComboPricePaise: number;
   comboDiscountBps: number;
   components: ComboComponentItem[];
   selections: ComboCartComponentSelection[];
+  comboQuantity?: number;
   comboModifiersPaise?: number;
 }): ComboBoxPriceBreakdown {
   const {
@@ -375,9 +379,11 @@ export function computeComboBoxUnitPricePaise(opts: {
     comboDiscountBps,
     components,
     selections,
+    comboQuantity = 1,
     comboModifiersPaise = 0,
   } = opts;
 
+  const qtyCount = Math.max(1, comboQuantity);
   const selMap = new Map(selections.map((s) => [s.componentItemId, s]));
   let sizeAdjustmentPaise = 0;
   let removedAdjustmentPaise = 0;
@@ -386,14 +392,15 @@ export function computeComboBoxUnitPricePaise(opts: {
 
   for (const comp of components) {
     const sel = selMap.get(comp.componentItemId);
-    const chosenQty = sel ? sel.quantity : comp.defaultQuantity;
+    const includedTotal = comp.defaultQuantity * qtyCount;
+    const chosenQty = sel ? sel.quantity : includedTotal;
 
     const F = comp.menuItem.pricePaise;
     const F_combo = bankersRound((F * (10_000 - comboDiscountBps)) / 10_000);
     const H = comp.menuItem.halfPricePaise ?? Math.round((F * 0.62) / 1000) * 1000;
 
-    if (chosenQty < comp.defaultQuantity && comp.isRemovable) {
-      const removedUnits = comp.defaultQuantity - chosenQty;
+    if (chosenQty < includedTotal && comp.isRemovable) {
+      const removedUnits = includedTotal - chosenQty;
       removedAdjustmentPaise -= removedUnits * F_combo;
     }
 
@@ -401,7 +408,7 @@ export function computeComboBoxUnitPricePaise(opts: {
     for (let idx = 0; idx < chosenQty; idx++) {
       const plate = plates[idx];
       const portion = plate?.portion ?? 'FULL';
-      const isIncluded = idx < comp.defaultQuantity;
+      const isIncluded = idx < includedTotal;
 
       if (isIncluded) {
         if (portion === 'HALF' && comp.allowSizeChange && comp.menuItem.allowHalfPortion) {
@@ -419,25 +426,138 @@ export function computeComboBoxUnitPricePaise(opts: {
     }
   }
 
-  const unitPricePaise = Math.max(
+  const baseBundleTotal = baseComboPricePaise * qtyCount;
+  const comboModsTotal = comboModifiersPaise * qtyCount;
+  const totalPricePaise = Math.max(
     0,
-    baseComboPricePaise +
+    baseBundleTotal +
       sizeAdjustmentPaise +
       removedAdjustmentPaise +
       extraItemsPaise +
       componentModifiersPaise +
-      comboModifiersPaise,
+      comboModsTotal,
   );
+  const unitPricePaise = bankersRound(totalPricePaise / qtyCount);
 
   return {
     unitPricePaise,
+    totalPricePaise,
     baseComboPricePaise,
     sizeAdjustmentPaise,
     removedAdjustmentPaise,
     extraItemsPaise,
     componentModifiersPaise,
-    comboModifiersPaise,
+    comboModifiersPaise: comboModsTotal,
   };
+}
+
+/**
+ * Exact client-side mirror of `computeComboUnitPricePaise` in `apps/api/src/modules/orders/pricing.engine.ts`
+ * for a single combo bundle (`comboQuantity = 1`).
+ */
+export function computeComboBoxUnitPricePaise(opts: {
+  baseComboPricePaise: number;
+  comboDiscountBps: number;
+  components: ComboComponentItem[];
+  selections: ComboCartComponentSelection[];
+  comboModifiersPaise?: number;
+}): ComboBoxPriceBreakdown {
+  return computeComboBoxTotalPricePaise({ ...opts, comboQuantity: 1 });
+}
+
+/**
+ * Adjusts component quantities & plate entries when the customer changes overall Combo Quantity.
+ * Uses additive scaling per combo (`+defaultPerCombo` on increase, `-defaultPerCombo` on decrease)
+ * so any custom extra or removed difference is preserved accurately without multiplying.
+ */
+export function scaleComboSelectionsForQuantity(params: {
+  components: ComboComponentItem[];
+  prevSelections: ComboCartComponentSelection[];
+  prevComboQuantity: number;
+  nextComboQuantity: number;
+}): ComboCartComponentSelection[] {
+  const { components, prevSelections, prevComboQuantity, nextComboQuantity } = params;
+  const prevQ = Math.max(1, prevComboQuantity);
+  const nextQ = Math.max(1, nextComboQuantity);
+  const comboDelta = nextQ - prevQ;
+  if (comboDelta === 0) return prevSelections;
+
+  const compById = new Map(components.map((c) => [c.componentItemId, c]));
+
+  return prevSelections.map((sel) => {
+    const comp = compById.get(sel.componentItemId);
+    const defaultPerCombo = comp?.defaultQuantity ?? sel.defaultQuantity;
+    const minAllowed = sel.isRemovable ? 0 : defaultPerCombo * nextQ;
+    const maxAllowed = sel.allowExtraQuantity ? 20 * nextQ : defaultPerCombo * nextQ;
+
+    const rawNext = sel.quantity + defaultPerCombo * comboDelta;
+    const nextQty = Math.max(minAllowed, Math.min(maxAllowed, rawNext));
+
+    const curPlates = [...sel.plates];
+    while (curPlates.length < nextQty) {
+      const template = curPlates[curPlates.length % Math.max(1, curPlates.length)] ?? curPlates[0];
+      curPlates.push(
+        template
+          ? {
+              ...template,
+              modifierIds: [...template.modifierIds],
+              modifiers: template.modifiers ? [...template.modifiers] : [],
+            }
+          : { portion: 'FULL', modifierIds: [], modifiers: [] },
+      );
+    }
+
+    return {
+      ...sel,
+      quantity: nextQty,
+      plates: curPlates.slice(0, nextQty),
+    };
+  });
+}
+
+/**
+ * Partition aggregated combo selections across `comboQuantity` individual combo slots
+ * so each slot's `combo_selections` matches single-combo rules on backend `pricing.engine.ts`.
+ */
+export function partitionComboSelectionsIntoSlots(
+  selections: ComboCartComponentSelection[],
+  comboQuantity: number,
+): ComboCartComponentSelection[][] {
+  const count = Math.max(1, comboQuantity);
+  if (count === 1) return [selections];
+
+  const slots: ComboCartComponentSelection[][] = Array.from({ length: count }, () => []);
+
+  for (const comp of selections) {
+    const perComboDefault = Math.max(1, comp.defaultQuantity);
+    const totalIncluded = perComboDefault * count;
+    const includedPlates = comp.plates.slice(0, Math.min(comp.quantity, totalIncluded));
+    const extraPlates = comp.plates.slice(totalIncluded);
+
+    for (let slotIdx = 0; slotIdx < count; slotIdx++) {
+      const slotPlates: typeof comp.plates = [];
+      // Allocate included plates round-robin per slot up to perComboDefault
+      for (let i = slotIdx; i < includedPlates.length; i += count) {
+        if (slotPlates.length < perComboDefault && includedPlates[i]) {
+          slotPlates.push(includedPlates[i]!);
+        }
+      }
+      // Allocate extra plates round-robin per slot
+      for (let i = slotIdx; i < extraPlates.length; i += count) {
+        if (extraPlates[i]) {
+          slotPlates.push(extraPlates[i]!);
+        }
+      }
+
+      slots[slotIdx]!.push({
+        ...comp,
+        quantity: slotPlates.length,
+        plates: slotPlates,
+      });
+    }
+  }
+
+  return slots;
 }
 
 /**
@@ -466,13 +586,17 @@ export function initializeComboSelections(params: {
       }
     }
 
+    const isOutOfStock = comp.menuItem.isAvailable === false;
     const histComp = comboHistByCompId.get(comp.componentItemId);
-    const qty = histComp
-      ? Math.max(
-          comp.isRemovable ? 0 : comp.defaultQuantity,
-          Math.min(comp.allowExtraQuantity ? 20 : comp.defaultQuantity, histComp.quantity),
-        )
-      : comp.defaultQuantity;
+    const qty =
+      isOutOfStock && comp.isRemovable
+        ? 0
+        : histComp
+          ? Math.max(
+              comp.isRemovable ? 0 : comp.defaultQuantity,
+              Math.min(comp.allowExtraQuantity ? 20 : comp.defaultQuantity, histComp.quantity),
+            )
+          : comp.defaultQuantity;
 
     // Fallback default / per-dish Tier 1 / Tier 2 auto-fill
     const dishAuto = resolveAutoSelectedModifiers({
@@ -529,6 +653,69 @@ export function initializeComboSelections(params: {
   });
 }
 
+export interface SplitPlateBucketInput {
+  plateIndex: number;
+  customName?: string;
+  portion?: 'FULL' | 'HALF';
+  spice: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
+  notes: string;
+  modifiers: ModifierOption[];
+  serveTiming?: 'IMMEDIATE' | 'SERVE_LATER';
+  targetTableId?: string | null;
+  dinerProfileId?: string | null;
+}
+
+export interface BucketedSplitPlateConfig<T extends SplitPlateBucketInput = SplitPlateBucketInput> {
+  representative: T;
+  count: number;
+  signature: string;
+}
+
+/**
+ * Groups identical split-plate customizations into compact multi-quantity cart lines
+ * sharing (portion, spice, sortedModifierIds, trimmedNote, serveTiming, targetTableId, dinerProfileId).
+ */
+export function bucketSplitPlateConfigs<T extends SplitPlateBucketInput>(
+  plateConfigs: T[],
+): Array<BucketedSplitPlateConfig<T>> {
+  const buckets = new Map<string, BucketedSplitPlateConfig<T>>();
+  for (const cfg of plateConfigs) {
+    const portion = cfg.portion === 'HALF' ? 'HALF' : 'FULL';
+    const sortedModIds = [...(cfg.modifiers || []).map((m) => m.id)].sort();
+    const trimmedNote = (cfg.notes || '').trim();
+    const serveTiming = cfg.serveTiming ?? null;
+    const targetTableId = cfg.targetTableId ?? null;
+    const dinerProfileId = cfg.dinerProfileId ?? null;
+    const customLabel =
+      cfg.customName && !/^Plate\s+\d+$/i.test(cfg.customName.trim())
+        ? cfg.customName.trim()
+        : '';
+
+    const signature = JSON.stringify({
+      portion,
+      spice: cfg.spice,
+      modifierIds: sortedModIds,
+      note: trimmedNote,
+      serveTiming,
+      targetTableId,
+      dinerProfileId,
+      customLabel,
+    });
+
+    const existing = buckets.get(signature);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      buckets.set(signature, {
+        representative: cfg,
+        count: 1,
+        signature,
+      });
+    }
+  }
+  return Array.from(buckets.values());
+}
+
 // ─── Strict API Order Payload Builders ────────────────────────────────────────
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -542,16 +729,148 @@ export function buildComboOrderSelectionsPayload(
     quantity: comp.quantity,
     portion: comp.plates[0]?.portion || 'FULL',
     modifier_ids: comp.plates[0]?.modifierIds.filter((id) => UUID_RE.test(id)) || [],
-    plates: comp.plates.map((plate) => ({
-      portion: plate.portion || 'FULL',
-      modifier_ids: plate.modifierIds.filter((id) => UUID_RE.test(id)),
-      ...(plate.notes && plate.notes.trim() ? { notes: plate.notes.trim() } : {}),
-      ...(includeProfileIds && plate.dinerProfileId && UUID_RE.test(plate.dinerProfileId)
-        ? { diner_profile_id: plate.dinerProfileId }
-        : {}),
-      ...(includeProfileIds && plate.dinerLabel ? { diner_label: plate.dinerLabel } : {}),
-    })),
+    ...(comp.targetTableId && UUID_RE.test(comp.targetTableId)
+      ? { target_table_id: comp.targetTableId }
+      : {}),
+    plates: comp.plates.map((plate) => {
+      const effectiveTableId = plate.targetTableId ?? comp.targetTableId;
+      return {
+        portion: plate.portion || 'FULL',
+        modifier_ids: plate.modifierIds.filter((id) => UUID_RE.test(id)),
+        ...(plate.notes && plate.notes.trim() ? { notes: plate.notes.trim() } : {}),
+        ...(effectiveTableId && UUID_RE.test(effectiveTableId)
+          ? { target_table_id: effectiveTableId }
+          : {}),
+        ...(includeProfileIds && plate.dinerProfileId && UUID_RE.test(plate.dinerProfileId)
+          ? { diner_profile_id: plate.dinerProfileId }
+          : {}),
+        ...(includeProfileIds && plate.dinerLabel ? { diner_label: plate.dinerLabel } : {}),
+      };
+    }),
   }));
+}
+
+/**
+ * Derives a non-conflicting spice level strictly from selected DB SPICE_LEVEL
+ * modifier options (returning 'NONE' when no DB spice modifier is selected).
+ */
+export function deriveCartLineSpiceLevel(
+  groups: ModifierGroup[],
+  selectedModifiers: ModifierOption[],
+): 'MILD' | 'MEDIUM' | 'HOT' | 'NONE' {
+  const spiceModIds = new Set<string>();
+  const spiceById = new Map<string, ModifierOption>();
+
+  for (const grp of groups) {
+    if (grp.preferenceKey === 'SPICE_LEVEL') {
+      for (const mod of grp.modifiers || []) {
+        spiceModIds.add(mod.id);
+        spiceById.set(mod.id, mod);
+      }
+    }
+  }
+
+  if (spiceModIds.size === 0) {
+    return 'NONE';
+  }
+
+  for (const sel of selectedModifiers) {
+    if (!spiceModIds.has(sel.id)) continue;
+    const matched = spiceById.get(sel.id);
+    const prefVal = (sel.preferenceValue ?? matched?.preferenceValue ?? '').toUpperCase().trim();
+    if (prefVal === 'MILD' || prefVal === 'LOW' || prefVal === 'LIGHT' || prefVal === 'KIDS_SAFE') {
+      return 'MILD';
+    }
+    if (prefVal === 'MEDIUM' || prefVal === 'NORMAL' || prefVal === 'REGULAR') {
+      return 'MEDIUM';
+    }
+    if (prefVal === 'HOT' || prefVal === 'EXTRA_HOT' || prefVal === 'SPICY' || prefVal === 'EXTRA_SPICY' || prefVal === 'VERY_HOT') {
+      return 'HOT';
+    }
+    if (prefVal === 'NONE' || prefVal === 'NO_SPICE') {
+      return 'NONE';
+    }
+
+    const label = (sel.name || matched?.name || '').toLowerCase();
+    if (/\b(extra\s*hot|hot|spicy|fiery)\b/i.test(label)) return 'HOT';
+    if (/\b(medium|regular|normal)\b/i.test(label)) return 'MEDIUM';
+    if (/\b(mild|low|less\s*spic)/i.test(label)) return 'MILD';
+    if (/\b(no\s*spice|none|plain)\b/i.test(label)) return 'NONE';
+  }
+
+  return 'NONE';
+}
+
+function stripLegacyNoteBoilerplate(raw: string): string {
+  const trimmed = (raw || '').replace(/\s*\[HALF\]\s*$/i, '').trim();
+  if (!trimmed) return '';
+  if (trimmed.includes(' || ') || /^\d+[×x]\s+.+\(.+\)$/.test(trimmed)) {
+    return '';
+  }
+  const cleanedSegments = trimmed
+    .split(/\s*·\s*/)
+    .map((seg) => seg.trim())
+    .filter((seg) => {
+      if (!seg) return false;
+      if (/^\[(?:Plate\s+\d+.*|Half Portion|HALF(?:\s+PLATE)?|.*\(Half\))\]$/i.test(seg)) {
+        return false;
+      }
+      if (/^Spice:\s*(?:MILD|MEDIUM|HOT|NONE|[0-3])$/i.test(seg)) {
+        return false;
+      }
+      if (/^Add-ons:\s*.+$/i.test(seg)) {
+        return false;
+      }
+      if (/^Combo Box #\d+$/i.test(seg)) {
+        return false;
+      }
+      return true;
+    });
+  return cleanedSegments.join(' · ').trim();
+}
+
+/**
+ * Returns genuine customer/chef instructions for a cart line, stripping any
+ * legacy concatenated multi-dish combo summary (`"1× Dish ... || ..."`),
+ * modifier lists, portion tags, plate tags, and duplicate spice strings.
+ */
+export function extractCleanCartLineNotes(
+  line: Pick<CartLineItem, 'notes' | 'chefNotes' | 'comboSelections'>,
+): string {
+  if (line.comboSelections && line.comboSelections.length > 0) {
+    if (typeof line.chefNotes === 'string') {
+      return stripLegacyNoteBoilerplate(line.chefNotes);
+    }
+    return stripLegacyNoteBoilerplate(line.notes || '');
+  }
+  if (typeof line.chefNotes === 'string') {
+    return stripLegacyNoteBoilerplate(line.chefNotes);
+  }
+  return stripLegacyNoteBoilerplate(line.notes || '');
+}
+
+/**
+ * Formats an API ProblemDetail/error response into a crisp user-facing toast message,
+ * surfacing specific Zod field validation details when available.
+ */
+export function formatApiErrorMessage(errJson: unknown, fallback: string): string {
+  if (!errJson || typeof errJson !== 'object') return fallback;
+  const body = errJson as {
+    detail?: unknown;
+    message?: unknown;
+    errors?: Array<{ path?: unknown; message?: unknown }>;
+  };
+  if (Array.isArray(body.errors) && body.errors.length > 0) {
+    const first = body.errors[0];
+    const msg = typeof first?.message === 'string' ? first.message : '';
+    const field = typeof first?.path === 'string' && first.path ? `${first.path}: ` : '';
+    if (msg && body.detail === 'One or more request fields failed validation.') {
+      return `${field}${msg}`;
+    }
+  }
+  if (typeof body.detail === 'string' && body.detail.trim()) return body.detail;
+  if (typeof body.message === 'string' && body.message.trim()) return body.message;
+  return fallback;
 }
 
 export function buildPlaceOrderRequestBody(params: {
@@ -560,10 +879,12 @@ export function buildPlaceOrderRequestBody(params: {
   cartLines: CartLineItem[];
   menuItems: MenuItem[];
   isCustomerAuthenticated: boolean;
+  guestName?: string | null;
   orderType?: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
   scheduledFor?: string | null;
   guestCount?: number | null;
   reservationId?: string | null;
+  priceFingerprint?: string | null;
 }) {
   const {
     sessionId,
@@ -571,14 +892,16 @@ export function buildPlaceOrderRequestBody(params: {
     cartLines,
     menuItems,
     isCustomerAuthenticated,
+    guestName = null,
     orderType = 'DINE_IN',
     scheduledFor = null,
     guestCount = null,
     reservationId = null,
+    priceFingerprint = null,
   } = params;
 
   const itemsPayload = cartLines
-    .map((c) => {
+    .flatMap((c) => {
       let validMenuUuid = c.item.id;
       if (!UUID_RE.test(validMenuUuid)) {
         const matchingLiveItem = menuItems.find(
@@ -586,22 +909,10 @@ export function buildPlaceOrderRequestBody(params: {
         );
         validMenuUuid = matchingLiveItem ? matchingLiveItem.id : '';
       }
-      if (!UUID_RE.test(validMenuUuid)) return null;
+      if (!UUID_RE.test(validMenuUuid)) return [];
 
-      const modifierText =
-        c.selectedModifiers && c.selectedModifiers.length > 0
-          ? `Add-ons: ${c.selectedModifiers.map((m) => m.name).join(', ')}`
-          : '';
-      const portionBadge = c.portion === 'HALF' ? '[HALF PLATE]' : '';
-      const noteWithPlate = [
-        c.plateLabel ? `[${c.plateLabel}]` : '',
-        portionBadge,
-        c.spiceLevel && c.spiceLevel !== 'NONE' ? `Spice: ${c.spiceLevel}` : '',
-        modifierText,
-        c.notes ? c.notes : '',
-      ]
-        .filter(Boolean)
-        .join(' · ');
+      const hasComboSelections = Boolean(c.comboSelections && c.comboSelections.length > 0);
+      const cleanNotes = extractCleanCartLineNotes(c).slice(0, 1950);
 
       const validModifiers = (c.selectedModifiers || [])
         .filter((m) => UUID_RE.test(m.id))
@@ -610,20 +921,56 @@ export function buildPlaceOrderRequestBody(params: {
       const includeProfileForLine =
         isCustomerAuthenticated && Boolean(c.dinerProfileId && UUID_RE.test(c.dinerProfileId));
 
-      return {
-        menu_item_id: validMenuUuid,
-        quantity: c.quantity,
-        portion: c.portion || 'FULL',
-        modifiers: validModifiers,
-        notes: noteWithPlate || undefined,
-        ...(c.targetTableId && UUID_RE.test(c.targetTableId) ? { target_table_id: c.targetTableId } : {}),
-        ...(includeProfileForLine ? { diner_profile_id: c.dinerProfileId } : {}),
-        ...(c.comboSelections && c.comboSelections.length > 0
-          ? { combo_selections: buildComboOrderSelectionsPayload(c.comboSelections, includeProfileForLine) }
-          : {}),
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null);
+      if (hasComboSelections && c.comboSelections) {
+        const slots = partitionComboSelectionsIntoSlots(c.comboSelections, c.quantity);
+        const serializedSlots = slots.map((slot) => ({
+          slot,
+          key: JSON.stringify(buildComboOrderSelectionsPayload(slot, includeProfileForLine)),
+        }));
+        const allIdentical = serializedSlots.every((s) => s.key === serializedSlots[0]?.key);
+        if (allIdentical && slots[0]) {
+          return [
+            {
+              menu_item_id: validMenuUuid,
+              quantity: c.quantity,
+              portion: c.portion || 'FULL',
+              modifiers: validModifiers,
+              notes: cleanNotes || undefined,
+              ...(c.serveTiming ? { serve_timing: c.serveTiming } : {}),
+              ...(c.targetTableId && UUID_RE.test(c.targetTableId) ? { target_table_id: c.targetTableId } : {}),
+              ...(includeProfileForLine ? { diner_profile_id: c.dinerProfileId } : {}),
+              combo_selections: buildComboOrderSelectionsPayload(slots[0], includeProfileForLine),
+            },
+          ];
+        }
+
+        // Heterogeneous plates/quantities across combos -> emit per-combo lines so backend unit math is exact
+        return slots.map((slot) => ({
+          menu_item_id: validMenuUuid,
+          quantity: 1,
+          portion: c.portion || 'FULL',
+          modifiers: validModifiers,
+          notes: cleanNotes || undefined,
+          ...(c.serveTiming ? { serve_timing: c.serveTiming } : {}),
+          ...(c.targetTableId && UUID_RE.test(c.targetTableId) ? { target_table_id: c.targetTableId } : {}),
+          ...(includeProfileForLine ? { diner_profile_id: c.dinerProfileId } : {}),
+          combo_selections: buildComboOrderSelectionsPayload(slot, includeProfileForLine),
+        }));
+      }
+
+      return [
+        {
+          menu_item_id: validMenuUuid,
+          quantity: c.quantity,
+          portion: c.portion || 'FULL',
+          modifiers: validModifiers,
+          notes: cleanNotes || undefined,
+          ...(c.serveTiming ? { serve_timing: c.serveTiming } : {}),
+          ...(c.targetTableId && UUID_RE.test(c.targetTableId) ? { target_table_id: c.targetTableId } : {}),
+          ...(includeProfileForLine ? { diner_profile_id: c.dinerProfileId } : {}),
+        },
+      ];
+    });
 
   // Strict Opt-In Rule: only transmit diner_profile_id & save_preferences_to_profile when authenticated AND opted in
   const optedInProfileLine = isCustomerAuthenticated
@@ -638,6 +985,11 @@ export function buildPlaceOrderRequestBody(params: {
     ? cartLines.find((line) => Boolean(line.dinerProfileId && UUID_RE.test(line.dinerProfileId)))?.dinerProfileId
     : undefined;
 
+  const cleanedGuestName =
+    !isCustomerAuthenticated && orderType !== 'TAKEAWAY' && typeof guestName === 'string'
+      ? guestName.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+      : '';
+
   return {
     session_id: sessionId,
     idempotency_key: idempotencyKey,
@@ -646,6 +998,8 @@ export function buildPlaceOrderRequestBody(params: {
     scheduled_for: scheduledFor,
     guest_count: guestCount,
     reservation_id: reservationId,
+    ...(priceFingerprint ? { price_fingerprint: priceFingerprint } : {}),
+    ...(cleanedGuestName ? { guestName: cleanedGuestName } : {}),
     ...(sharedProfileId ? { diner_profile_id: sharedProfileId } : {}),
     ...(optedInProfileLine
       ? {
@@ -738,4 +1092,63 @@ export function applyProfileToContext(
     chefNotes: notesList.join(', '),
     toastMessage: `Applied ${profile.name}'s preferences`,
   };
+}
+
+/**
+ * Finds the matching cart line when opening ItemCustomizerModal from the menu or cart.
+ * Returns the explicit line if `editingCartLineId` is given, or the matching line when
+ * the user has a single active cart line for that item (e.g., scaled combo qty=2 in cart).
+ */
+export function findMatchingCartLineForItem(
+  cartLines: CartLineItem[],
+  itemId: string,
+  editingCartLineId?: string | null,
+): CartLineItem | undefined {
+  if (editingCartLineId) {
+    return cartLines.find((c) => c.cartLineId === editingCartLineId);
+  }
+  const matches = cartLines.filter((c) => c.item.id === itemId);
+  if (matches.length === 1) {
+    return matches[0];
+  }
+  return undefined;
+}
+
+/**
+ * Hydrates editable combo component selections from an existing CartLineItem,
+ * preserving component customization & plate differences while deep-cloning safely.
+ */
+export function hydrateComboSelectionsFromCartLine(
+  comboItem: MenuItem,
+  cartLine: CartLineItem,
+): ComboCartComponentSelection[] {
+  const saved = cartLine.comboSelections;
+  if (!saved || saved.length === 0) {
+    return initializeComboSelections({ comboItem });
+  }
+  const qty = Math.max(1, cartLine.quantity);
+  const compById = new Map((comboItem.comboComponents || []).map((c) => [c.componentItemId, c]));
+  return saved.map((sel) => {
+    const compCfg = compById.get(sel.componentItemId);
+    const fallbackPlates: ComboSelectionPlateSummary[] = Array.from(
+      { length: Math.max(0, sel.quantity) },
+      () => ({
+        portion: 'FULL',
+        modifierIds: [],
+        modifiers: [],
+      }),
+    );
+    const sourcePlates = sel.plates && sel.plates.length > 0 ? sel.plates : fallbackPlates;
+    return {
+      ...sel,
+      defaultQuantity: compCfg ? compCfg.defaultQuantity : sel.defaultQuantity,
+      quantity: Math.max(0, sel.quantity),
+      plates: sourcePlates.slice(0, Math.max(0, sel.quantity)).map((p) => ({
+        ...p,
+        modifierIds: [...(p.modifierIds || [])],
+        modifiers: [...(p.modifiers || [])],
+      })),
+    };
+  });
+  void qty;
 }

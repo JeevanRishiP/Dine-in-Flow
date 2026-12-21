@@ -186,6 +186,16 @@ export const TableModal: React.FC<TableModalProps> = ({
         tableId: res.session.tableId,
         orgId: res.session.orgId,
         outletId: res.session.outletId,
+        activeTables: res.session.activeTables ?? [
+          {
+            tableId: res.session.tableId,
+            tableNumber: res.session.tableNumber || validation.matched.table_number,
+            sessionId: res.session.sessionId,
+            floorState: 'OCCUPIED',
+          },
+        ],
+        ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
+        joinCode: res.session.joinCode ?? null,
       });
       setSelectedTable(res.session.tableNumber || validation.matched.table_number);
       setIsTableVerified(true);
@@ -231,9 +241,18 @@ export const TableModal: React.FC<TableModalProps> = ({
       tableId: res.session.tableId,
       orgId: res.session.orgId,
       outletId: res.session.outletId,
+      activeTables: res.session.activeTables ?? [
+        {
+          tableId: res.session.tableId,
+          tableNumber: res.session.tableNumber || '',
+          sessionId: res.session.sessionId,
+          floorState: 'OCCUPIED',
+        },
+      ],
+      ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
+      joinCode: res.session.joinCode ?? null,
     });
     if (res.session.tableNumber) {
-      setSelectedTable(res.session.tableNumber);
     }
     setIsTableVerified(true);
     if (onLoadTables) {
@@ -320,6 +339,15 @@ export const TableModal: React.FC<TableModalProps> = ({
         tableId: res.session.tableId,
         orgId: res.session.orgId,
         outletId: res.session.outletId,
+        activeTables: res.session.activeTables ?? [
+          {
+            tableId: res.session.tableId,
+            tableNumber: res.session.tableNumber || tableNum,
+            sessionId: res.session.sessionId,
+            floorState: 'OCCUPIED',
+          },
+        ],
+        ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
       });
       setSelectedTable(res.session.tableNumber || tableNum);
       setIsTableVerified(true);
@@ -347,6 +375,9 @@ export const TableModal: React.FC<TableModalProps> = ({
     setSessionDetails({
       sessionId: '',
       tableId: '',
+      activeTables: [],
+      dinerLabel: null,
+      joinCode: null,
     });
     setSelectedTable('--');
     setTableNumberInput('');
@@ -463,7 +494,9 @@ export const TableModal: React.FC<TableModalProps> = ({
                   autoFocus
                   placeholder="Enter table digits (e.g. 4)"
                   value={tableNumberInput}
-                  onChange={(e) => setTableNumberInput(sanitizeTableDigits(e.target.value))}
+                  onChange={(e) => {
+                    setTableNumberInput(sanitizeTableDigits(e.target.value));
+                  }}
                   aria-label="Table number input"
                   style={{
                     flex: 1,

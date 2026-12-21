@@ -2,7 +2,21 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useOrderStore } from '../../store/useOrderStore';
-import { customerApiFetch, DEFAULT_DEV_OUTLET_ID } from '../../app/lib/guest-session';
+import {
+  customerApiFetch,
+  DEFAULT_DEV_OUTLET_ID,
+  DEFAULT_DEV_ORG_ID,
+  sanitizeTableDigits,
+  resolveTenantIds,
+  loadGuestSession,
+  openManualTableSession,
+  openSignedTableSession,
+  buildSignedQrTokenFromSearch,
+  type OutletTableInfo,
+  type GuestSessionState,
+} from '../../app/lib/guest-session';
+import { getLiveTableValidation } from '../modals/table-modal-utils';
+import type { PublicOutletConfig } from '../../app/lib/outlet-config';
 import {
   type AvailableTableOption,
   type AvailabilityResult,
@@ -17,6 +31,12 @@ export interface BookingFlowModalProps {
   showToast?: (msg: string) => void;
   outletId?: string;
   onNavigateMenu?: () => void;
+  outletTables?: OutletTableInfo[];
+  outletTablesLoaded?: boolean;
+  outletConfig?: PublicOutletConfig | null;
+  onLoadTables?: (outletId?: string, slug?: string) => Promise<unknown> | void;
+  activeSlug?: string;
+  onTableConfirmed?: (session: GuestSessionState) => void;
 }
 
 export {
@@ -33,27 +53,88 @@ export function BookingFlowModal({
   showToast = (msg: string) => console.log(msg),
   outletId,
   onNavigateMenu,
+  outletTables: propOutletTables,
+  outletTablesLoaded: propOutletTablesLoaded,
+  outletConfig = null,
+  onLoadTables,
+  activeSlug,
+  onTableConfirmed,
 }: BookingFlowModalProps) {
   const currentOrderType = useOrderStore((s) => s.orderType);
+  const bookingModalTab = useOrderStore((s) => s.bookingModalTab);
   const currentScheduledFor = useOrderStore((s) => s.scheduledFor);
   const currentGuestCount = useOrderStore((s) => s.guestCount);
   const storeSelectedTable = useOrderStore((s) => s.selectedTable);
+  const isTableVerified = useOrderStore((s) => s.isTableVerified);
+  const tablePax = useOrderStore((s) => s.tablePax);
   const activeOutletId = useOrderStore((s) => s.activeOutletId);
+  const activeOrgId = useOrderStore((s) => s.activeOrgId);
 
   const setBookingDetails = useOrderStore((s) => s.setBookingDetails);
   const clearBookingDetails = useOrderStore((s) => s.clearBookingDetails);
+  const setSessionDetails = useOrderStore((s) => s.setSessionDetails);
+  const setSelectedTable = useOrderStore((s) => s.setSelectedTable);
+  const setIsTableVerified = useOrderStore((s) => s.setIsTableVerified);
+  const setOrderType = useOrderStore((s) => s.setOrderType);
+
+  const effectiveTables = propOutletTables ?? [];
+  const effectiveTablesLoaded = propOutletTablesLoaded ?? true;
+  const effectiveOutlet =
+    outletId ||
+    activeOutletId ||
+    resolveTenantIds(loadGuestSession()).outletId ||
+    (process.env.NODE_ENV !== 'production' ? DEFAULT_DEV_OUTLET_ID : '');
 
   // Local form state
   const [activeTab, setActiveTab] = useState<'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY'>(
-    currentOrderType || 'DINE_IN',
+    bookingModalTab || currentOrderType || 'DINE_IN',
   );
+  const [tableNumberInput, setTableNumberInput] = useState('');
+  const [manualQrInput, setManualQrInput] = useState('');
+  const [preBookTableInput, setPreBookTableInput] = useState('');
+  const [tableSubmitLoading, setTableSubmitLoading] = useState(false);
 
-  // Sync tab with store when opened
+  const allowPreBook = Boolean(outletConfig?.features?.PRE_BOOK_RESERVATIONS);
+  const allowTakeaway = Boolean(outletConfig?.features?.TAKEAWAY_ORDERING);
+  const visibleTabCount = 1 + (allowPreBook ? 1 : 0) + (allowTakeaway ? 1 : 0);
+
+  // Sync tab & outlet tables with store when opened
   useEffect(() => {
     if (isOpen) {
-      setActiveTab(currentOrderType || 'DINE_IN');
+      let nextTab = bookingModalTab || currentOrderType || 'DINE_IN';
+      if (nextTab === 'PRE_BOOK_DINE_IN' && !allowPreBook) nextTab = 'DINE_IN';
+      if (nextTab === 'TAKEAWAY' && !allowTakeaway) nextTab = 'DINE_IN';
+      setActiveTab(nextTab);
+      const existingDigits =
+        storeSelectedTable && storeSelectedTable !== '--' ? sanitizeTableDigits(storeSelectedTable) : '';
+      setTableNumberInput((prev) => prev || existingDigits);
+      setPreBookTableInput((prev) => prev || existingDigits);
+
+      const isDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV !== 'production';
+      if (!activeOutletId && isDev) {
+        setSessionDetails({
+          outletId: DEFAULT_DEV_OUTLET_ID,
+          orgId: activeOrgId || DEFAULT_DEV_ORG_ID,
+        });
+      }
+      if ((!effectiveTablesLoaded || effectiveTables.length === 0) && onLoadTables) {
+        void onLoadTables(effectiveOutlet || undefined, activeSlug);
+      }
     }
-  }, [isOpen, currentOrderType]);
+  }, [
+    isOpen,
+    bookingModalTab,
+    currentOrderType,
+    storeSelectedTable,
+    activeOutletId,
+    activeOrgId,
+    effectiveOutlet,
+    effectiveTablesLoaded,
+    effectiveTables.length,
+    onLoadTables,
+    activeSlug,
+    setSessionDetails,
+  ]);
 
   // Pre-Book state
   const [guestCount, setGuestCountState] = useState<number>(currentGuestCount || 2);
@@ -88,7 +169,22 @@ export function BookingFlowModal({
   const [isCheckingAvailability, setIsCheckingAvailability] = useState(false);
   const [availabilityResult, setAvailabilityResult] = useState<AvailabilityResult | null>(null);
 
-  const effectiveOutlet = outletId || activeOutletId || DEFAULT_DEV_OUTLET_ID;
+  const dineInTableValidation = useMemo(
+    () => getLiveTableValidation(tableNumberInput, effectiveTables, effectiveTablesLoaded),
+    [tableNumberInput, effectiveTables, effectiveTablesLoaded],
+  );
+  const preBookTableValidation = useMemo(
+    () => getLiveTableValidation(preBookTableInput, effectiveTables, effectiveTablesLoaded),
+    [preBookTableInput, effectiveTables, effectiveTablesLoaded],
+  );
+
+  // Check if user has a currently verified table AND hasn't entered a different one
+  const hasCurrentVerifiedTable =
+    isTableVerified && Boolean(storeSelectedTable && storeSelectedTable !== '--');
+  const isKeepingExistingTable =
+    hasCurrentVerifiedTable &&
+    (!tableNumberInput.trim() ||
+      tableNumberInput.trim() === sanitizeTableDigits(storeSelectedTable));
 
   // Query table availability
   const checkTableAvailability = useCallback(
@@ -119,7 +215,7 @@ export function BookingFlowModal({
           });
         }
       } catch (err) {
-        console.error('Error checking availability:', err);
+        console.warn('Error checking availability:', err);
         setAvailabilityResult(null);
       } finally {
         setIsCheckingAvailability(false);
@@ -149,10 +245,120 @@ export function BookingFlowModal({
   if (!isOpen) return null;
 
   // Handle confirm actions
-  const handleConfirmDineIn = () => {
-    clearBookingDetails();
-    showToast(`Dine-In active for Table ${storeSelectedTable}! 🍽️`);
-    onClose();
+  const handleConfirmDineIn = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (isKeepingExistingTable) {
+      setOrderType('DINE_IN');
+      clearBookingDetails();
+      showToast(`Dine-In active for Table ${storeSelectedTable}! 🍽️`);
+      onClose();
+      return;
+    }
+    if (!dineInTableValidation.matched) {
+      showToast(dineInTableValidation.error || 'Please enter a valid dining table number.');
+      return;
+    }
+    setTableSubmitLoading(true);
+    try {
+      const res = await openManualTableSession(
+        effectiveOutlet || undefined,
+        dineInTableValidation.matched.table_number,
+        tablePax,
+        activeSlug,
+      );
+      if (!res.ok) {
+        showToast(res.error);
+        return;
+      }
+      setSessionDetails({
+        sessionId: res.session.sessionId,
+        tableId: res.session.tableId,
+        orgId: res.session.orgId,
+        outletId: res.session.outletId,
+        activeTables: res.session.activeTables ?? [
+          {
+            tableId: res.session.tableId,
+            tableNumber: res.session.tableNumber || dineInTableValidation.matched.table_number,
+            sessionId: res.session.sessionId,
+            floorState: 'OCCUPIED',
+          },
+        ],
+        ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
+        joinCode: res.session.joinCode ?? null,
+      });
+      setSelectedTable(res.session.tableNumber || dineInTableValidation.matched.table_number);
+      setIsTableVerified(true);
+      setOrderType('DINE_IN');
+      clearBookingDetails();
+      if (onLoadTables) {
+        void onLoadTables(res.session.outletId, activeSlug);
+      }
+      showToast(`Dine-In confirmed at Table ${res.session.tableNumber || dineInTableValidation.matched.table_number}! 🍽️`);
+      onTableConfirmed?.(res.session);
+      onClose();
+    } finally {
+      setTableSubmitLoading(false);
+    }
+  };
+
+  const handleDineInQrSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = manualQrInput.trim();
+    if (!raw) return;
+
+    let parsedToken = raw;
+    if (raw.includes('?')) {
+      try {
+        const url = raw.startsWith('http')
+          ? new URL(raw)
+          : new URL(raw, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+        const extracted = buildSignedQrTokenFromSearch(url.searchParams);
+        if (extracted) parsedToken = extracted;
+      } catch {
+        // Keep raw string as token
+      }
+    }
+
+    setTableSubmitLoading(true);
+    try {
+      const res = await openSignedTableSession(parsedToken, tablePax);
+      if (!res.ok) {
+        setIsTableVerified(false);
+        showToast(res.error);
+        return;
+      }
+      setSessionDetails({
+        sessionId: res.session.sessionId,
+        tableId: res.session.tableId,
+        orgId: res.session.orgId,
+        outletId: res.session.outletId,
+        activeTables: res.session.activeTables ?? [
+          {
+            tableId: res.session.tableId,
+            tableNumber: res.session.tableNumber || '',
+            sessionId: res.session.sessionId,
+            floorState: 'OCCUPIED',
+          },
+        ],
+        ...(res.session.dinerLabel !== undefined ? { dinerLabel: res.session.dinerLabel } : {}),
+        joinCode: res.session.joinCode ?? null,
+      });
+      if (res.session.tableNumber) {
+        setSelectedTable(res.session.tableNumber);
+      }
+      setIsTableVerified(true);
+      setOrderType('DINE_IN');
+      clearBookingDetails();
+      if (onLoadTables) {
+        void onLoadTables(res.session.outletId, activeSlug);
+      }
+      setManualQrInput('');
+      showToast(`Verified Table ${res.session.tableNumber || 'session'}! 🍽️`);
+      onTableConfirmed?.(res.session);
+      onClose();
+    } finally {
+      setTableSubmitLoading(false);
+    }
   };
 
   const handleConfirmPreBook = () => {
@@ -160,18 +366,23 @@ export function BookingFlowModal({
       showToast('Please select a time slot with an available table.');
       return;
     }
-    const tableNumbers = availabilityResult.tables.map((t) => t.table_number);
+    if (!preBookTableValidation.matched) {
+      showToast(preBookTableValidation.error || 'Please enter or select a valid table number.');
+      return;
+    }
+    const chosenTable = preBookTableValidation.matched.table_number;
     setBookingDetails({
       orderType: 'PRE_BOOK_DINE_IN',
       scheduledFor: selectedSlotIso,
       guestCount,
-      allocatedTableNumbers: tableNumbers,
+      allocatedTableNumbers: [chosenTable],
     });
+    setSelectedTable(chosenTable);
     const timeFormatted = new Date(selectedSlotIso).toLocaleTimeString([], {
       hour: '2-digit',
       minute: '2-digit',
     });
-    showToast(`Table ${tableNumbers.join('+')} reserved for ${timeFormatted}! Pre-order dishes now 📅`);
+    showToast(`Table ${chosenTable} reserved for ${timeFormatted}! Pre-order dishes now 📅`);
     onClose();
     onNavigateMenu?.();
   };
@@ -271,7 +482,7 @@ export function BookingFlowModal({
           role="tablist"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(3, 1fr)',
+            gridTemplateColumns: `repeat(${visibleTabCount}, 1fr)`,
             gap: '6px',
             background: 'rgba(255, 255, 255, 0.04)',
             padding: '4px',
@@ -304,6 +515,7 @@ export function BookingFlowModal({
             <span>Dine-In</span>
           </button>
 
+          {allowPreBook && (
           <button
             role="tab"
             type="button"
@@ -328,7 +540,9 @@ export function BookingFlowModal({
             <span style={{ fontSize: '1.1rem' }}>📅</span>
             <span>Pre-Book</span>
           </button>
+          )}
 
+          {allowTakeaway && (
           <button
             role="tab"
             type="button"
@@ -353,6 +567,7 @@ export function BookingFlowModal({
             <span style={{ fontSize: '1.1rem' }}>🛍️</span>
             <span>Takeaway</span>
           </button>
+          )}
         </div>
 
         {/* ── TAB 1: DINE IN NOW ── */}
@@ -363,41 +578,160 @@ export function BookingFlowModal({
                 background: 'rgba(16, 185, 129, 0.08)',
                 border: '1px solid rgba(16, 185, 129, 0.25)',
                 borderRadius: '12px',
-                padding: '16px',
+                padding: '14px',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '12px',
               }}
             >
-              <span style={{ fontSize: '1.8rem' }}>🍽️</span>
+              <span style={{ fontSize: '1.6rem' }}>🍽️</span>
               <div>
-                <div style={{ fontSize: '0.90rem', fontWeight: 800, color: '#34d399' }}>
-                  Live Dine-In at Table {storeSelectedTable}
+                <div style={{ fontSize: '0.88rem', fontWeight: 800, color: '#34d399' }}>
+                  {hasCurrentVerifiedTable
+                    ? `Live Dine-In at Table ${storeSelectedTable}`
+                    : 'Seated at the Restaurant? Enter Your Table Number'}
                 </div>
-                <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '2px' }}>
-                  Orders are prepared immediately in kitchen courses and served straight to your table.
+                <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginTop: '2px' }}>
+                  Orders are prepared fresh and served straight to your table.
                 </div>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleConfirmDineIn}
-              style={{
-                width: '100%',
-                padding: '14px',
-                borderRadius: '12px',
-                background: 'linear-gradient(135deg, #10b981, #059669)',
-                color: '#000',
-                fontWeight: 800,
-                fontSize: '0.95rem',
-                border: 'none',
-                cursor: 'pointer',
-                boxShadow: '0 4px 14px rgba(16, 185, 129, 0.3)',
-              }}
-            >
-              Confirm Dine-In at Table {storeSelectedTable} →
-            </button>
+            <form onSubmit={handleConfirmDineIn} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div>
+                <label
+                  htmlFor="booking-dinein-table-input"
+                  style={{ display: 'block', fontSize: '0.80rem', fontWeight: 700, color: '#e2e8f0', marginBottom: '6px' }}
+                >
+                  {hasCurrentVerifiedTable ? 'Table Number (edit to switch tables)' : 'Table Number *'}
+                </label>
+                <input
+                  id="booking-dinein-table-input"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  placeholder="Enter table digits (e.g. 4)"
+                  value={tableNumberInput}
+                  onChange={(e) => {
+                    setTableNumberInput(sanitizeTableDigits(e.target.value));
+                  }}
+                  aria-label="Dine-In Table Number"
+                  style={{
+                    width: '100%',
+                    padding: '11px 14px',
+                    borderRadius: '10px',
+                    background: 'rgba(255, 255, 255, 0.07)',
+                    border: dineInTableValidation.error
+                      ? '1.5px solid #ef4444'
+                      : dineInTableValidation.matched
+                      ? '1.5px solid #10b981'
+                      : '1px solid rgba(255, 255, 255, 0.16)',
+                    color: '#fff',
+                    fontSize: '0.96rem',
+                    fontWeight: 700,
+                    letterSpacing: '0.04em',
+                    boxSizing: 'border-box',
+                  }}
+                />
+                {tableNumberInput.trim().length > 0 && dineInTableValidation.matched && (
+                  <div style={{ fontSize: '0.74rem', color: '#34d399', fontWeight: 700, marginTop: '5px' }}>
+                    ✓ Matched {dineInTableValidation.matched.table_number}
+                    {dineInTableValidation.matched.section ? ` · ${dineInTableValidation.matched.section}` : ''}
+                    {dineInTableValidation.matched.capacity ? ` (${dineInTableValidation.matched.capacity} Seats)` : ''}
+                  </div>
+                )}
+                {tableNumberInput.trim().length > 0 && dineInTableValidation.error && (
+                  <div style={{ fontSize: '0.74rem', color: '#f87171', fontWeight: 600, marginTop: '5px' }}>
+                    ⚠️ {dineInTableValidation.error}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  tableSubmitLoading ||
+                  (!isKeepingExistingTable && !dineInTableValidation.matched)
+                }
+                style={{
+                  width: '100%',
+                  padding: '13px',
+                  borderRadius: '12px',
+                  background:
+                    tableSubmitLoading ||
+                    (!isKeepingExistingTable && !dineInTableValidation.matched)
+                      ? 'rgba(255, 255, 255, 0.08)'
+                      : 'linear-gradient(135deg, #10b981, #059669)',
+                  color:
+                    tableSubmitLoading ||
+                    (!isKeepingExistingTable && !dineInTableValidation.matched)
+                      ? '#64748b'
+                      : '#000',
+                  fontWeight: 800,
+                  fontSize: '0.94rem',
+                  border: 'none',
+                  cursor:
+                    tableSubmitLoading ||
+                    (!isKeepingExistingTable && !dineInTableValidation.matched)
+                      ? 'not-allowed'
+                      : 'pointer',
+                  boxShadow:
+                    isKeepingExistingTable || dineInTableValidation.matched
+                      ? '0 4px 14px rgba(16, 185, 129, 0.3)'
+                      : 'none',
+                }}
+              >
+                {tableSubmitLoading
+                  ? 'Confirming Table…'
+                  : isKeepingExistingTable
+                  ? `Confirm Dine-In at Table ${storeSelectedTable} →`
+                  : dineInTableValidation.matched
+                  ? `Confirm Dine-In at ${dineInTableValidation.matched.table_number} →`
+                  : 'Enter Valid Table Number →'}
+              </button>
+            </form>
+
+            <details style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+              <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                Have a table QR link or token?
+              </summary>
+              <form
+                onSubmit={handleDineInQrSubmit}
+                style={{ display: 'flex', gap: '8px', marginTop: '8px' }}
+              >
+                <input
+                  type="text"
+                  placeholder="Paste QR URL or token..."
+                  value={manualQrInput}
+                  onChange={(e) => setManualQrInput(e.target.value)}
+                  style={{
+                    flex: 1,
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(255, 255, 255, 0.06)',
+                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                    color: '#fff',
+                    fontSize: '0.78rem',
+                  }}
+                />
+                <button
+                  type="submit"
+                  disabled={!manualQrInput.trim() || tableSubmitLoading}
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: '8px',
+                    background: 'rgba(16, 185, 129, 0.2)',
+                    border: '1px solid rgba(16, 185, 129, 0.45)',
+                    color: '#34d399',
+                    fontWeight: 700,
+                    fontSize: '0.76rem',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Verify QR
+                </button>
+              </form>
+            </details>
           </div>
         )}
 
@@ -583,28 +917,113 @@ export function BookingFlowModal({
               <span>{isCheckingAvailability ? 'Checking live table availability...' : availFeedback.text}</span>
             </div>
 
+            {/* Table Number Selection for Pre-Book */}
+            <div>
+              <label
+                htmlFor="booking-prebook-table-input"
+                style={{ display: 'block', fontSize: '0.80rem', fontWeight: 700, color: '#e2e8f0', marginBottom: '6px' }}
+              >
+                Preferred Table Number *
+              </label>
+              <input
+                id="booking-prebook-table-input"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                placeholder="Enter table digits (e.g. 4)"
+                value={preBookTableInput}
+                onChange={(e) => setPreBookTableInput(sanitizeTableDigits(e.target.value))}
+                aria-label="Pre-Book Table Number"
+                style={{
+                  width: '100%',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  background: 'rgba(255, 255, 255, 0.07)',
+                  border: preBookTableValidation.error
+                    ? '1.5px solid #ef4444'
+                    : preBookTableValidation.matched
+                    ? '1.5px solid #fbbf24'
+                    : '1px solid rgba(255, 255, 255, 0.16)',
+                  color: '#fff',
+                  fontSize: '0.92rem',
+                  fontWeight: 700,
+                  letterSpacing: '0.04em',
+                  boxSizing: 'border-box',
+                }}
+              />
+              {availabilityResult?.available && availabilityResult.tables.length > 0 && (
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '8px' }}>
+                  {availabilityResult.tables.map((t) => {
+                    const tDigits = sanitizeTableDigits(t.table_number);
+                    const isPicked =
+                      preBookTableValidation.matched?.table_number === t.table_number ||
+                      preBookTableInput.trim() === tDigits;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setPreBookTableInput(tDigits)}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: '8px',
+                          border: isPicked ? '1px solid #fbbf24' : '1px solid rgba(255, 255, 255, 0.14)',
+                          background: isPicked ? 'rgba(251, 191, 36, 0.2)' : 'rgba(255, 255, 255, 0.04)',
+                          color: isPicked ? '#fbbf24' : '#cbd5e1',
+                          fontSize: '0.74rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        🪑 {t.table_number} ({t.capacity} Seats)
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {preBookTableInput.trim().length > 0 && preBookTableValidation.matched && (
+                <div style={{ fontSize: '0.74rem', color: '#fbbf24', fontWeight: 700, marginTop: '5px' }}>
+                  ✓ Selected {preBookTableValidation.matched.table_number}
+                  {preBookTableValidation.matched.section ? ` · ${preBookTableValidation.matched.section}` : ''}
+                </div>
+              )}
+              {preBookTableInput.trim().length > 0 && preBookTableValidation.error && (
+                <div style={{ fontSize: '0.74rem', color: '#f87171', fontWeight: 600, marginTop: '5px' }}>
+                  ⚠️ {preBookTableValidation.error}
+                </div>
+              )}
+            </div>
+
             {/* Action CTA */}
             <button
               type="button"
-              disabled={isCheckingAvailability || !availabilityResult?.available}
+              disabled={isCheckingAvailability || !availabilityResult?.available || !preBookTableValidation.matched}
               onClick={handleConfirmPreBook}
               style={{
                 width: '100%',
                 padding: '14px',
                 borderRadius: '12px',
                 background:
-                  !availabilityResult?.available || isCheckingAvailability
+                  !availabilityResult?.available || isCheckingAvailability || !preBookTableValidation.matched
                     ? 'rgba(255, 255, 255, 0.08)'
                     : 'linear-gradient(135deg, #fbbf24, #d97706)',
-                color: !availabilityResult?.available || isCheckingAvailability ? '#64748b' : '#000',
+                color:
+                  !availabilityResult?.available || isCheckingAvailability || !preBookTableValidation.matched
+                    ? '#64748b'
+                    : '#000',
                 fontWeight: 800,
                 fontSize: '0.95rem',
                 border: 'none',
-                cursor: !availabilityResult?.available || isCheckingAvailability ? 'not-allowed' : 'pointer',
-                boxShadow: availabilityResult?.available ? '0 4px 14px rgba(251, 191, 36, 0.3)' : 'none',
+                cursor:
+                  !availabilityResult?.available || isCheckingAvailability || !preBookTableValidation.matched
+                    ? 'not-allowed'
+                    : 'pointer',
+                boxShadow:
+                  availabilityResult?.available && preBookTableValidation.matched
+                    ? '0 4px 14px rgba(251, 191, 36, 0.3)'
+                    : 'none',
               }}
             >
-              Reserve & Pre-Order Menu →
+              Reserve &amp; Pre-Order Menu →
             </button>
           </div>
         )}

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type {
   ComboComponentItem,
   ComboCartComponentSelection,
@@ -15,6 +15,8 @@ export interface ComboCustomizerBoxProps {
   components: ComboComponentItem[];
   selections: ComboCartComponentSelection[];
   comboDiscountBps: number;
+  comboQuantity?: number;
+  initialFocusedComponentId?: string | null;
   onChangeSelections: (next: ComboCartComponentSelection[]) => void;
   showToast?: (message: string) => void;
 }
@@ -23,20 +25,35 @@ export function ComboCustomizerBox({
   components,
   selections,
   comboDiscountBps,
+  comboQuantity = 1,
+  initialFocusedComponentId,
   onChangeSelections,
   showToast,
 }: ComboCustomizerBoxProps) {
   const [expandedCompId, setExpandedCompId] = useState<string | null>(
-    components[0]?.componentItemId ?? null,
+    initialFocusedComponentId ?? components[0]?.componentItemId ?? null,
   );
   const [activePlateIdxByComp, setActivePlateIdxByComp] = useState<Record<string, number>>({});
 
+  useEffect(() => {
+    if (initialFocusedComponentId) {
+      setExpandedCompId(initialFocusedComponentId);
+    }
+  }, [initialFocusedComponentId]);
+
+  const qtyScale = Math.max(1, comboQuantity);
   const selByCompId = new Map(selections.map((s) => [s.componentItemId, s]));
 
   const updateComponentQuantity = (comp: ComboComponentItem, nextQty: number) => {
-    const minAllowed = comp.isRemovable ? 0 : comp.defaultQuantity;
-    const maxAllowed = comp.allowExtraQuantity ? 20 : comp.defaultQuantity;
+    const isOutOfStock = comp.menuItem.isAvailable === false;
+    const includedTotal = comp.defaultQuantity * qtyScale;
+    const minAllowed = comp.isRemovable ? 0 : includedTotal;
+    const maxAllowed = comp.allowExtraQuantity ? 20 * qtyScale : includedTotal;
     const clamped = Math.max(minAllowed, Math.min(maxAllowed, nextQty));
+    if (isOutOfStock && clamped > 0 && comp.isRemovable) {
+      showToast?.(`${comp.menuItem.name} is currently out of stock (86).`);
+      return;
+    }
 
     const updated = selections.map((s) => {
       if (s.componentItemId !== comp.componentItemId) return s;
@@ -153,8 +170,10 @@ export function ComboCustomizerBox({
       </div>
 
       {components.map((comp) => {
+        const includedTotal = comp.defaultQuantity * qtyScale;
         const sel = selByCompId.get(comp.componentItemId);
-        const qty = sel?.quantity ?? comp.defaultQuantity;
+        const qty = sel?.quantity ?? includedTotal;
+        const isOutOfStock = comp.menuItem.isAvailable === false;
         const isRemoved = qty === 0;
         const isExpanded = expandedCompId === comp.componentItemId;
         const activePlateIdx = Math.min(activePlateIdxByComp[comp.componentItemId] ?? 0, Math.max(0, qty - 1));
@@ -227,8 +246,23 @@ export function ComboCustomizerBox({
                     {comp.menuItem.name}
                   </span>
                   <span className="combo-dish-badge-included">
-                    Included ×{comp.defaultQuantity}
+                    Included ×{includedTotal}
                   </span>
+                  {isOutOfStock && (
+                    <span
+                      style={{
+                        fontSize: '0.66rem',
+                        fontWeight: 800,
+                        padding: '1px 6px',
+                        borderRadius: '4px',
+                        background: 'rgba(239, 68, 68, 0.22)',
+                        border: '1px solid rgba(239, 68, 68, 0.45)',
+                        color: '#fca5a5',
+                      }}
+                    >
+                      86 · Out of Stock
+                    </span>
+                  )}
                   {isRemoved && (
                     <span
                       style={{
@@ -254,9 +288,16 @@ export function ComboCustomizerBox({
                   </div>
                 )}
 
-                {!isRemoved && firstAutoBadge && (
+                {!isRemoved && !isOutOfStock && firstAutoBadge && (
                   <div style={{ fontSize: '0.68rem', color: '#38bdf8', fontWeight: 700, marginTop: '2px' }}>
                     {firstAutoBadge}
+                  </div>
+                )}
+                {!isRemoved && isOutOfStock && (
+                  <div style={{ fontSize: '0.68rem', color: '#fca5a5', fontWeight: 700, marginTop: '2px' }}>
+                    {comp.isRemovable
+                      ? 'Out of stock — remove this dish from combo to proceed.'
+                      : 'Mandatory dish is currently out of stock (86) — combo temporarily unavailable.'}
                   </div>
                 )}
               </div>
@@ -268,7 +309,7 @@ export function ComboCustomizerBox({
                     <button
                       type="button"
                       className="combo-stepper-btn"
-                      disabled={qty <= (comp.isRemovable ? 0 : comp.defaultQuantity)}
+                      disabled={qty <= (comp.isRemovable ? 0 : includedTotal)}
                       onClick={() => updateComponentQuantity(comp, qty - 1)}
                       aria-label={`Decrease ${comp.menuItem.name}`}
                     >
@@ -280,7 +321,7 @@ export function ComboCustomizerBox({
                     <button
                       type="button"
                       className="combo-stepper-btn"
-                      disabled={!comp.allowExtraQuantity && qty >= comp.defaultQuantity}
+                      disabled={isOutOfStock || (!comp.allowExtraQuantity && qty >= includedTotal)}
                       onClick={() => updateComponentQuantity(comp, qty + 1)}
                       aria-label={`Increase ${comp.menuItem.name}`}
                     >
@@ -308,10 +349,10 @@ export function ComboCustomizerBox({
                   </button>
                 )}
 
-                {isRemoved && comp.isRemovable && (
+                {isRemoved && comp.isRemovable && !isOutOfStock && (
                   <button
                     type="button"
-                    onClick={() => updateComponentQuantity(comp, comp.defaultQuantity)}
+                    onClick={() => updateComponentQuantity(comp, includedTotal)}
                     style={{
                       background: 'rgba(16, 185, 129, 0.16)',
                       border: '1px solid rgba(16, 185, 129, 0.4)',
@@ -345,9 +386,9 @@ export function ComboCustomizerBox({
                 {comp.isRemovable && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: '#94a3b8' }}>
                     <span>
-                      {qty > comp.defaultQuantity
-                        ? `${comp.defaultQuantity} included + ${qty - comp.defaultQuantity} extra @ ₹${(F / 100).toFixed(0)} ea`
-                        : `${comp.defaultQuantity} included in bundle`}
+                      {qty > includedTotal
+                        ? `${includedTotal} included + ${qty - includedTotal} extra @ ₹${(F / 100).toFixed(0)} ea`
+                        : `${includedTotal} included in bundle`}
                     </span>
                     <button
                       type="button"
@@ -379,7 +420,7 @@ export function ComboCustomizerBox({
                         }
                       >
                         <span>
-                          #{idx + 1} {idx >= comp.defaultQuantity ? '(Extra)' : '(Included)'}
+                          #{idx + 1} {idx >= includedTotal ? '(Extra)' : '(Included)'}
                         </span>
                         {canSwitchSize && (
                           <span className="combo-plate-tab-badge">
@@ -399,7 +440,7 @@ export function ComboCustomizerBox({
                         Portion Size{qty > 1 ? ` (#${activePlateIdx + 1})` : ''}:
                       </span>
                       <span style={{ fontSize: '0.7rem', color: '#fbbf24' }}>
-                        {activePlateIdx < comp.defaultQuantity
+                        {activePlateIdx < includedTotal
                           ? `Half saves ₹${Math.max(0, Math.round((F_combo - H) / 100))}`
                           : `Half ₹${(H / 100).toFixed(0)} · Full ₹${(F / 100).toFixed(0)}`}
                       </span>
@@ -414,7 +455,7 @@ export function ComboCustomizerBox({
                           {activePlate.portion === 'HALF' ? '✓ ' : '○ '}Half Portion
                         </div>
                         <div className="portion-subtitle">
-                          {activePlateIdx < comp.defaultQuantity
+                          {activePlateIdx < includedTotal
                             ? `${H - F_combo >= 0 ? '+' : '-'}₹${Math.abs(Math.round((H - F_combo) / 100))}`
                             : `₹${(H / 100).toFixed(0)}`}
                         </div>
@@ -428,7 +469,7 @@ export function ComboCustomizerBox({
                           {activePlate.portion === 'FULL' ? '✓ ' : '○ '}Full Portion
                         </div>
                         <div className="portion-subtitle">
-                          {activePlateIdx < comp.defaultQuantity ? 'Included' : `₹${(F / 100).toFixed(0)}`}
+                          {activePlateIdx < includedTotal ? 'Included' : `₹${(F / 100).toFixed(0)}`}
                         </div>
                       </button>
                     </div>

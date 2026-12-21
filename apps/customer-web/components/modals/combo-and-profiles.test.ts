@@ -5,10 +5,19 @@ import path from 'node:path';
 import {
   resolveAutoSelectedModifiers,
   computeComboBoxUnitPricePaise,
+  computeComboBoxTotalPricePaise,
+  scaleComboSelectionsForQuantity,
+  partitionComboSelectionsIntoSlots,
   initializeComboSelections,
   buildPlaceOrderRequestBody,
+  extractCleanCartLineNotes,
+  formatApiErrorMessage,
+  findMatchingCartLineForItem,
+  hydrateComboSelectionsFromCartLine,
+  bucketSplitPlateConfigs,
+  deriveCartLineSpiceLevel,
 } from './customizer-utils.ts';
-import type { MenuItem, ModifierGroup, ComboCartComponentSelection } from '../../types/index.ts';
+import type { MenuItem, ModifierGroup, ComboCartComponentSelection, CartLineItem } from '../../types/index.ts';
 import { useOrderStore } from '../../store/useOrderStore.ts';
 
 const PROFILE_UUID = '11111111-1111-4111-8111-111111111111';
@@ -388,5 +397,409 @@ describe('Taste Profile 2-Tier Auto-Fill, Strict Opt-In & DB Combo Pricing Parit
       assert.strictEqual(modalSrc.includes(token), false, `ItemCustomizerModal.tsx must not contain ${token}`);
       assert.strictEqual(utilsSrc.includes(token), false, `customizer-utils.ts must not contain ${token}`);
     }
+  });
+
+  it('scales individual combo component quantities when Combo Quantity changes and partitions order slots in exact integer paise', () => {
+    const components = DB_COMBO_ITEM.comboComponents!;
+    const init = initializeComboSelections({
+      comboItem: DB_COMBO_ITEM,
+      activeProfileId: null,
+      activeProfileName: null,
+      activeProfileDefaults: null,
+    });
+
+    // Change Combo Quantity from 1 -> 2
+    const scaled2 = scaleComboSelectionsForQuantity({
+      components,
+      prevSelections: init,
+      prevComboQuantity: 1,
+      nextComboQuantity: 2,
+    });
+    assert.strictEqual(scaled2.find((c) => c.componentItemId === BIRYANI_UUID)?.quantity, 2);
+    assert.strictEqual(scaled2.find((c) => c.componentItemId === BIRYANI_UUID)?.plates.length, 2);
+    assert.strictEqual(scaled2.find((c) => c.componentItemId === NAAN_UUID)?.quantity, 4); // default 2 * 2 = 4
+    assert.strictEqual(scaled2.find((c) => c.componentItemId === GULAB_UUID)?.quantity, 2);
+
+    // Total price for 2 unmodified combos = 2 * 57600 = 115200 paise
+    const price2 = computeComboBoxTotalPricePaise({
+      baseComboPricePaise: DB_COMBO_ITEM.pricePaise,
+      comboDiscountBps: DB_COMBO_ITEM.comboDiscountBps ?? 1000,
+      components,
+      selections: scaled2,
+      comboQuantity: 2,
+    });
+    assert.strictEqual(price2.totalPricePaise, 115200);
+
+    // Heterogeneous customization across 2 combos: remove 1 of 2 Gulab Jamun (-7200) -> 108000 paise
+    const modified2 = scaled2.map((c) =>
+      c.componentItemId === GULAB_UUID ? { ...c, quantity: 1, plates: c.plates.slice(0, 1) } : c,
+    );
+    const modifiedPrice = computeComboBoxTotalPricePaise({
+      baseComboPricePaise: DB_COMBO_ITEM.pricePaise,
+      comboDiscountBps: DB_COMBO_ITEM.comboDiscountBps ?? 1000,
+      components,
+      selections: modified2,
+      comboQuantity: 2,
+    });
+    assert.strictEqual(modifiedPrice.removedAdjustmentPaise, -7200);
+    assert.strictEqual(modifiedPrice.totalPricePaise, 108000);
+
+    // Partitioning into backend order lines splits heterogeneous combos into two qty=1 lines
+    const slots = partitionComboSelectionsIntoSlots(modified2, 2);
+    assert.strictEqual(slots.length, 2);
+    assert.strictEqual(slots[0]!.find((c) => c.componentItemId === GULAB_UUID)?.quantity, 1);
+    assert.strictEqual(slots[1]!.find((c) => c.componentItemId === GULAB_UUID)?.quantity, 0);
+
+    const payload = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-combo-scale-2',
+      isCustomerAuthenticated: false,
+      menuItems: [DB_COMBO_ITEM],
+      cartLines: [
+        {
+          cartLineId: 'line-combo-2',
+          item: DB_COMBO_ITEM,
+          quantity: 2,
+          portion: 'FULL',
+          spiceLevel: 'NONE',
+          notes: '',
+          selectedModifiers: [],
+          comboSelections: modified2,
+          computedTotalPricePaise: modifiedPrice.totalPricePaise,
+        },
+      ],
+    });
+    assert.strictEqual(payload.items.length, 2);
+    assert.strictEqual(payload.items[0]!.quantity, 1);
+    assert.strictEqual(payload.items[1]!.quantity, 1);
+  });
+
+  it('preserves additive quantity differences (does NOT multiply) when Combo Quantity increases or decreases', () => {
+    const components = DB_COMBO_ITEM.comboComponents!;
+    const init = initializeComboSelections({
+      comboItem: DB_COMBO_ITEM,
+      activeProfileId: null,
+      activeProfileName: null,
+      activeProfileDefaults: null,
+    });
+
+    // Customer increases Biryani (+1 extra -> 2) and removes Gulab Jamun (-1 -> 0) while Naan stays default (2)
+    const editedAt1 = init.map((c) => {
+      if (c.componentItemId === BIRYANI_UUID) {
+        return {
+          ...c,
+          quantity: 2,
+          plates: [c.plates[0]!, { ...c.plates[0]! }],
+        };
+      }
+      if (c.componentItemId === GULAB_UUID) {
+        return { ...c, quantity: 0, plates: [] };
+      }
+      return c;
+    });
+
+    // Increase Combo Quantity 1 -> 2: Biryani 2 -> 3 (+1 diff preserved, NOT 4!), Naan 2 -> 4, Gulab 0 -> 1 (-1 diff preserved)
+    const at2 = scaleComboSelectionsForQuantity({
+      components,
+      prevSelections: editedAt1,
+      prevComboQuantity: 1,
+      nextComboQuantity: 2,
+    });
+    assert.strictEqual(at2.find((c) => c.componentItemId === BIRYANI_UUID)?.quantity, 3);
+    assert.strictEqual(at2.find((c) => c.componentItemId === NAAN_UUID)?.quantity, 4);
+    assert.strictEqual(at2.find((c) => c.componentItemId === GULAB_UUID)?.quantity, 1);
+
+    // Increase Combo Quantity 2 -> 3: Biryani 3 -> 4, Naan 4 -> 6, Gulab 1 -> 2
+    const at3 = scaleComboSelectionsForQuantity({
+      components,
+      prevSelections: at2,
+      prevComboQuantity: 2,
+      nextComboQuantity: 3,
+    });
+    assert.strictEqual(at3.find((c) => c.componentItemId === BIRYANI_UUID)?.quantity, 4);
+    assert.strictEqual(at3.find((c) => c.componentItemId === NAAN_UUID)?.quantity, 6);
+    assert.strictEqual(at3.find((c) => c.componentItemId === GULAB_UUID)?.quantity, 2);
+
+    // Decrease back 3 -> 2 -> 1 cleanly restores original 2, 2, 0
+    const backTo2 = scaleComboSelectionsForQuantity({
+      components,
+      prevSelections: at3,
+      prevComboQuantity: 3,
+      nextComboQuantity: 2,
+    });
+    const backTo1 = scaleComboSelectionsForQuantity({
+      components,
+      prevSelections: backTo2,
+      prevComboQuantity: 2,
+      nextComboQuantity: 1,
+    });
+    assert.strictEqual(backTo1.find((c) => c.componentItemId === BIRYANI_UUID)?.quantity, 2);
+    assert.strictEqual(backTo1.find((c) => c.componentItemId === NAAN_UUID)?.quantity, 2);
+    assert.strictEqual(backTo1.find((c) => c.componentItemId === GULAB_UUID)?.quantity, 0);
+  });
+
+  it('hydrates ItemCustomizerModal state cleanly from an existing scaled combo cart line (qty=2)', () => {
+    const store = useOrderStore.getState();
+    store.clearCart();
+
+    const init1 = initializeComboSelections({ comboItem: DB_COMBO_ITEM });
+    const cartLine: CartLineItem = {
+      cartLineId: 'combo-sync-1',
+      item: DB_COMBO_ITEM,
+      quantity: 1,
+      portion: 'FULL',
+      spiceLevel: 'NONE',
+      chefNotes: 'Serve hot together',
+      selectedModifiers: [],
+      comboSelections: init1,
+    };
+    store.addCartLine(cartLine);
+    store.incrementCartLine('combo-sync-1');
+
+    const updatedCart = useOrderStore.getState().cartLines;
+    const matched = findMatchingCartLineForItem(updatedCart, COMBO_UUID);
+    assert.ok(matched);
+    assert.strictEqual(matched.quantity, 2);
+
+    const hydrated = hydrateComboSelectionsFromCartLine(DB_COMBO_ITEM, matched);
+    assert.strictEqual(hydrated.find((c) => c.componentItemId === BIRYANI_UUID)?.quantity, 2);
+    assert.strictEqual(hydrated.find((c) => c.componentItemId === NAAN_UUID)?.quantity, 4);
+
+    // Quick-decrementing from the menu card also scales combo selections cleanly back to 1
+    store.quickDecrement(COMBO_UUID);
+    const afterDec = findMatchingCartLineForItem(useOrderStore.getState().cartLines, COMBO_UUID);
+    assert.ok(afterDec);
+    assert.strictEqual(afterDec.quantity, 1);
+    assert.strictEqual(afterDec.comboSelections?.find((c) => c.componentItemId === BIRYANI_UUID)?.quantity, 1);
+    store.clearCart();
+  });
+
+  it('strips legacy >500-char combo || summary notes from payload and formats API validation errors cleanly', () => {
+    const legacyLongSummary =
+      '1× Butter Chicken (Full · Medium Spice, Regular, Regular Coriander, Regular Onion, Served Warm) || ' +
+      '2× Dal Makhani (#1 Full · Medium Spice, Regular, Regular Coriander, Regular Prep, Regular Onion, Served Warm | ' +
+      '#2 Full · Medium Spice, Regular, Regular Coriander, Regular Prep, Regular Onion, Served Warm) || ' +
+      '2× Butter Naan (#1 · Regular Butter Brush, Regular | #2 · Regular Butter Brush, Regular) || ' +
+      '2× Masala Chaas (#1 · Regular Sweet, Regular Ice | #2 · Regular Sweet, Regular Ice) || ' +
+      '2× Gulab Jamun (#1 · Regular Sweetness, Served Warm | #2 · Regular Sweetness, Served Warm)';
+    assert.ok(legacyLongSummary.length > 500, 'test string must exceed legacy 500-char DTO limit');
+
+    const init = initializeComboSelections({ comboItem: DB_COMBO_ITEM });
+    const legacyCartLine: CartLineItem = {
+      cartLineId: 'combo-legacy-note-1',
+      item: DB_COMBO_ITEM,
+      quantity: 1,
+      portion: 'FULL',
+      spiceLevel: 'NONE',
+      notes: legacyLongSummary,
+      selectedModifiers: [],
+      comboSelections: init,
+    };
+
+    assert.strictEqual(extractCleanCartLineNotes(legacyCartLine), '');
+    assert.strictEqual(
+      extractCleanCartLineNotes({ ...legacyCartLine, chefNotes: 'No peanuts please' }),
+      'No peanuts please',
+    );
+    assert.strictEqual(
+      extractCleanCartLineNotes({ notes: 'Extra spicy on the side', selectedModifiers: [] } as unknown as CartLineItem),
+      'Extra spicy on the side',
+    );
+
+    const payload = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-combo-long-note',
+      isCustomerAuthenticated: false,
+      menuItems: [DB_COMBO_ITEM],
+      cartLines: [legacyCartLine],
+    });
+    assert.strictEqual(payload.items.length, 1);
+    assert.strictEqual(payload.items[0]!.notes, undefined);
+
+    const payloadWithChefNote = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-combo-chef-note',
+      isCustomerAuthenticated: false,
+      menuItems: [DB_COMBO_ITEM],
+      cartLines: [{ ...legacyCartLine, chefNotes: 'Serve Dal extra hot' }],
+    });
+    assert.strictEqual(payloadWithChefNote.items[0]!.notes, 'Serve Dal extra hot');
+
+    assert.strictEqual(
+      formatApiErrorMessage(
+        {
+          detail: 'One or more request fields failed validation.',
+          errors: [{ path: 'items.0.notes', message: 'String must contain at most 2000 character(s)' }],
+        },
+        'Fallback error',
+      ),
+      'items.0.notes: String must contain at most 2000 character(s)',
+    );
+    assert.strictEqual(formatApiErrorMessage({}, 'Fallback error'), 'Fallback error');
+  });
+
+  it('includes sanitized optional guestName only for unauthenticated non-takeaway orders', () => {
+    const line: CartLineItem = {
+      cartLineId: 'guest-name-line',
+      item: DB_COMBO_ITEM,
+      quantity: 1,
+      portion: 'FULL',
+      selectedModifiers: [],
+      plateLabel: 'Plate 1',
+    };
+
+    const withGuestName = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-guest-name-1',
+      isCustomerAuthenticated: false,
+      guestName: '  Rahul  \n ',
+      menuItems: [DB_COMBO_ITEM],
+      cartLines: [line],
+    });
+    assert.strictEqual((withGuestName as { guestName?: string }).guestName, 'Rahul');
+
+    const withBlankGuestName = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-guest-name-2',
+      isCustomerAuthenticated: false,
+      guestName: '   ',
+      menuItems: [DB_COMBO_ITEM],
+      cartLines: [line],
+    });
+    assert.strictEqual((withBlankGuestName as { guestName?: string }).guestName, undefined);
+
+    const signedInPayload = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-guest-name-3',
+      isCustomerAuthenticated: true,
+      guestName: 'IgnoredWhenSignedIn',
+      menuItems: [DB_COMBO_ITEM],
+      cartLines: [line],
+    });
+    assert.strictEqual((signedInPayload as { guestName?: string }).guestName, undefined);
+  });
+
+  it('bucketSplitPlateConfigs groups identical multi-plate splits cleanly and separates distinct customizations', () => {
+    const plate1 = {
+      plateIndex: 1,
+      customName: 'Plate 1',
+      portion: 'FULL' as const,
+      spice: 'HOT' as const,
+      notes: '  Extra Spicy  ',
+      modifiers: [SPICE_GROUP.modifiers[2]!],
+      serveTiming: 'IMMEDIATE' as const,
+      targetTableId: null,
+      dinerProfileId: null,
+    };
+    const plate2 = {
+      plateIndex: 2,
+      customName: 'Plate 2',
+      portion: 'FULL' as const,
+      spice: 'HOT' as const,
+      notes: 'Extra Spicy',
+      modifiers: [SPICE_GROUP.modifiers[2]!],
+      serveTiming: 'IMMEDIATE' as const,
+      targetTableId: null,
+      dinerProfileId: null,
+    };
+    const plate3 = {
+      plateIndex: 3,
+      customName: 'Plate 3',
+      portion: 'FULL' as const,
+      spice: 'MILD' as const,
+      notes: 'Mild',
+      modifiers: [SPICE_GROUP.modifiers[0]!],
+      serveTiming: 'IMMEDIATE' as const,
+      targetTableId: null,
+      dinerProfileId: null,
+    };
+
+    const buckets = bucketSplitPlateConfigs([plate1, plate2, plate3]);
+    assert.strictEqual(buckets.length, 2);
+    assert.strictEqual(buckets[0]!.count, 2);
+    assert.strictEqual(buckets[0]!.representative.spice, 'HOT');
+    assert.strictEqual(buckets[1]!.count, 1);
+    assert.strictEqual(buckets[1]!.representative.spice, 'MILD');
+  });
+
+  it('initializeComboSelections auto-excludes removable 86d components and buildPlaceOrderRequestBody forwards serve_timing + price_fingerprint', () => {
+    const comboWith86: MenuItem = {
+      ...DB_COMBO_ITEM,
+      comboComponents: DB_COMBO_ITEM.comboComponents!.map((c) =>
+        c.componentItemId === NAAN_UUID
+          ? { ...c, isRemovable: true, menuItem: { ...c.menuItem, isAvailable: false } }
+          : { ...c, isRemovable: false, menuItem: { ...c.menuItem, isAvailable: true } },
+      ),
+    };
+
+    const initialized = initializeComboSelections({ comboItem: comboWith86 });
+    const naanSel = initialized.find((s) => s.componentItemId === NAAN_UUID);
+    const biryaniSel = initialized.find((s) => s.componentItemId === BIRYANI_UUID);
+    assert.strictEqual(naanSel?.quantity, 0);
+    assert.strictEqual(naanSel?.plates.length, 0);
+    assert.strictEqual(biryaniSel?.quantity, 1);
+
+    const payload = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-serve-timing-1',
+      isCustomerAuthenticated: false,
+      menuItems: [DB_COMBO_ITEM],
+      priceFingerprint: 'fp-12345',
+      cartLines: [
+        {
+          cartLineId: 'gulab-line',
+          item: { ...DB_COMBO_ITEM, id: GULAB_UUID, isCombo: false, comboComponents: undefined },
+          quantity: 1,
+          portion: 'FULL',
+          serveTiming: 'IMMEDIATE',
+          selectedModifiers: [],
+        },
+      ],
+    });
+    assert.strictEqual((payload as { price_fingerprint?: string }).price_fingerprint, 'fp-12345');
+    assert.strictEqual((payload.items[0] as { serve_timing?: string }).serve_timing, 'IMMEDIATE');
+  });
+
+  it('deriveCartLineSpiceLevel & buildPlaceOrderRequestBody never emit conflicting spice or Add-ons boilerplate into notes', () => {
+    const derivedHot = deriveCartLineSpiceLevel([SPICE_GROUP], [SPICE_GROUP.modifiers[2]!]);
+    assert.strictEqual(derivedHot, 'HOT');
+
+    const derivedMild = deriveCartLineSpiceLevel([SPICE_GROUP], [SPICE_GROUP.modifiers[0]!]);
+    assert.strictEqual(derivedMild, 'MILD');
+
+    const derivedNone = deriveCartLineSpiceLevel([], [SPICE_GROUP.modifiers[2]!]);
+    assert.strictEqual(derivedNone, 'NONE');
+
+    const cleanedLegacy = extractCleanCartLineNotes({
+      notes: '[Plate 1] · [HALF PLATE] · Spice: MEDIUM · Add-ons: Regular Coriander, Hot · Keep crispy [HALF]',
+    });
+    assert.strictEqual(cleanedLegacy, 'Keep crispy');
+
+    const orderPayload = buildPlaceOrderRequestBody({
+      sessionId: SESSION_UUID,
+      idempotencyKey: 'idem-clean-notes-1',
+      isCustomerAuthenticated: false,
+      menuItems: [{ ...DB_COMBO_ITEM, id: BIRYANI_UUID, isCombo: false, comboComponents: undefined }],
+      cartLines: [
+        {
+          cartLineId: 'clean-line-1',
+          item: { ...DB_COMBO_ITEM, id: BIRYANI_UUID, isCombo: false, comboComponents: undefined },
+          plateLabel: 'Plate 1 (Half)',
+          quantity: 1,
+          portion: 'HALF',
+          spiceLevel: 'HOT',
+          notes: '  Extra lemon on side  ',
+          chefNotes: '  Extra lemon on side  ',
+          selectedModifiers: [SPICE_GROUP.modifiers[2]!],
+        },
+      ],
+    });
+
+    const firstItem = orderPayload.items[0]!;
+    assert.strictEqual(firstItem.notes, 'Extra lemon on side');
+    assert.strictEqual(firstItem.notes?.includes('Add-ons:'), false);
+    assert.strictEqual(firstItem.notes?.includes('Spice:'), false);
+    assert.strictEqual(firstItem.notes?.includes('[HALF PLATE]'), false);
+    assert.strictEqual(firstItem.notes?.includes('[Plate 1'), false);
   });
 });

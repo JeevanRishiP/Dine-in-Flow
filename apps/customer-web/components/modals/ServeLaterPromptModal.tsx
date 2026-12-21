@@ -43,7 +43,11 @@ export function ServeLaterPromptModal({
     try {
       const res = await customerApiFetch(
         `/api/v1/customer/orders/${encodeURIComponent(effectiveOrderId)}/serve-later/release`,
-        { method: 'POST' },
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
         { preferToken: 'guest' },
       );
 
@@ -57,7 +61,7 @@ export function ServeLaterPromptModal({
       await onRefreshOrders?.();
       onClose?.();
     } catch (err: unknown) {
-      console.error('Error releasing serve-later hold:', err);
+      console.warn('Error releasing serve-later hold:', err);
       const msg = err instanceof Error ? err.message : 'Could not fire items to kitchen. Please try again.';
       showToast(msg);
     } finally {
@@ -84,7 +88,7 @@ export function ServeLaterPromptModal({
       showToast('Snoozed for 10 minutes. We’ll check back soon ⏳');
       onClose?.();
     } catch (err) {
-      console.error('Error snoozing serve later:', err);
+      console.warn('Error snoozing serve later:', err);
       setServeLaterPrompt(null);
       onClose?.();
     } finally {

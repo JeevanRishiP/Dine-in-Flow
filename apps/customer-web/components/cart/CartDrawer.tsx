@@ -1,8 +1,11 @@
 'use client';
 
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useOrderStore, computeCouponDiscountPaise } from '../../store/useOrderStore';
+import type { CartLineItem, ComboCartComponentSelection, ComboComponentItem } from '../../types';
+import { extractCleanCartLineNotes } from '../modals/customizer-utils';
 import { DineInBillBreakdown } from '../checkout/DineInCheckoutModal';
+import { resolveCartPayAction } from './cart-utils';
 import {
   sanitizeTableDigits,
   matchHotelTable,
@@ -11,19 +14,28 @@ import {
   loadCustomerAuth,
   customerApiFetch,
   loadGuestSession,
+  loadGuestDisplayName,
+  saveGuestDisplayName,
+  sanitizeGuestNameInput,
   type OutletTableInfo,
 } from '../../app/lib/guest-session';
 import { getLiveTableValidation as validateLiveTable } from '../modals/TableModal';
+import {
+  isCustomerFeatureEnabled,
+  type PublicOutletConfig,
+} from '../../app/lib/outlet-config';
 
 export interface CartDrawerProps {
-  onPlaceOrder?: () => Promise<void> | void;
+  onPlaceOrder?: (checkoutTableNumber?: string) => Promise<void> | void;
   isPlacingOrder?: boolean;
   onViewOrders?: () => void;
   flattenedPlatesCount?: number;
   onBrowseMenu?: () => void;
   onOpenAvailableCoupons?: () => void;
+  onEditCartLine?: (line: CartLineItem, focusedComponentId?: string) => void;
   outletTables?: OutletTableInfo[];
   outletTablesLoaded?: boolean;
+  outletConfig?: PublicOutletConfig | null;
   showToast?: (msg: string) => void;
   onApplyCoupon?: (code: string) => Promise<void> | void;
 }
@@ -35,8 +47,10 @@ export function CartDrawer({
   flattenedPlatesCount = 0,
   onBrowseMenu,
   onOpenAvailableCoupons,
+  onEditCartLine,
   outletTables = [],
   outletTablesLoaded = true,
+  outletConfig = null,
   showToast = (msg: string) => console.log(msg),
   onApplyCoupon,
 }: CartDrawerProps) {
@@ -50,12 +64,14 @@ export function CartDrawer({
   const activeOutletId = useOrderStore((s) => s.activeOutletId);
   const isTableVerified = useOrderStore((s) => s.isTableVerified);
   const setSelectedTable = useOrderStore((s) => s.setSelectedTable);
+  const setSessionDetails = useOrderStore((s) => s.setSessionDetails);
   const appliedCoupon = useOrderStore((s) => s.appliedCoupon);
   const setAppliedCoupon = useOrderStore((s) => s.setAppliedCoupon);
   const coupons = useOrderStore((s) => s.coupons);
   const cartSubtotalPaise = useOrderStore((s) => s.getCartSubtotalPaise());
   const discountPaise = useOrderStore((s) => s.getDiscountPaise());
   const cartGrandTotalPaise = useOrderStore((s) => s.getCartGrandTotalPaise());
+  const liveServerQuote = useOrderStore((s) => s.liveServerQuote);
 
   const orderType = useOrderStore((s) => s.orderType);
   const scheduledFor = useOrderStore((s) => s.scheduledFor);
@@ -67,13 +83,120 @@ export function CartDrawer({
   const decrementCartLine = useOrderStore((s) => s.decrementCartLine);
   const removeCartLine = useOrderStore((s) => s.removeCartLine);
   const assignCartLineTable = useOrderStore((s) => s.assignCartLineTable);
+  const assignComboComponentTable = useOrderStore((s) => s.assignComboComponentTable);
+  const updateComboSelectionsInCart = useOrderStore((s) => s.updateComboSelectionsInCart);
 
   // ── Local Component UI State ──
   const [couponInput, setCouponInput] = useState('');
   const [couponError, setCouponError] = useState<string | null>(null);
   const [cartPlateEditingId, setCartPlateEditingId] = useState<string | null>(null);
   const [cartPlateDigits, setCartPlateDigits] = useState('');
+  const [comboCompTableEdit, setComboCompTableEdit] = useState<{
+    cartLineId: string;
+    componentItemId: string;
+  } | null>(null);
+  const [comboCompTableDigits, setComboCompTableDigits] = useState('');
   const [cartCheckoutTableDigits, setCartCheckoutTableDigits] = useState('');
+  const [tableRequiredPrompt, setTableRequiredPrompt] = useState(false);
+  const [savingInlineTable, setSavingInlineTable] = useState(false);
+  const checkoutTableInputRef = useRef<HTMLInputElement | null>(null);
+  const [guestNameInput, setGuestNameInput] = useState('');
+
+  const isGuestSignedIn = typeof window !== 'undefined' && Boolean(loadCustomerAuth()?.accessToken);
+
+  useEffect(() => {
+    const sid = activeSessionId || loadGuestSession()?.sessionId || null;
+    setGuestNameInput(loadGuestDisplayName(sid));
+    const syncHandler = (evt: Event) => {
+      const detailName = (evt as CustomEvent<{ name?: string }>).detail?.name;
+      if (typeof detailName === 'string') {
+        setGuestNameInput(detailName);
+      } else {
+        setGuestNameInput(loadGuestDisplayName(sid));
+      }
+    };
+    window.addEventListener('dineflow-guest-name-changed', syncHandler);
+    return () => window.removeEventListener('dineflow-guest-name-changed', syncHandler);
+  }, [activeSessionId, isCartOpen]);
+
+  const handleComboCompQuantityStep = (
+    line: CartLineItem,
+    comp: ComboCartComponentSelection,
+    cfg: ComboComponentItem | undefined,
+    delta: number,
+  ) => {
+    if (!line.comboSelections) return;
+    const qtyScale = Math.max(1, line.quantity);
+    const includedTotal = (cfg?.defaultQuantity ?? comp.defaultQuantity) * qtyScale;
+    const isRemovable = cfg ? cfg.isRemovable : comp.isRemovable;
+    const allowExtra = cfg ? cfg.allowExtraQuantity : comp.allowExtraQuantity;
+    const minAllowed = isRemovable ? 0 : includedTotal;
+    const maxAllowed = allowExtra ? 20 * qtyScale : includedTotal;
+    const nextQty = Math.max(minAllowed, Math.min(maxAllowed, comp.quantity + delta));
+
+    if (nextQty === comp.quantity) {
+      if (delta < 0 && !isRemovable) {
+        showToast(`${comp.componentName} is required in this combo`);
+      } else if (delta > 0 && !allowExtra) {
+        showToast(`Extra quantity is not permitted for ${comp.componentName}`);
+      }
+      return;
+    }
+    const nextTotalActive = line.comboSelections.reduce(
+      (sum, c) => sum + (c.componentItemId === comp.componentItemId ? nextQty : c.quantity),
+      0,
+    );
+    if (nextTotalActive <= 0) {
+      showToast('Combo must keep at least one active item');
+      return;
+    }
+
+    const updated = line.comboSelections.map((s) => {
+      if (s.componentItemId !== comp.componentItemId) return s;
+      const plates = [...s.plates];
+      while (plates.length < nextQty) {
+        const tmpl = plates[0];
+        plates.push(
+          tmpl
+            ? { ...tmpl, modifierIds: [...tmpl.modifierIds], modifiers: tmpl.modifiers ? [...tmpl.modifiers] : [] }
+            : {
+                portion: 'FULL',
+                modifierIds: [],
+                modifiers: [],
+                targetTableId: s.targetTableId ?? null,
+                targetTableNumber: s.targetTableNumber ?? null,
+              },
+        );
+      }
+      return { ...s, quantity: nextQty, plates: plates.slice(0, nextQty) };
+    });
+    updateComboSelectionsInCart(line.cartLineId, updated);
+  };
+
+  const handleComboCompPortionToggle = (
+    line: CartLineItem,
+    comp: ComboCartComponentSelection,
+    cfg: ComboComponentItem | undefined,
+  ) => {
+    if (!line.comboSelections) return;
+    const canSwitchSize =
+      Boolean(cfg ? cfg.allowSizeChange : comp.allowSizeChange) &&
+      Boolean(cfg?.menuItem.allowHalfPortion);
+    if (!canSwitchSize) {
+      showToast(`${comp.componentName} size cannot be changed in this combo`);
+      return;
+    }
+    const allHalf = comp.plates.every((p) => p.portion === 'HALF');
+    const nextPortion: 'FULL' | 'HALF' = allHalf ? 'FULL' : 'HALF';
+    const updated = line.comboSelections.map((s) => {
+      if (s.componentItemId !== comp.componentItemId) return s;
+      return {
+        ...s,
+        plates: s.plates.map((p) => ({ ...p, portion: nextPortion })),
+      };
+    });
+    updateComboSelectionsInCart(line.cartLineId, updated);
+  };
 
   // ── Live Table Matching Validations ──
   const getLiveTableValidation = useCallback(
@@ -97,6 +220,70 @@ export function CartDrawer({
     () => getLiveTableValidation(cartCheckoutTableDigits),
     [cartCheckoutTableDigits, getLiveTableValidation],
   );
+
+  useEffect(() => {
+    if (isTableVerified && activeSessionId) {
+      setTableRequiredPrompt(false);
+    }
+  }, [activeSessionId, isTableVerified]);
+
+  const handleSaveInlineTable = useCallback(async () => {
+    if (!cartCheckoutTableValidation.matched || savingInlineTable) return;
+    const targetOutlet = activeOutletId || resolveTenantIds().outletId || undefined;
+    setSavingInlineTable(true);
+    try {
+      const res = await openManualTableSession(
+        targetOutlet,
+        cartCheckoutTableValidation.matched.table_number,
+        tablePax,
+      );
+      if (res.ok) {
+        setSessionDetails({
+          sessionId: res.session.sessionId,
+          tableId: res.session.tableId,
+          orgId: res.session.orgId,
+          outletId: res.session.outletId,
+          activeTables: res.session.activeTables ?? [
+            {
+              tableId: res.session.tableId,
+              tableNumber:
+                res.session.tableNumber ||
+                cartCheckoutTableValidation.matched.table_number,
+              sessionId: res.session.sessionId,
+              floorState: 'OCCUPIED',
+            },
+          ],
+          ...(res.session.dinerLabel !== undefined
+            ? { dinerLabel: res.session.dinerLabel }
+            : {}),
+          joinCode: res.session.joinCode ?? null,
+        });
+        setSelectedTable(
+          res.session.tableNumber || cartCheckoutTableValidation.matched.table_number,
+          tablePax,
+          res.session.tableId,
+          res.session.sessionId,
+        );
+        setCartCheckoutTableDigits('');
+        setTableRequiredPrompt(false);
+        showToast(
+          `Saved Table ${res.session.tableNumber || cartCheckoutTableValidation.matched.table_number}!`,
+        );
+      } else {
+        showToast(res.error || 'Failed to open table session');
+      }
+    } finally {
+      setSavingInlineTable(false);
+    }
+  }, [
+    activeOutletId,
+    cartCheckoutTableValidation.matched,
+    savingInlineTable,
+    setSelectedTable,
+    setSessionDetails,
+    showToast,
+    tablePax,
+  ]);
 
   if (!isCartOpen) return null;
 
@@ -372,11 +559,12 @@ export function CartDrawer({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               {cartLines.map((line) => {
                 const modsTotal = line.selectedModifiers.reduce((acc, m) => acc + m.pricePaise, 0);
-                const unitPricePaise =
-                  line.comboSelections && typeof line.computedUnitPricePaise === 'number'
-                    ? line.computedUnitPricePaise
-                    : line.item.pricePaise + modsTotal;
-                const linePricePaise = unitPricePaise * line.quantity;
+                const linePricePaise =
+                  line.comboSelections && typeof line.computedTotalPricePaise === 'number'
+                    ? line.computedTotalPricePaise
+                    : line.comboSelections && typeof line.computedUnitPricePaise === 'number'
+                    ? line.computedUnitPricePaise * line.quantity
+                    : (line.item.pricePaise + modsTotal) * line.quantity;
 
                 return (
                   <div
@@ -452,8 +640,27 @@ export function CartDrawer({
                         </div>
                       </div>
 
-                      {/* Quantity Stepper & Remove Action */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {/* Quantity Stepper, Edit & Remove Actions */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        {onEditCartLine && (
+                          <button
+                            type="button"
+                            onClick={() => onEditCartLine(line)}
+                            title={line.comboSelections?.length ? 'Customize dishes in combo' : 'Edit item'}
+                            style={{
+                              padding: '4px 8px',
+                              borderRadius: '6px',
+                              border: '1px solid rgba(56, 189, 248, 0.35)',
+                              background: 'rgba(56, 189, 248, 0.12)',
+                              color: '#38bdf8',
+                              fontSize: '0.7rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            ✏️ Edit
+                          </button>
+                        )}
                         <div className="menu-stepper-wrap" style={{ margin: 0 }}>
                           <button
                             type="button"
@@ -577,7 +784,7 @@ export function CartDrawer({
                       </div>
                     )}
 
-                    {/* Composed Combo Box Summary */}
+                    {/* Individual Editable Combo Items Summary */}
                     {line.comboSelections && line.comboSelections.length > 0 && (
                       <div
                         style={{
@@ -589,51 +796,325 @@ export function CartDrawer({
                           color: '#e2e8f0',
                           display: 'flex',
                           flexDirection: 'column',
-                          gap: '4px',
+                          gap: '8px',
                         }}
                       >
-                        <div style={{ fontWeight: 800, color: '#fbbf24', fontSize: '0.72rem' }}>
-                          🍱 Combo Box Contents
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontWeight: 800, color: '#fbbf24', fontSize: '0.72rem' }}>
+                            🍱 Individual Combo Dishes ({line.comboSelections.length})
+                          </span>
+                          <span style={{ fontSize: '0.66rem', color: '#94a3b8' }}>
+                            Edit size, qty or move table per dish
+                          </span>
                         </div>
-                        {line.comboSelections.map((comp) => (
-                          <div key={comp.componentItemId} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span
+
+                        {line.comboSelections.map((comp) => {
+                          const cfg = line.item.comboComponents?.find(
+                            (c) => c.componentItemId === comp.componentItemId,
+                          );
+                          const qtyScale = Math.max(1, line.quantity);
+                          const includedTotal = (cfg?.defaultQuantity ?? comp.defaultQuantity) * qtyScale;
+                          const isRemovable = cfg ? cfg.isRemovable : comp.isRemovable;
+                          const allowExtra = cfg ? cfg.allowExtraQuantity : comp.allowExtraQuantity;
+                          const canSwitchSize =
+                            Boolean(cfg ? cfg.allowSizeChange : comp.allowSizeChange) &&
+                            Boolean(cfg?.menuItem.allowHalfPortion);
+                          const isEditingThisCompTable =
+                            comboCompTableEdit?.cartLineId === line.cartLineId &&
+                            comboCompTableEdit?.componentItemId === comp.componentItemId;
+                          const compTableValidation = getLiveTableValidation(comboCompTableDigits);
+                          const activeTableLabel =
+                            comp.targetTableNumber ||
+                            line.targetTableNumber ||
+                            (selectedTable !== '--' ? selectedTable : 'Select');
+                          const hasHalf = comp.plates.some((p) => p.portion === 'HALF');
+                          const hasMixedSize =
+                            comp.plates.length > 1 &&
+                            new Set(comp.plates.map((p) => p.portion)).size > 1;
+
+                          return (
+                            <div
+                              key={comp.componentItemId}
+                              style={{
+                                background: 'rgba(15, 23, 42, 0.55)',
+                                border: '1px solid rgba(255, 255, 255, 0.08)',
+                                borderRadius: '8px',
+                                padding: '7px 8px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '5px',
+                                opacity: comp.quantity === 0 ? 0.65 : 1,
+                              }}
+                            >
+                              <div
                                 style={{
-                                  fontWeight: 700,
-                                  color: comp.quantity === 0 ? '#94a3b8' : '#f8fafc',
-                                  textDecoration: comp.quantity === 0 ? 'line-through' : 'none',
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  flexWrap: 'wrap',
                                 }}
                               >
-                                {comp.quantity === 0 ? '0×' : `${comp.quantity}×`} {comp.componentName}
-                              </span>
-                              {comp.quantity === 0 ? (
-                                <span style={{ color: '#f87171', fontSize: '0.68rem', fontWeight: 700 }}>
-                                  Removed
-                                </span>
-                              ) : (
-                                <span style={{ color: '#94a3b8', fontSize: '0.68rem' }}>
-                                  {comp.plates.some((p) => p.portion === 'HALF')
-                                    ? comp.plates.map((p) => p.portion).join('/')
-                                    : comp.quantity > comp.defaultQuantity
-                                    ? `+${comp.quantity - comp.defaultQuantity} extra`
-                                    : 'Included'}
-                                </span>
-                              )}
-                            </div>
-                            {comp.quantity > 0 &&
-                              comp.plates.map((p, idx) => {
-                                const modNames = (p.modifiers || []).map((m) => m.name).join(', ');
-                                if (!modNames && !p.notes && !(comp.quantity > 1 && p.portion === 'HALF')) return null;
-                                return (
-                                  <div key={idx} style={{ color: '#93c5fd', fontSize: '0.69rem', paddingLeft: '10px' }}>
-                                    {comp.quantity > 1 ? `#${idx + 1} (${p.portion}) ` : ''}
-                                    {[modNames, p.notes].filter(Boolean).join(' · ')}
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap', minWidth: 0 }}>
+                                  <span
+                                    style={{
+                                      fontWeight: 800,
+                                      color: comp.quantity === 0 ? '#94a3b8' : '#f8fafc',
+                                      textDecoration: comp.quantity === 0 ? 'line-through' : 'none',
+                                    }}
+                                  >
+                                    {comp.quantity}× {comp.componentName}
+                                  </span>
+
+                                  {comp.quantity > 0 && (
+                                    canSwitchSize ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleComboCompPortionToggle(line, comp, cfg)}
+                                        title="Click to switch Full / Half size (combo rule allowed)"
+                                        style={{
+                                          fontSize: '0.64rem',
+                                          fontWeight: 800,
+                                          padding: '1px 6px',
+                                          borderRadius: '4px',
+                                          background: hasHalf
+                                            ? 'rgba(59, 130, 246, 0.2)'
+                                            : 'rgba(255, 255, 255, 0.08)',
+                                          border: hasHalf
+                                            ? '1px solid rgba(59, 130, 246, 0.45)'
+                                            : '1px solid rgba(255, 255, 255, 0.2)',
+                                          color: hasHalf ? '#93c5fd' : '#e2e8f0',
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        {hasMixedSize
+                                          ? comp.plates.map((p) => p.portion).join('/')
+                                          : hasHalf
+                                          ? 'HALF ⇄'
+                                          : 'FULL ⇄'}
+                                      </button>
+                                    ) : (
+                                      <span
+                                        style={{
+                                          fontSize: '0.64rem',
+                                          fontWeight: 700,
+                                          padding: '1px 5px',
+                                          borderRadius: '4px',
+                                          background: 'rgba(255, 255, 255, 0.06)',
+                                          color: '#94a3b8',
+                                        }}
+                                      >
+                                        {hasMixedSize ? comp.plates.map((p) => p.portion).join('/') : hasHalf ? 'HALF' : 'FULL'}
+                                      </span>
+                                    )
+                                  )}
+
+                                  <span style={{ color: comp.quantity === 0 ? '#f87171' : '#94a3b8', fontSize: '0.66rem' }}>
+                                    {comp.quantity === 0
+                                      ? 'Removed'
+                                      : comp.quantity > includedTotal
+                                      ? `+${comp.quantity - includedTotal} extra`
+                                      : isRemovable
+                                      ? 'Optional'
+                                      : 'Required'}
+                                  </span>
+                                </div>
+
+                                {(isRemovable || allowExtra) && (
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                    <button
+                                      type="button"
+                                      disabled={comp.quantity <= (isRemovable ? 0 : includedTotal)}
+                                      onClick={() => handleComboCompQuantityStep(line, comp, cfg, -1)}
+                                      aria-label={`Decrease ${comp.componentName} in ${line.item.name}`}
+                                      style={{
+                                        width: '20px',
+                                        height: '20px',
+                                        borderRadius: '4px',
+                                        border: '1px solid rgba(255,255,255,0.2)',
+                                        background: 'rgba(255,255,255,0.06)',
+                                        color: '#f8fafc',
+                                        fontWeight: 800,
+                                        cursor: comp.quantity <= (isRemovable ? 0 : includedTotal) ? 'not-allowed' : 'pointer',
+                                        opacity: comp.quantity <= (isRemovable ? 0 : includedTotal) ? 0.35 : 1,
+                                      }}
+                                    >
+                                      −
+                                    </button>
+                                    <span style={{ fontWeight: 800, minWidth: '14px', textAlign: 'center', color: '#fbbf24' }}>
+                                      {comp.quantity}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={!allowExtra && comp.quantity >= includedTotal}
+                                      onClick={() => handleComboCompQuantityStep(line, comp, cfg, 1)}
+                                      aria-label={`Increase ${comp.componentName} in ${line.item.name}`}
+                                      style={{
+                                        width: '20px',
+                                        height: '20px',
+                                        borderRadius: '4px',
+                                        border: '1px solid rgba(255,255,255,0.2)',
+                                        background: 'rgba(255,255,255,0.06)',
+                                        color: '#f8fafc',
+                                        fontWeight: 800,
+                                        cursor: !allowExtra && comp.quantity >= includedTotal ? 'not-allowed' : 'pointer',
+                                        opacity: !allowExtra && comp.quantity >= includedTotal ? 0.35 : 1,
+                                      }}
+                                    >
+                                      +
+                                    </button>
                                   </div>
-                                );
-                              })}
-                          </div>
-                        ))}
+                                )}
+                              </div>
+
+                              {comp.quantity > 0 && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isEditingThisCompTable) {
+                                        setComboCompTableEdit(null);
+                                        setComboCompTableDigits('');
+                                      } else {
+                                        setComboCompTableEdit({
+                                          cartLineId: line.cartLineId,
+                                          componentItemId: comp.componentItemId,
+                                        });
+                                        setComboCompTableDigits(sanitizeTableDigits(activeTableLabel));
+                                      }
+                                    }}
+                                    style={{
+                                      fontSize: '0.65rem',
+                                      fontWeight: 700,
+                                      padding: '2px 6px',
+                                      borderRadius: '999px',
+                                      background: comp.targetTableNumber
+                                        ? 'rgba(16, 185, 129, 0.16)'
+                                        : 'rgba(255, 255, 255, 0.06)',
+                                      border: comp.targetTableNumber
+                                        ? '1px solid rgba(16, 185, 129, 0.45)'
+                                        : '1px solid rgba(255, 255, 255, 0.16)',
+                                      color: comp.targetTableNumber ? '#34d399' : '#cbd5e1',
+                                      cursor: 'pointer',
+                                    }}
+                                  >
+                                    🪑 Table {activeTableLabel} ✎
+                                  </button>
+
+                                  {onEditCartLine && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onEditCartLine(line, comp.componentItemId)}
+                                      style={{
+                                        fontSize: '0.65rem',
+                                        fontWeight: 700,
+                                        padding: '2px 6px',
+                                        borderRadius: '5px',
+                                        background: 'rgba(56, 189, 248, 0.1)',
+                                        border: '1px solid rgba(56, 189, 248, 0.3)',
+                                        color: '#38bdf8',
+                                        cursor: 'pointer',
+                                      }}
+                                    >
+                                      ✏️ Spice / Add-ons
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              {isEditingThisCompTable && (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      pattern="[0-9]*"
+                                      placeholder="Table #"
+                                      value={comboCompTableDigits}
+                                      onChange={(e) => setComboCompTableDigits(sanitizeTableDigits(e.target.value))}
+                                      style={{
+                                        width: '82px',
+                                        padding: '4px 7px',
+                                        borderRadius: '5px',
+                                        background: 'rgba(255,255,255,0.08)',
+                                        border: '1px solid rgba(255,255,255,0.2)',
+                                        color: '#fff',
+                                        fontSize: '0.76rem',
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={!compTableValidation.matched}
+                                      onClick={() => {
+                                        if (compTableValidation.matched) {
+                                          assignComboComponentTable(
+                                            line.cartLineId,
+                                            comp.componentItemId,
+                                            compTableValidation.matched.table_number,
+                                            compTableValidation.matched.id,
+                                          );
+                                          setComboCompTableEdit(null);
+                                          setComboCompTableDigits('');
+                                          showToast(
+                                            `Assigned ${comp.componentName} to Table ${compTableValidation.matched.table_number} ✓`,
+                                          );
+                                        }
+                                      }}
+                                      style={{
+                                        padding: '4px 8px',
+                                        borderRadius: '5px',
+                                        border: 'none',
+                                        background: compTableValidation.matched
+                                          ? 'linear-gradient(135deg, #f59e0b, #d97706)'
+                                          : 'rgba(255,255,255,0.08)',
+                                        color: compTableValidation.matched ? '#000' : '#64748b',
+                                        fontSize: '0.7rem',
+                                        fontWeight: 800,
+                                        cursor: compTableValidation.matched ? 'pointer' : 'not-allowed',
+                                      }}
+                                    >
+                                      Move Dish
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setComboCompTableEdit(null);
+                                        setComboCompTableDigits('');
+                                      }}
+                                      style={{
+                                        padding: '4px 6px',
+                                        background: 'transparent',
+                                        border: 'none',
+                                        color: '#94a3b8',
+                                        fontSize: '0.68rem',
+                                        cursor: 'pointer',
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                  {compTableValidation.error && (
+                                    <div style={{ fontSize: '0.66rem', color: '#f87171' }}>
+                                      {compTableValidation.error}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {comp.quantity > 0 &&
+                                comp.plates.map((p, idx) => {
+                                  const modNames = (p.modifiers || []).map((m) => m.name).join(', ');
+                                  if (!modNames && !p.notes && !(comp.quantity > 1 && p.portion === 'HALF')) return null;
+                                  return (
+                                    <div key={idx} style={{ color: '#93c5fd', fontSize: '0.68rem', paddingLeft: '6px' }}>
+                                      {comp.quantity > 1 ? `#${idx + 1} (${p.portion}) ` : ''}
+                                      {[modNames, p.notes].filter(Boolean).join(' · ')}
+                                    </div>
+                                  );
+                                })}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -646,33 +1127,49 @@ export function CartDrawer({
                     )}
 
                     {/* Modifiers & Notes Badges */}
-                    {(line.spiceLevel || line.notes || line.selectedModifiers.length > 0) && (
-                      <div
-                        style={{
-                          background: 'rgba(0,0,0,0.25)',
-                          padding: '6px 8px',
-                          borderRadius: '6px',
-                          fontSize: '0.74rem',
-                          color: '#cbd5e1',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '2px',
-                        }}
-                      >
-                        {line.spiceLevel && line.spiceLevel !== 'NONE' && <span>🌶️ Spice: {line.spiceLevel}</span>}
-                        {line.notes && <span>📝 Note: {line.notes}</span>}
-                        {line.selectedModifiers.map((m) => (
-                          <span key={m.id} style={{ color: m.pricePaise > 0 ? '#fbbf24' : '#94a3b8' }}>
-                            + {m.name} {m.pricePaise > 0 ? `(+₹${(m.pricePaise / 100).toFixed(0)})` : '(Included)'}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    {(() => {
+                      const hasDbSpiceModifier = (line.item.modifierGroups || []).some(
+                        (g) =>
+                          g.preferenceKey === 'SPICE_LEVEL' &&
+                          line.selectedModifiers.some((m) =>
+                            (g.modifiers || []).some((gm) => gm.id === m.id),
+                          ),
+                      );
+                      const showLegacySpice =
+                        !hasDbSpiceModifier && line.spiceLevel && line.spiceLevel !== 'NONE';
+                      const cleanLineNotes = extractCleanCartLineNotes(line);
+                      if (!showLegacySpice && !cleanLineNotes && line.selectedModifiers.length === 0) {
+                        return null;
+                      }
+                      return (
+                        <div
+                          style={{
+                            background: 'rgba(0,0,0,0.25)',
+                            padding: '6px 8px',
+                            borderRadius: '6px',
+                            fontSize: '0.74rem',
+                            color: '#cbd5e1',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '2px',
+                          }}
+                        >
+                          {showLegacySpice && <span>🌶️ Spice: {line.spiceLevel}</span>}
+                          {cleanLineNotes && <span>📝 Note: {cleanLineNotes}</span>}
+                          {line.selectedModifiers.map((m) => (
+                            <span key={m.id} style={{ color: m.pricePaise > 0 ? '#fbbf24' : '#94a3b8' }}>
+                              + {m.name} {m.pricePaise > 0 ? `(+₹${(m.pricePaise / 100).toFixed(0)})` : '(Included)'}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
 
               {/* Apply Coupon Section */}
+              {isCustomerFeatureEnabled(outletConfig, 'COUPONS_LOYALTY') && (
               <div style={{ marginTop: '10px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                   <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#94a3b8' }}>
@@ -800,6 +1297,7 @@ export function CartDrawer({
                   </div>
                 )}
               </div>
+              )}
 
               {/* Reusable Extracted Bill Breakdown */}
               <DineInBillBreakdown />
@@ -818,11 +1316,18 @@ export function CartDrawer({
               {tableRequired && (
                 <div
                   style={{
-                    background: 'rgba(245, 158, 11, 0.09)',
-                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    background:
+                      tableRequiredPrompt && !cartCheckoutTableValidation.matched
+                        ? 'rgba(239, 68, 68, 0.14)'
+                        : 'rgba(245, 158, 11, 0.09)',
+                    border:
+                      tableRequiredPrompt && !cartCheckoutTableValidation.matched
+                        ? '1px solid rgba(239, 68, 68, 0.75)'
+                        : '1px solid rgba(245, 158, 11, 0.35)',
                     borderRadius: '10px',
                     padding: '10px 12px',
                     marginBottom: '12px',
+                    transition: 'border-color 0.2s ease, background 0.2s ease',
                   }}
                 >
                   <div style={{ fontSize: '0.78rem', fontWeight: 800, color: '#fbbf24', marginBottom: '6px' }}>
@@ -830,20 +1335,32 @@ export function CartDrawer({
                   </div>
                   <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                     <input
+                      ref={checkoutTableInputRef}
                       type="text"
                       inputMode="numeric"
                       pattern="[0-9]*"
                       placeholder="Digits only (e.g. 4)"
                       value={cartCheckoutTableDigits}
-                      onChange={(e) => setCartCheckoutTableDigits(sanitizeTableDigits(e.target.value))}
+                      onChange={(e) => {
+                        setCartCheckoutTableDigits(sanitizeTableDigits(e.target.value));
+                        if (tableRequiredPrompt) setTableRequiredPrompt(false);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && cartCheckoutTableValidation.matched) {
+                          e.preventDefault();
+                          void handleSaveInlineTable();
+                        }
+                      }}
                       style={{
                         flex: 1,
                         padding: '8px 10px',
                         borderRadius: '8px',
                         background: 'rgba(0, 0, 0, 0.35)',
-                        border: cartCheckoutTableValidation.error
-                          ? '1px solid #ef4444'
-                          : '1px solid rgba(255,255,255,0.18)',
+                        border:
+                          cartCheckoutTableValidation.error ||
+                          (tableRequiredPrompt && !cartCheckoutTableValidation.matched)
+                            ? '1px solid #ef4444'
+                            : '1px solid rgba(255,255,255,0.18)',
                         color: '#fff',
                         fontSize: '0.86rem',
                         fontWeight: 700,
@@ -851,48 +1368,42 @@ export function CartDrawer({
                     />
                     <button
                       type="button"
-                      disabled={!cartCheckoutTableValidation.matched}
-                      onClick={async () => {
-                        const targetOutlet = activeOutletId || resolveTenantIds().outletId || undefined;
-                        if (cartCheckoutTableValidation.matched) {
-                          const res = await openManualTableSession(
-                            targetOutlet,
-                            cartCheckoutTableValidation.matched.table_number,
-                            tablePax,
-                          );
-                          if (res.ok) {
-                            setSelectedTable(
-                              res.session.tableNumber || cartCheckoutTableValidation.matched.table_number,
-                              tablePax,
-                              res.session.tableId,
-                              res.session.sessionId,
-                            );
-                            setCartCheckoutTableDigits('');
-                            showToast(`Saved Table ${res.session.tableNumber || cartCheckoutTableValidation.matched.table_number}!`);
-                          } else {
-                            showToast(res.error || 'Failed to open table session');
-                          }
-                        }
-                      }}
+                      disabled={
+                        !cartCheckoutTableValidation.matched ||
+                        savingInlineTable
+                      }
+                      onClick={() => void handleSaveInlineTable()}
                       style={{
                         padding: '8px 12px',
                         borderRadius: '8px',
                         border: 'none',
-                        background: cartCheckoutTableValidation.matched
-                          ? 'linear-gradient(135deg, #10b981, #059669)'
-                          : 'rgba(255,255,255,0.08)',
-                        color: cartCheckoutTableValidation.matched ? '#fff' : '#64748b',
+                        background:
+                          cartCheckoutTableValidation.matched &&
+                          !savingInlineTable
+                            ? 'linear-gradient(135deg, #10b981, #059669)'
+                            : 'rgba(255,255,255,0.08)',
+                        color:
+                          cartCheckoutTableValidation.matched &&
+                          !savingInlineTable
+                            ? '#fff'
+                            : '#64748b',
                         fontWeight: 800,
                         fontSize: '0.76rem',
-                        cursor: cartCheckoutTableValidation.matched ? 'pointer' : 'not-allowed',
+                        cursor:
+                          cartCheckoutTableValidation.matched &&
+                          !savingInlineTable
+                            ? 'pointer'
+                            : 'not-allowed',
                       }}
                     >
-                      Save Table
+                      {savingInlineTable ? 'Saving...' : 'Save Table'}
                     </button>
                   </div>
-                  {cartCheckoutTableValidation.error && (
+                  {(cartCheckoutTableValidation.error ||
+                    (tableRequiredPrompt && !cartCheckoutTableValidation.matched)) && (
                     <div style={{ fontSize: '0.73rem', color: '#f87171', fontWeight: 600, marginTop: '5px' }}>
-                      {cartCheckoutTableValidation.error}
+                      {cartCheckoutTableValidation.error ||
+                        'Please enter your table number above (e.g. 4) to pay & send to kitchen.'}
                     </div>
                   )}
                   {cartCheckoutTableValidation.matched && (
@@ -903,20 +1414,127 @@ export function CartDrawer({
                 </div>
               )}
 
-              <button
-                className="accordion-add-action-btn"
-                onClick={onPlaceOrder}
-                disabled={
-                  isPlacingOrder ||
-                  (tableRequired && !cartCheckoutTableValidation.matched)
-                }
-                style={{ width: '100%', margin: 0, padding: '12px 16px', fontSize: '0.92rem' }}
-              >
-                {isPlacingOrder ? 'Initiating Payment...' : `💳 Pay ₹${(cartGrandTotalPaise / 100).toFixed(0)} & Send to Kitchen`}
-              </button>
-              <div style={{ textAlign: 'center', fontSize: '0.72rem', color: '#94a3b8', marginTop: '6px' }}>
-                🔒 Dishes stay in your cart until payment is confirmed.
-              </div>
+              {!isGuestSignedIn && !isTakeaway && (
+                <div style={{ marginBottom: '10px' }}>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    aria-label="Your first name (optional — helps waiter find you)"
+                    placeholder="Your first name (optional — helps waiter find you)"
+                    value={guestNameInput}
+                    onChange={(e) => {
+                      const next = sanitizeGuestNameInput(e.target.value);
+                      setGuestNameInput(next);
+                      const sid = activeSessionId || loadGuestSession()?.sessionId || null;
+                      saveGuestDisplayName(sid, next);
+                    }}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      background: 'rgba(255, 255, 255, 0.05)',
+                      border: '1px solid rgba(56, 189, 248, 0.28)',
+                      color: '#f8fafc',
+                      fontSize: '0.82rem',
+                      outline: 'none',
+                    }}
+                  />
+                </div>
+              )}
+
+              {(() => {
+                // Prepaid online checkout only until future table-hardware verification.
+                const authoritativePayTotalPaise =
+                  liveServerQuote &&
+                  (!activeSessionId || liveServerQuote.sessionId === activeSessionId) &&
+                  discountPaise === 0
+                    ? liveServerQuote.totalPaise
+                    : cartGrandTotalPaise;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="accordion-add-action-btn"
+                      onClick={() => {
+                        const action = resolveCartPayAction({
+                          isPlacingOrder,
+                          tableRequired,
+                          matchedTableNumber: cartCheckoutTableValidation.matched?.table_number,
+                          validationError: cartCheckoutTableValidation.error,
+                        });
+                        if (action.kind === 'BUSY') return;
+                        if (action.kind === 'REQUIRE_TABLE') {
+                          setTableRequiredPrompt(true);
+                          showToast(action.message);
+                          checkoutTableInputRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'center',
+                          });
+                          checkoutTableInputRef.current?.focus();
+                          return;
+                        }
+                        setTableRequiredPrompt(false);
+                        void onPlaceOrder?.(action.checkoutTableNumber);
+                      }}
+                      disabled={isPlacingOrder}
+                      style={{
+                        width: '100%',
+                        margin: 0,
+                        padding: '12px 16px',
+                        fontSize: '0.92rem',
+                        ...(tableRequired && !cartCheckoutTableValidation.matched
+                          ? { opacity: 0.72 }
+                          : {}),
+                      }}
+                    >
+                      {isPlacingOrder
+                        ? 'Initiating Payment...'
+                        : tableRequired && !cartCheckoutTableValidation.matched
+                          ? `🪑 Enter Table Above to Pay ₹${(authoritativePayTotalPaise / 100).toFixed(authoritativePayTotalPaise % 100 === 0 ? 0 : 2)}`
+                          : `💳 Pay ₹${(authoritativePayTotalPaise / 100).toFixed(authoritativePayTotalPaise % 100 === 0 ? 0 : 2)} & Send to Kitchen`}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="pay-at-end-disabled-btn"
+                      disabled
+                      aria-disabled="true"
+                      style={{
+                        width: '100%',
+                        marginTop: '8px',
+                        padding: '9px 12px',
+                        borderRadius: '10px',
+                        border: '1px dashed rgba(148, 163, 184, 0.25)',
+                        background: 'rgba(15, 23, 42, 0.45)',
+                        color: '#64748b',
+                        fontSize: '0.78rem',
+                        fontWeight: 700,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        cursor: 'not-allowed',
+                      }}
+                    >
+                      <span>💵 Pay at the End / Cash at Counter</span>
+                      <span
+                        style={{
+                          fontSize: '0.66rem',
+                          fontWeight: 800,
+                          padding: '2px 7px',
+                          borderRadius: '999px',
+                          background: 'rgba(245, 158, 11, 0.14)',
+                          color: '#fbbf24',
+                          border: '1px solid rgba(245, 158, 11, 0.3)',
+                        }}
+                      >
+                        Coming Soon
+                      </span>
+                    </button>
+                    <div style={{ textAlign: 'center', fontSize: '0.72rem', color: '#94a3b8', marginTop: '6px' }}>
+                      🔒 Prepaid online checkout only — dishes stay in your cart until payment is confirmed.
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           );
         })()}

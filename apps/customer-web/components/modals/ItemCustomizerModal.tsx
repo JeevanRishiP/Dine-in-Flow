@@ -23,7 +23,12 @@ import {
   applyProfileToContext,
   resolveAutoSelectedModifiers,
   initializeComboSelections,
-  computeComboBoxUnitPricePaise,
+  computeComboBoxTotalPricePaise,
+  scaleComboSelectionsForQuantity,
+  findMatchingCartLineForItem,
+  hydrateComboSelectionsFromCartLine,
+  bucketSplitPlateConfigs,
+  deriveCartLineSpiceLevel,
 } from './customizer-utils';
 import { ComboCustomizerBox } from './ComboCustomizerBox';
 
@@ -48,6 +53,7 @@ export interface PlateConfig {
   spice: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
   notes: string;
   modifiers: ModifierOption[];
+  serveTiming?: 'IMMEDIATE' | 'SERVE_LATER';
 }
 
 export interface ItemCustomizerModalProps {
@@ -60,6 +66,8 @@ export interface ItemCustomizerModalProps {
   onToggleWishlist?: (e: React.MouseEvent) => void;
   dinerProfiles?: DinerProfile[];
   onOpenPlateNaming?: (plateIndex: number, currentName: string) => void;
+  editingCartLineId?: string | null;
+  initialFocusedComponentId?: string | null;
 }
 
 // ============================================================================
@@ -76,6 +84,8 @@ export function ItemCustomizerModal({
   onToggleWishlist,
   dinerProfiles,
   onOpenPlateNaming,
+  editingCartLineId,
+  initialFocusedComponentId,
 }: ItemCustomizerModalProps) {
   const storeCustomizingItem = useOrderStore((s) => s.customizingItem);
   const setStoreCustomizingItem = useOrderStore((s) => s.setCustomizingItem);
@@ -91,6 +101,7 @@ export function ItemCustomizerModal({
   };
 
   const addCartLine = useOrderStore((s) => s.addCartLine);
+  const updateCartLine = useOrderStore((s) => s.updateCartLine);
   const storeWishlist = useOrderStore((s) => s.wishlist);
   const toggleStoreWishlist = useOrderStore((s) => s.toggleWishlist);
 
@@ -105,10 +116,12 @@ export function ItemCustomizerModal({
   const canUseSavedProfile = isLoggedInCustomer && Boolean(activeProfileId && activeProfileName);
 
   // ── Internal Component State ──
+  const [editingTargetLineId, setEditingTargetLineId] = useState<string | null>(null);
   const [quantity, setQuantity] = useState(1);
   const [portion, setPortion] = useState<'FULL' | 'HALF'>('FULL');
   const [spice, setSpice] = useState<'MILD' | 'MEDIUM' | 'HOT' | 'NONE'>('MEDIUM');
   const [notes, setNotes] = useState('');
+  const [serveTiming, setServeTiming] = useState<'IMMEDIATE' | 'SERVE_LATER'>('IMMEDIATE');
   const [selectedModifiers, setSelectedModifiers] = useState<ModifierOption[]>([]);
   const [autoFillBadge, setAutoFillBadge] = useState<string | null>(null);
   const [savePrefsToProfile, setSavePrefsToProfile] = useState(false);
@@ -125,25 +138,70 @@ export function ItemCustomizerModal({
   const [showInternalRenameModal, setShowInternalRenameModal] = useState(false);
   const [renameInput, setRenameInput] = useState('');
 
-  // Reset base UI counters ONLY when the opened item changes
+  // Hydrate from existing matching cart line (when present) OR apply 2-Tier Saved Taste Profile Auto-Fill
   useEffect(() => {
     if (!item) return;
-    setQuantity(1);
-    setPortion('FULL');
-    setSpice(item.spiceLevel || 'MEDIUM');
     setIsPerPlateSplit(false);
     setActivePlateIndex(1);
     setShowInternalRenameModal(false);
-  }, [item]);
 
-  // Keep save checkbox strictly gated on logged-in active profile
-  useEffect(() => {
+    const existingCartLine = findMatchingCartLineForItem(
+      useOrderStore.getState().cartLines,
+      item.id,
+      editingCartLineId,
+    );
+
+    if (existingCartLine) {
+      const existingQty = Math.max(1, existingCartLine.quantity);
+      const existingPortion = existingCartLine.portion || 'FULL';
+      const existingSpice = existingCartLine.spiceLevel || item.spiceLevel || 'MEDIUM';
+      const existingMods = existingCartLine.selectedModifiers || [];
+      const existingChefNotes =
+        existingCartLine.chefNotes ??
+        (existingCartLine.comboSelections
+          ? ''
+          : (existingCartLine.notes || '').replace(/\s*\[HALF\]/g, '').trim());
+
+      setEditingTargetLineId(existingCartLine.cartLineId);
+      setQuantity(existingQty);
+      setPortion(existingPortion);
+      setSpice(existingSpice);
+      setSelectedModifiers(existingMods);
+      setNotes(existingChefNotes);
+      setServeTiming(existingCartLine.serveTiming ?? item.defaultServeTiming ?? 'IMMEDIATE');
+      setSavePrefsToProfile(Boolean(existingCartLine.savePreferencesToProfile));
+      setPlateConfigs([
+        {
+          plateIndex: 1,
+          customName:
+            existingCartLine.plateLabel ||
+            (canUseSavedProfile && activeProfileName ? `${activeProfileName}'s Plate` : 'Plate 1'),
+          portion: existingPortion,
+          spice: existingSpice,
+          notes: existingChefNotes,
+          modifiers: [...existingMods],
+          serveTiming: existingCartLine.serveTiming ?? item.defaultServeTiming ?? 'IMMEDIATE',
+        },
+      ]);
+
+      if (item.isCombo || (item.comboComponents && item.comboComponents.length > 0)) {
+        const hydrated = hydrateComboSelectionsFromCartLine(item, existingCartLine);
+        setComboSelections(hydrated);
+      } else {
+        setComboSelections([]);
+      }
+      setAutoFillBadge(`✎ Synced with your cart (${existingQty}× in cart)`);
+      return;
+    }
+
+    setEditingTargetLineId(null);
+    setQuantity(1);
+    setPortion('FULL');
+    const initSpice = item.spiceLevel || 'MEDIUM';
+    setSpice(initSpice);
+    setServeTiming(item.defaultServeTiming ?? 'IMMEDIATE');
     setSavePrefsToProfile(canUseSavedProfile);
-  }, [canUseSavedProfile, activeProfileId]);
 
-  // Apply 2-Tier Saved Taste Profile Auto-Fill (Tier 1 History -> Tier 2 PreferenceKey -> Fallback DB defaults)
-  useEffect(() => {
-    if (!item) return;
     const groups = resolveItemModifierGroups(item);
     const auto = resolveAutoSelectedModifiers({
       menuItemId: item.id,
@@ -152,7 +210,6 @@ export function ItemCustomizerModal({
       activeProfileDefaults: canUseSavedProfile ? activeProfileDefaults : null,
     });
 
-    const initSpice = item.spiceLevel || 'MEDIUM';
     setSelectedModifiers(auto.modifiers);
     setNotes(auto.lastOrderNotes || '');
     setAutoFillBadge(auto.badgeText);
@@ -165,6 +222,7 @@ export function ItemCustomizerModal({
         spice: initSpice,
         notes: auto.lastOrderNotes || '',
         modifiers: [...auto.modifiers],
+        serveTiming: item.defaultServeTiming ?? 'IMMEDIATE',
       },
     ]);
 
@@ -185,7 +243,7 @@ export function ItemCustomizerModal({
     } else {
       setComboSelections([]);
     }
-  }, [item, canUseSavedProfile, activeProfileId, activeProfileName, activeProfileDefaults]);
+  }, [item, editingCartLineId, canUseSavedProfile, activeProfileId, activeProfileName, activeProfileDefaults]);
 
   if (!isOpen || !item) {
     return null;
@@ -197,20 +255,33 @@ export function ItemCustomizerModal({
   const hasPortions = !isComboItem && isPortionApplicable(item);
   const groups = resolveItemModifierGroups(item);
   const isMultiPlate = !isComboItem && isPerPlateSplit && quantity > 1;
+  const canConfigureServeTiming =
+    !isComboItem && (item.category === 'Desserts' || item.category === 'Beverages');
+
+  const unavailableSelectedComboComponents = isComboItem
+    ? (item.comboComponents || []).filter((comp) => {
+        if (comp.menuItem.isAvailable !== false) return false;
+        const sel = comboSelections.find((s) => s.componentItemId === comp.componentItemId);
+        const qty = sel?.quantity ?? comp.defaultQuantity;
+        return qty > 0;
+      })
+    : [];
+  const hasBlockedUnavailableComboComponent = unavailableSelectedComboComponents.length > 0;
 
   const comboTopLevelModsPaise = selectedModifiers.reduce((acc, m) => acc + m.pricePaise, 0);
   const comboBreakdown = isComboItem
-    ? computeComboBoxUnitPricePaise({
+    ? computeComboBoxTotalPricePaise({
         baseComboPricePaise: item.pricePaise,
         comboDiscountBps: item.comboDiscountBps ?? 1000,
         components: item.comboComponents || [],
         selections: comboSelections,
+        comboQuantity: quantity,
         comboModifiersPaise: comboTopLevelModsPaise,
       })
     : null;
 
   const currentTotalPricePaise = isComboItem && comboBreakdown
-    ? comboBreakdown.unitPricePaise * quantity
+    ? comboBreakdown.totalPricePaise
     : isMultiPlate
     ? plateConfigs.reduce((sum, cfg) => {
         const bPrice = cfg.portion === 'HALF' ? halfPaise : fullPaise;
@@ -243,6 +314,16 @@ export function ItemCustomizerModal({
   // ── Handlers ──
   const handleQuantityChange = (newQty: number) => {
     const q = Math.max(1, newQty);
+    if (isComboItem && item.comboComponents && item.comboComponents.length > 0) {
+      setComboSelections((prev) =>
+        scaleComboSelectionsForQuantity({
+          components: item.comboComponents || [],
+          prevSelections: prev,
+          prevComboQuantity: quantity,
+          nextComboQuantity: q,
+        }),
+      );
+    }
     setQuantity(q);
     if (isPerPlateSplit) {
       setPlateConfigs((prev) => {
@@ -255,6 +336,7 @@ export function ItemCustomizerModal({
             spice,
             notes: '',
             modifiers: [...selectedModifiers],
+            serveTiming,
           });
         }
         return updated.slice(0, q);
@@ -273,10 +355,30 @@ export function ItemCustomizerModal({
         customName: `Plate ${i + 1}`,
         portion,
         spice,
-        notes: notes ? `${notes} (Plate ${i + 1})` : '',
+        notes: notes ? `${notes}` : '',
         modifiers: [...selectedModifiers],
+        serveTiming,
       }));
       setPlateConfigs(initialConfigs);
+    }
+  };
+
+  const activeServeTiming: 'IMMEDIATE' | 'SERVE_LATER' =
+    isMultiPlate
+      ? (currentPlate?.serveTiming ?? item.defaultServeTiming ?? 'IMMEDIATE')
+      : serveTiming;
+
+  const onSelectServeTiming = (timing: 'IMMEDIATE' | 'SERVE_LATER') => {
+    if (isMultiPlate) {
+      setPlateConfigs((prev) =>
+        prev.map((p) =>
+          p.plateIndex === (currentPlate?.plateIndex ?? activePlateIndex)
+            ? { ...p, serveTiming: timing }
+            : p,
+        ),
+      );
+    } else {
+      setServeTiming(timing);
     }
   };
 
@@ -360,7 +462,7 @@ export function ItemCustomizerModal({
     }
   };
 
-  const handleAddToCart = (e: React.MouseEvent) => {
+  const saveToCart = (e: React.MouseEvent, forceAddNew = false) => {
     if (onFlyToCart) {
       onFlyToCart(e, item.imageUrl);
     }
@@ -370,92 +472,148 @@ export function ItemCustomizerModal({
     const attachedProfileName = canUseSavedProfile ? activeProfileName : undefined;
     const shouldSaveToProfile = canUseSavedProfile ? savePrefsToProfile : false;
 
+    const existingCartLine =
+      !forceAddNew && editingTargetLineId
+        ? useOrderStore.getState().cartLines.find((c) => c.cartLineId === editingTargetLineId)
+        : undefined;
+
     if (isComboItem && comboBreakdown) {
-      const comboNotesParts = comboSelections
-        .map((c) => {
-          if (c.quantity === 0) return `No ${c.componentName}`;
-          const plateStr = c.plates
-            .map((p, idx) => {
-              const modNames = (p.modifiers || []).map((m) => m.name).join(', ');
-              const tag = c.quantity > 1 ? `#${idx + 1} ` : '';
-              const portionLabel = p.portion === 'HALF' ? 'Half' : c.allowSizeChange ? 'Full' : '';
-              return [tag + portionLabel, modNames, p.notes].filter(Boolean).join(' · ');
-            })
-            .filter(Boolean)
-            .join(' | ');
-          return `${c.quantity}× ${c.componentName}${plateStr ? ` (${plateStr})` : ''}`;
-        })
-        .join(' || ');
+      if (hasBlockedUnavailableComboComponent) {
+        const names = unavailableSelectedComboComponents.map((c) => c.menuItem.name).join(', ');
+        showToast?.(`Cannot add combo while out-of-stock item(s) are included: ${names}`);
+        return;
+      }
+      const cleanedChefNote = notes.trim() || undefined;
 
       const newComboLine: CartLineItem = {
-        cartLineId: `combo-${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        cartLineId:
+          existingCartLine?.cartLineId ||
+          `combo-${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         item,
         portion: 'FULL',
-        plateLabel: attachedProfileName ? `${attachedProfileName}'s Combo` : undefined,
+        plateLabel: attachedProfileName ? `${attachedProfileName}'s Combo` : existingCartLine?.plateLabel,
         quantity,
         spiceLevel: 'NONE',
-        notes: [comboNotesParts, notes.trim()].filter(Boolean).join(' · ') || undefined,
+        notes: cleanedChefNote,
+        chefNotes: cleanedChefNote,
         selectedModifiers,
         comboSelections,
         computedUnitPricePaise: comboBreakdown.unitPricePaise,
+        computedTotalPricePaise: comboBreakdown.totalPricePaise,
+        ...(existingCartLine?.targetTableId ? { targetTableId: existingCartLine.targetTableId } : {}),
+        ...(existingCartLine?.targetTableNumber ? { targetTableNumber: existingCartLine.targetTableNumber } : {}),
         dinerProfileId: attachedProfileId,
         dinerProfileName: attachedProfileName,
         savePreferencesToProfile: shouldSaveToProfile,
       };
-      addCartLine(newComboLine);
-      handleClose();
-      showToast?.(`Added ${item.name} to cart!`);
+      if (existingCartLine) {
+        updateCartLine(existingCartLine.cartLineId, newComboLine);
+        handleClose();
+        showToast?.(`Updated ${item.name} in cart!`);
+      } else {
+        addCartLine(newComboLine);
+        handleClose();
+        showToast?.(`Added ${item.name} to cart!`);
+      }
       return;
     }
 
     if (isMultiPlate) {
-      plateConfigs.forEach((cfg) => {
+      const bucketed = bucketSplitPlateConfigs(
+        plateConfigs.map((cfg) => ({
+          ...cfg,
+          serveTiming: cfg.serveTiming ?? item.defaultServeTiming ?? serveTiming,
+          dinerProfileId: attachedProfileId ?? null,
+        })),
+      );
+      bucketed.forEach(({ representative: cfg, count }, idx) => {
         const isHalf = cfg.portion === 'HALF';
         const basePaise = isHalf ? halfPaise : fullPaise;
-        const portionTag = isHalf ? ' [HALF]' : '';
-        const plateName = cfg.customName && cfg.customName.trim() ? cfg.customName.trim() : `Plate ${cfg.plateIndex}`;
+        const customRaw = cfg.customName ? cfg.customName.trim() : '';
+        const isDefaultPlateName = !customRaw || /^Plate\s+\d+$/i.test(customRaw);
+        const plateName =
+          count > 1
+            ? isDefaultPlateName
+              ? ''
+              : customRaw
+            : isDefaultPlateName
+              ? `Plate ${cfg.plateIndex}`
+              : customRaw;
+        const resolvedTiming = canConfigureServeTiming
+          ? (cfg.serveTiming ?? item.defaultServeTiming ?? 'IMMEDIATE')
+          : undefined;
+        const cleanCfgNote = (cfg.notes || '').trim() || undefined;
+        const derivedPlateSpice = deriveCartLineSpiceLevel(groups, cfg.modifiers || []);
         const line: CartLineItem = {
-          cartLineId: `${item.id}-plate-${cfg.plateIndex}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          cartLineId:
+            idx === 0 && existingCartLine
+              ? existingCartLine.cartLineId
+              : `${item.id}-plate-${cfg.plateIndex}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           item: { ...item, pricePaise: basePaise },
           portion: cfg.portion || 'FULL',
-          plateLabel: `${plateName}${isHalf ? ' (Half)' : ''}`,
-          quantity: 1,
-          spiceLevel: cfg.spice,
-          notes: `${cfg.notes || ''}${portionTag}`.trim() || undefined,
+          plateLabel: plateName ? `${plateName}${isHalf ? ' (Half)' : ''}` : isHalf ? 'Half Portion' : undefined,
+          quantity: count,
+          spiceLevel: derivedPlateSpice,
+          notes: cleanCfgNote,
+          chefNotes: cleanCfgNote,
           selectedModifiers: cfg.modifiers,
+          ...(resolvedTiming ? { serveTiming: resolvedTiming } : {}),
           dinerProfileId: attachedProfileId,
           dinerProfileName: attachedProfileName,
           savePreferencesToProfile: shouldSaveToProfile,
         };
-        addCartLine(line);
+        if (idx === 0 && existingCartLine) {
+          updateCartLine(existingCartLine.cartLineId, line);
+        } else {
+          addCartLine(line);
+        }
       });
+      handleClose();
+      showToast?.(existingCartLine ? `Updated ${item.name} in cart!` : `Added ${item.name} to cart!`);
+      return;
     } else {
       const isHalf = portion === 'HALF';
       const basePaise = isHalf ? halfPaise : fullPaise;
-      const portionTag = isHalf ? ' [HALF]' : '';
       const customName =
         plateConfigs[0]?.customName && plateConfigs[0].customName.trim()
           ? plateConfigs[0].customName.trim()
           : undefined;
+      const resolvedTiming = canConfigureServeTiming ? serveTiming : undefined;
+      const cleanSingleNote = notes.trim() || undefined;
+      const derivedSingleSpice = deriveCartLineSpiceLevel(groups, selectedModifiers);
       const newLine: CartLineItem = {
-        cartLineId: `${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        cartLineId:
+          existingCartLine?.cartLineId ||
+          `${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         item: { ...item, pricePaise: basePaise },
         portion,
         plateLabel: customName ? `${customName}${isHalf ? ' (Half)' : ''}` : undefined,
         quantity,
-        spiceLevel: spice,
-        notes: `${notes || ''}${portionTag}`.trim() || undefined,
+        spiceLevel: derivedSingleSpice,
+        notes: cleanSingleNote,
+        chefNotes: cleanSingleNote,
         selectedModifiers,
+        ...(resolvedTiming ? { serveTiming: resolvedTiming } : {}),
+        ...(existingCartLine?.targetTableId ? { targetTableId: existingCartLine.targetTableId } : {}),
+        ...(existingCartLine?.targetTableNumber ? { targetTableNumber: existingCartLine.targetTableNumber } : {}),
         dinerProfileId: attachedProfileId,
         dinerProfileName: attachedProfileName,
         savePreferencesToProfile: shouldSaveToProfile,
       };
-      addCartLine(newLine);
+      if (existingCartLine) {
+        updateCartLine(existingCartLine.cartLineId, newLine);
+        handleClose();
+        showToast?.(`Updated ${item.name} in cart!`);
+      } else {
+        addCartLine(newLine);
+        handleClose();
+        showToast?.(`Added ${item.name} to cart!`);
+      }
+      return;
     }
-
-    handleClose();
-    showToast?.(`Added ${item.name} to cart!`);
   };
+
+  const handleAddToCart = (e: React.MouseEvent) => saveToCart(e, false);
 
   const isItemWishlisted =
     propIsWishlisted !== undefined ? propIsWishlisted : storeWishlist.includes(item.id);
@@ -621,12 +779,53 @@ export function ItemCustomizerModal({
             </div>
           )}
 
+          {/* Combo Quantity Selector placed ABOVE the list of items of the combo */}
+          {isComboItem && (
+            <div className="combo-builder-dish-card" style={{ marginBottom: '14px' }}>
+              <div className="combo-dish-header" style={{ marginBottom: 0 }}>
+                <div className="combo-dish-name">
+                  <span>{item.dietaryTag === 'VEG' ? '🟢' : '🔴'}</span>
+                  <span>Combo Quantity:</span>
+                </div>
+                <div className="combo-stepper-control">
+                  <button
+                    type="button"
+                    className="combo-stepper-btn"
+                    onClick={() => handleQuantityChange(quantity - 1)}
+                    disabled={quantity <= 1}
+                    aria-label="Decrease Combo Quantity"
+                  >
+                    −
+                  </button>
+                  <span style={{ fontSize: '0.92rem', fontWeight: 800, color: '#fbbf24', minWidth: '18px', textAlign: 'center' }}>
+                    {quantity}
+                  </span>
+                  <button
+                    type="button"
+                    className="combo-stepper-btn"
+                    onClick={() => handleQuantityChange(quantity + 1)}
+                    aria-label="Increase Combo Quantity"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+              {quantity > 1 && (
+                <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '6px' }}>
+                  Adjusting combo quantity shifts each item by +1/-1 per combo while keeping your custom quantity differences.
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Composed Combo Box Customizer */}
           {isComboItem && item.comboComponents && item.comboComponents.length > 0 && (
             <ComboCustomizerBox
               components={item.comboComponents}
               selections={comboSelections}
               comboDiscountBps={item.comboDiscountBps ?? 1000}
+              comboQuantity={quantity}
+              initialFocusedComponentId={initialFocusedComponentId}
               onChangeSelections={setComboSelections}
               showToast={showToast}
             />
@@ -634,32 +833,34 @@ export function ItemCustomizerModal({
 
           {/* Main Dish Quantity, Portions & Top-Level Modifiers Card */}
           <div className="combo-builder-dish-card" style={{ marginBottom: '16px' }}>
-            <div className="combo-dish-header" style={{ marginBottom: '12px' }}>
-              <div className="combo-dish-name">
-                <span>{item.dietaryTag === 'VEG' ? '🟢' : '🔴'}</span>
-                <span>{isComboItem ? 'Combo Quantity:' : 'Order Quantity:'}</span>
+            {!isComboItem && (
+              <div className="combo-dish-header" style={{ marginBottom: '12px' }}>
+                <div className="combo-dish-name">
+                  <span>{item.dietaryTag === 'VEG' ? '🟢' : '🔴'}</span>
+                  <span>Order Quantity:</span>
+                </div>
+                <div className="combo-stepper-control">
+                  <button
+                    type="button"
+                    className="combo-stepper-btn"
+                    onClick={() => handleQuantityChange(quantity - 1)}
+                    disabled={quantity <= 1}
+                  >
+                    −
+                  </button>
+                  <span style={{ fontSize: '0.92rem', fontWeight: 800, color: '#fbbf24', minWidth: '18px', textAlign: 'center' }}>
+                    {quantity}
+                  </span>
+                  <button
+                    type="button"
+                    className="combo-stepper-btn"
+                    onClick={() => handleQuantityChange(quantity + 1)}
+                  >
+                    +
+                  </button>
+                </div>
               </div>
-              <div className="combo-stepper-control">
-                <button
-                  type="button"
-                  className="combo-stepper-btn"
-                  onClick={() => handleQuantityChange(quantity - 1)}
-                  disabled={quantity <= 1}
-                >
-                  −
-                </button>
-                <span style={{ fontSize: '0.92rem', fontWeight: 800, color: '#fbbf24', minWidth: '18px', textAlign: 'center' }}>
-                  {quantity}
-                </span>
-                <button
-                  type="button"
-                  className="combo-stepper-btn"
-                  onClick={() => handleQuantityChange(quantity + 1)}
-                >
-                  +
-                </button>
-              </div>
-            </div>
+            )}
 
             {/* Multi-plate split toggle: Only visible for non-combo items when Quantity > 1 */}
             {!isComboItem && quantity > 1 && (
@@ -833,7 +1034,7 @@ export function ItemCustomizerModal({
             )}
 
             {/* Kitchen Instructions Note Input (No hardcoded options) */}
-            <div style={{ marginBottom: canUseSavedProfile ? '12px' : '4px' }}>
+            <div style={{ marginBottom: canConfigureServeTiming || canUseSavedProfile ? '12px' : '4px' }}>
               <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#f8fafc', marginBottom: '6px' }}>
                 Chef Instructions{isMultiPlate ? ` for ${activePlateDisplayName}` : ''}:
               </div>
@@ -846,6 +1047,37 @@ export function ItemCustomizerModal({
                 maxLength={120}
               />
             </div>
+
+            {/* Optional Serve Now vs Serve Later override for Desserts & Beverages */}
+            {canConfigureServeTiming && (
+              <div style={{ marginBottom: canUseSavedProfile ? '12px' : '4px' }}>
+                <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#f8fafc', marginBottom: '6px' }}>
+                  When would you like this served?
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <button
+                    type="button"
+                    onClick={() => onSelectServeTiming('IMMEDIATE')}
+                    className={`combo-portion-toggle-btn ${activeServeTiming === 'IMMEDIATE' ? 'active' : ''}`}
+                  >
+                    <div className="portion-title">
+                      {activeServeTiming === 'IMMEDIATE' ? '✓ ' : '○ '}Serve Now
+                    </div>
+                    <div className="portion-subtitle">With starters / right away</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectServeTiming('SERVE_LATER')}
+                    className={`combo-portion-toggle-btn ${activeServeTiming === 'SERVE_LATER' ? 'active' : ''}`}
+                  >
+                    <div className="portion-title">
+                      {activeServeTiming === 'SERVE_LATER' ? '✓ ' : '○ '}Serve Later
+                    </div>
+                    <div className="portion-subtitle">After main meal finishes</div>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Opt-in Save Preferences Checkbox (strictly logged-in + selected profile) */}
             {canUseSavedProfile && (
@@ -885,6 +1117,31 @@ export function ItemCustomizerModal({
             padding: '14px 20px',
           }}
         >
+          {hasBlockedUnavailableComboComponent && (
+            <div
+              role="alert"
+              style={{
+                background: 'rgba(239, 68, 68, 0.14)',
+                border: '1px solid rgba(239, 68, 68, 0.45)',
+                color: '#fca5a5',
+                borderRadius: '8px',
+                padding: '8px 10px',
+                fontSize: '0.74rem',
+                fontWeight: 700,
+                marginBottom: '10px',
+              }}
+            >
+              ⚠️{' '}
+              {unavailableSelectedComboComponents.some((c) => !c.isRemovable)
+                ? `Mandatory item(s) out of stock (86): ${unavailableSelectedComboComponents
+                    .filter((c) => !c.isRemovable)
+                    .map((c) => c.menuItem.name)
+                    .join(', ')}. Combo temporarily unavailable.`
+                : `Out-of-stock item(s) still selected: ${unavailableSelectedComboComponents
+                    .map((c) => c.menuItem.name)
+                    .join(', ')}. Remove them above to continue.`}
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '16px' }}>
             <div>
               <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Total Price:</div>
@@ -895,29 +1152,63 @@ export function ItemCustomizerModal({
             <button
               type="button"
               className="hero-action-btn"
+              disabled={hasBlockedUnavailableComboComponent}
               style={{
                 flex: 1,
                 maxWidth: '260px',
                 padding: '12px 18px',
                 fontSize: '0.95rem',
                 fontWeight: 800,
-                background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-                color: '#000',
-                boxShadow: '0 4px 18px rgba(245, 158, 11, 0.35)',
+                background: hasBlockedUnavailableComboComponent
+                  ? 'rgba(148, 163, 184, 0.25)'
+                  : 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
+                color: hasBlockedUnavailableComboComponent ? '#94a3b8' : '#000',
+                boxShadow: hasBlockedUnavailableComboComponent
+                  ? 'none'
+                  : '0 4px 18px rgba(245, 158, 11, 0.35)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: '8px',
                 borderRadius: '10px',
                 border: 'none',
-                cursor: 'pointer',
+                cursor: hasBlockedUnavailableComboComponent ? 'not-allowed' : 'pointer',
               }}
               onClick={handleAddToCart}
             >
-              <span>Add to Order ·</span>
-              <span>₹{(currentTotalPricePaise / 100).toFixed(0)}</span>
+              <span>
+                {hasBlockedUnavailableComboComponent
+                  ? 'Unavailable (86)'
+                  : editingTargetLineId
+                    ? 'Update Cart ·'
+                    : isComboItem
+                      ? 'Add Combo to Cart ·'
+                      : 'Add to Order ·'}
+              </span>
+              {!hasBlockedUnavailableComboComponent && (
+                <span>₹{(currentTotalPricePaise / 100).toFixed(0)}</span>
+              )}
             </button>
           </div>
+          {editingTargetLineId && (
+            <button
+              type="button"
+              onClick={(e) => saveToCart(e, true)}
+              style={{
+                width: '100%',
+                marginTop: '8px',
+                background: 'transparent',
+                border: 'none',
+                color: '#94a3b8',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+                textAlign: 'center',
+              }}
+            >
+              ＋ Keep existing cart item &amp; add as a separate line instead
+            </button>
+          )}
         </div>
       </div>
 

@@ -108,7 +108,7 @@ function PhonePeReturnContent() {
             return;
           }
         } catch (err) {
-          console.error('Error verifying payment:', err);
+          console.warn('Error verifying payment:', err);
         }
 
         if (attempts < maxAttempts && isSubscribed) {
