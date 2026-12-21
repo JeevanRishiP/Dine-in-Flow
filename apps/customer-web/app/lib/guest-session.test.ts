@@ -5,12 +5,14 @@ import {
   extractUrlTableAndOutlet,
   fetchOutletTableDirectory,
   fetchCurrentGuestSessionRemote,
+  resumeCustomerSessionRemote,
   openManualTableSession,
   sanitizeTableDigits,
   matchHotelTable,
   resolveTenantIds,
   saveGuestSession,
   loadGuestSession,
+  clearGuestSession,
   saveCustomerAuth,
   loadCustomerAuth,
   customerApiFetch,
@@ -207,5 +209,168 @@ describe('customer-web guest-session QR, live table matching & auth helpers', ()
     assert.equal(restored?.active, true);
     assert.equal(restored?.session?.tableNumber, 'T05');
     assert.equal(restored?.session?.tempCustomerId, 'tc-123');
+  });
+
+  it('persists outlet-scoped localStorage sessions across tab close, resumes via /customer/session/resume, and clears on ALL_TABLES_CLEANED', async () => {
+    const VALID_OUTLET = '71ad00a6-d79b-4035-b563-bf9543fcfa86';
+    const VALID_ORG = '7762b6af-d052-4e74-b917-39e3c56e7914';
+    saveGuestSession({
+      sessionId: 'sess-t04',
+      orgId: VALID_ORG,
+      outletId: VALID_OUTLET,
+      tableId: 'tbl-4',
+      tableNumber: 'T04',
+      guestSessionToken: 'tok-local',
+      tableSharingMode: 'SHARED_COMMUNAL',
+    });
+
+    // Security (S5B): localStorage must NEVER persist guestSessionToken
+    const winLocal = (globalThis.window as unknown as { localStorage: ReturnType<typeof createMemoryStorage> })
+      .localStorage;
+    const rawMeta = winLocal.getItem(`dineflow_guest_session_v2:${VALID_OUTLET}`) || '';
+    assert.equal(rawMeta.includes('tok-local'), false);
+    assert.equal(JSON.parse(rawMeta).guestSessionToken, undefined);
+
+    // Simulate closing and reopening browser tab (sessionStorage cleared, localStorage kept)
+    (globalThis.window as unknown as { sessionStorage: ReturnType<typeof createMemoryStorage> }).sessionStorage =
+      createMemoryStorage();
+    const loadedFromLocal = loadGuestSession(VALID_OUTLET);
+    assert.equal(loadedFromLocal?.sessionId, 'sess-t04');
+    assert.equal(loadedFromLocal?.tableNumber, 'T04');
+    assert.equal(loadedFromLocal?.guestSessionToken, '');
+
+    let resumePhase: 'ACTIVE' | 'CLEANED' = 'ACTIVE';
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/customer/session/resume') {
+        assert.equal(init?.credentials, 'include');
+        if (resumePhase === 'ACTIVE') {
+          return new Response(
+            JSON.stringify({
+              active: true,
+              dissolved: false,
+              reason: 'ACTIVE_SESSION',
+              orgId: VALID_ORG,
+              outletId: VALID_OUTLET,
+              dinerLabel: 'Guest 2',
+              guestNumber: 2,
+              tableSharingMode: 'SHARED_COMMUNAL',
+              guestSessionToken: 'tok-resumed',
+              primaryTable: {
+                tableId: 'tbl-4',
+                tableNumber: 'T04',
+                sessionId: 'sess-t04',
+                floorState: 'OCCUPIED',
+              },
+              activeTables: [
+                { tableId: 'tbl-4', tableNumber: 'T04', sessionId: 'sess-t04', floorState: 'OCCUPIED' },
+                { tableId: 'tbl-5', tableNumber: 'T05', sessionId: 'sess-t05', floorState: 'OCCUPIED' },
+              ],
+              orders: [{ id: 'ord-1', status: 'PREPARING' }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            active: false,
+            dissolved: true,
+            reason: 'ALL_TABLES_CLEANED',
+            outletId: VALID_OUTLET,
+            activeTables: [],
+            orders: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const resumed = await resumeCustomerSessionRemote(VALID_ORG);
+    assert.equal(resumed?.active, true);
+    assert.equal(resumed?.dinerLabel, 'Guest 2');
+    assert.equal(resumed?.tableSharingMode, 'SHARED_COMMUNAL');
+    assert.equal(resumed?.activeTables.length, 2);
+    assert.equal(loadGuestSession(VALID_OUTLET)?.activeTables?.length, 2);
+
+    resumePhase = 'CLEANED';
+    const ended = await resumeCustomerSessionRemote(VALID_ORG);
+    assert.equal(ended?.active, false);
+    assert.equal(ended?.reason, 'ALL_TABLES_CLEANED');
+    assert.equal(loadGuestSession(VALID_OUTLET), null);
+    clearGuestSession(VALID_OUTLET);
+  });
+
+  it('switching tables T04 -> T07 -> T09 replaces activeTables instead of concatenating', async () => {
+    const VALID_OUTLET = '71ad00a6-d79b-4035-b563-bf9543fcfa86';
+    const VALID_ORG = '7762b6af-d052-4e74-b917-39e3c56e7914';
+    clearGuestSession(VALID_OUTLET);
+
+    const sequence = [
+      { id: 'sess-t04', table_id: 'tbl-4', table_number: 'T04' },
+      { id: 'sess-t07', table_id: 'tbl-7', table_number: 'T07' },
+      { id: 'sess-t09', table_id: 'tbl-9', table_number: 'T09' },
+    ];
+    let step = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/public/sessions/open-manual') {
+        const cur = sequence[step++]!;
+        return new Response(
+          JSON.stringify({
+            id: cur.id,
+            org_id: VALID_ORG,
+            outlet_id: VALID_OUTLET,
+            table_id: cur.table_id,
+            table_number: cur.table_number,
+            floorState: 'OCCUPIED',
+            guestSessionToken: `tok-${cur.table_number}`,
+            tempCustomerId: '11111111-1111-4111-8111-111111111111',
+            activeTables: [
+              {
+                tableId: cur.table_id,
+                tableNumber: cur.table_number,
+                sessionId: cur.id,
+                floorState: 'OCCUPIED',
+              },
+            ],
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const r4 = await openManualTableSession(VALID_OUTLET, 'T04', 2);
+    assert.equal(r4.ok, true);
+    if (!r4.ok) throw new Error('Expected r4 ok');
+    assert.deepEqual(
+      (r4.session.activeTables ?? []).map((t) => t.tableNumber),
+      ['T04'],
+    );
+
+    const r7 = await openManualTableSession(VALID_OUTLET, 'T07', 2);
+    assert.equal(r7.ok, true);
+    if (!r7.ok) throw new Error('Expected r7 ok');
+    assert.deepEqual(
+      (r7.session.activeTables ?? []).map((t) => t.tableNumber),
+      ['T07'],
+    );
+
+    const r9 = await openManualTableSession(VALID_OUTLET, 'T09', 2);
+    assert.equal(r9.ok, true);
+    if (!r9.ok) throw new Error('Expected r9 ok');
+    assert.deepEqual(
+      (r9.session.activeTables ?? []).map((t) => t.tableNumber),
+      ['T09'],
+    );
+    assert.equal(loadGuestSession(VALID_OUTLET)?.tableNumber, 'T09');
+    assert.deepEqual(
+      (loadGuestSession(VALID_OUTLET)?.activeTables ?? []).map((t) => t.tableNumber),
+      ['T09'],
+    );
+
+    clearGuestSession(VALID_OUTLET);
   });
 });

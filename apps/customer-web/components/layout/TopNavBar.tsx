@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useOrderStore } from '../../store/useOrderStore';
-import { formatProfileInitials } from './layout-utils';
+import { formatProfileInitials, shouldShowConciergeBell } from './layout-utils';
 
 export interface TopNavBarProps {
   view?: 'home' | 'menu';
@@ -12,15 +12,34 @@ export interface TopNavBarProps {
   onOpenBookingModal?: () => void;
   onOpenFilterSheet?: () => void;
   onOpenOrdersHistory?: () => void;
+  onOpenTableService?: () => void;
   onOpenProfile?: () => void;
   onOpenCart?: () => void;
   activeFilterCount?: number;
+  activeServiceCallCount?: number;
   customerToken?: string | null;
   customerDisplayName?: string | null;
   cartPulse?: boolean;
   cartIconRef?: React.RefObject<HTMLButtonElement | null>;
   showToast?: (message: string) => void;
 }
+
+const ConciergeBellSvg: React.FC<{ active?: boolean }> = ({ active = false }) => (
+  <svg
+    width="17"
+    height="17"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke={active ? '#fbbf24' : 'currentColor'}
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+  </svg>
+);
 
 export const TopNavBar: React.FC<TopNavBarProps> = ({
   view = 'home',
@@ -30,9 +49,11 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   onOpenBookingModal,
   onOpenFilterSheet,
   onOpenOrdersHistory,
+  onOpenTableService,
   onOpenProfile,
   onOpenCart,
   activeFilterCount = 0,
+  activeServiceCallCount = 0,
   customerToken,
   customerDisplayName,
   cartPulse = false,
@@ -42,6 +63,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   // Read strictly from Zustand store
   const storeSelectedTable = useOrderStore((s) => s.selectedTable);
   const storeIsTableVerified = useOrderStore((s) => s.isTableVerified);
+  const storeActiveSessionId = useOrderStore((s) => s.activeSessionId);
   const storeCartLines = useOrderStore((s) => s.cartLines);
   const storeCartItemCount = useOrderStore((s) => s.getCartItemCount());
   const storeActiveOrderCount = useOrderStore((s) => s.activeOrderCount);
@@ -112,6 +134,45 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
     ? storeCartItemCount ?? storeCartLines.reduce((acc, c) => acc + c.quantity, 0)
     : 0;
 
+  const showConciergeBell =
+    Boolean(onOpenTableService) &&
+    shouldShowConciergeBell({
+      isMounted,
+      orderType: storeOrderType,
+      isTableVerified: storeIsTableVerified,
+      activeSessionId: storeActiveSessionId,
+      selectedTable: storeSelectedTable,
+    });
+
+  const renderConciergeBellButton = () => {
+    if (!showConciergeBell) return null;
+    const hasActiveCalls = activeServiceCallCount > 0;
+    return (
+      <button
+        type="button"
+        data-testid="header-concierge-bell-btn"
+        className={`nav-icon-btn nav-concierge-bell-btn ${hasActiveCalls ? 'active' : ''}`}
+        onClick={onOpenTableService}
+        title="Table Concierge Service"
+        aria-label={
+          hasActiveCalls
+            ? `Table Concierge Service (${activeServiceCallCount} active)`
+            : 'Table Concierge Service'
+        }
+      >
+        <ConciergeBellSvg active={hasActiveCalls} />
+        {hasActiveCalls && (
+          <>
+            <span className="concierge-breathing-dot" aria-hidden="true" />
+            <span className="concierge-count-badge" data-testid="concierge-bell-count">
+              {activeServiceCallCount}
+            </span>
+          </>
+        )}
+      </button>
+    );
+  };
+
   if (view === 'menu') {
     return (
       <header className="menu-top-nav-bar">
@@ -144,6 +205,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               {activeFilterCount > 0 && <span className="filter-funnel-badge">{activeFilterCount}</span>}
             </button>
           )}
+
+          {/* Concierge Bell Icon (only when seated in Dine-In with active table) */}
+          {renderConciergeBellButton()}
 
           {/* Orders History Icon - Only shows badge for active dishes */}
           <button
@@ -227,6 +291,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       </div>
 
       <div className="nav-right-actions">
+        {/* Concierge Bell Icon (only when seated in Dine-In with active table) */}
+        {renderConciergeBellButton()}
+
         {/* Orders History Icon - Badge shows active placed plates */}
         <button
           type="button"

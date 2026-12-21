@@ -1,6 +1,8 @@
 import { create } from 'zustand';
+import { computeCustomerGstBreakdown, type PublicOutletConfig } from '../app/lib/outlet-config.ts';
 import type {
   CartLineItem,
+  ComboCartComponentSelection,
   MenuItem,
   ModifierOption,
   AvailableCoupon,
@@ -13,12 +15,44 @@ import {
   loadGuestSession,
   resolveTenantIds,
 } from '../app/lib/guest-session.ts';
+import {
+  computeComboBoxTotalPricePaise,
+  scaleComboSelectionsForQuantity,
+} from '../components/modals/customizer-utils.ts';
 
 // ============================================================================
 // Constants & Minor-Unit (Paise) Helper Functions
 // ============================================================================
 
 export const DEFAULT_COUPONS: AvailableCoupon[] = [];
+
+function scaleCartLineQuantity(line: CartLineItem, nextQty: number): CartLineItem {
+  if (line.comboSelections && line.item.comboComponents) {
+    const scaledSelections = scaleComboSelectionsForQuantity({
+      components: line.item.comboComponents,
+      prevSelections: line.comboSelections,
+      prevComboQuantity: line.quantity,
+      nextComboQuantity: nextQty,
+    });
+    const comboMods = (line.selectedModifiers || []).reduce((s, m) => s + m.pricePaise, 0);
+    const breakdown = computeComboBoxTotalPricePaise({
+      baseComboPricePaise: line.item.pricePaise,
+      comboDiscountBps: line.item.comboDiscountBps ?? 1000,
+      components: line.item.comboComponents,
+      selections: scaledSelections,
+      comboQuantity: nextQty,
+      comboModifiersPaise: comboMods,
+    });
+    return {
+      ...line,
+      quantity: nextQty,
+      comboSelections: scaledSelections,
+      computedUnitPricePaise: breakdown.unitPricePaise,
+      computedTotalPricePaise: breakdown.totalPricePaise,
+    };
+  }
+  return { ...line, quantity: nextQty };
+}
 
 /**
  * Calculates discount in integer minor units (paise).
@@ -50,29 +84,46 @@ export function computeCouponDiscountPaise(coupon: AvailableCoupon, subtotalPais
 
 const STORAGE_CART_KEY = 'dineflow_customer_cart_v2';
 const STORAGE_BOOKING_KEY = 'dineflow_customer_booking_v1';
+let currentScopedOutletId = '';
 
-function persistBookingToStorage(booking: {
-  orderType: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
-  scheduledFor: string | null;
-  guestCount: number;
-  reservationId: string | null;
-  allocatedTableNumbers: string[];
-}) {
+function scopedStorageKey(baseKey: string, outletId?: string | null): string | null {
+  const clean = (outletId ?? currentScopedOutletId)?.trim();
+  return clean && clean !== 'b0000000-0000-0000-0000-000000000001' ? `${baseKey}:${clean}` : null;
+}
+
+function persistBookingToStorage(
+  booking: {
+    orderType: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
+    scheduledFor: string | null;
+    guestCount: number;
+    reservationId: string | null;
+    allocatedTableNumbers: string[];
+  },
+  outletId?: string | null,
+) {
   if (typeof window === 'undefined') return;
+  const serialized = JSON.stringify(booking);
+  const scopedKey = scopedStorageKey(STORAGE_BOOKING_KEY, outletId);
   try {
-    sessionStorage.setItem(STORAGE_BOOKING_KEY, JSON.stringify(booking));
+    localStorage.setItem(STORAGE_BOOKING_KEY, serialized);
+    if (scopedKey) localStorage.setItem(scopedKey, serialized);
+    sessionStorage.setItem(STORAGE_BOOKING_KEY, serialized);
   } catch {
     // Ignore storage quota or access errors
   }
 }
 
-function persistCartToStorage(cartLines: CartLineItem[]) {
+function persistCartToStorage(cartLines: CartLineItem[], outletId?: string | null) {
   if (typeof window === 'undefined') return;
+  const scopedKey = scopedStorageKey(STORAGE_CART_KEY, outletId);
   try {
     if (cartLines.length > 0) {
-      localStorage.setItem(STORAGE_CART_KEY, JSON.stringify(cartLines));
+      const serialized = JSON.stringify(cartLines);
+      localStorage.setItem(STORAGE_CART_KEY, serialized);
+      if (scopedKey) localStorage.setItem(scopedKey, serialized);
     } else {
       localStorage.removeItem(STORAGE_CART_KEY);
+      if (scopedKey) localStorage.removeItem(scopedKey);
     }
   } catch {
     // Ignore storage quota or access errors in restricted browser contexts
@@ -82,6 +133,16 @@ function persistCartToStorage(cartLines: CartLineItem[]) {
 // ============================================================================
 // State Interface
 // ============================================================================
+
+export interface LiveServerQuoteSnapshot {
+  sessionId: string;
+  subtotalPaise: number;
+  taxPaise: number;
+  totalPaise: number;
+  priceFingerprint: string;
+  priceDriftDetected: boolean;
+  refreshedMessage: string | null;
+}
 
 export interface OrderState {
   // ── Cart & Items State ──
@@ -99,6 +160,13 @@ export interface OrderState {
   tablePax: number;
   activeTableId: string;
   activeSessionId: string;
+  activeTables: Array<{ tableId: string; tableNumber: string; sessionId: string; floorState?: string }>;
+  setActiveTables: (
+    tables: Array<{ tableId: string; tableNumber: string; sessionId: string; floorState?: string }>,
+  ) => void;
+  dinerLabel: string | null;
+  setDinerLabel: (label: string | null) => void;
+  tableJoinCode: string | null;
   activeOrgId: string;
   activeOutletId: string;
   isTableVerified: boolean;
@@ -161,6 +229,14 @@ export interface OrderState {
   getNetSubtotalPaise: () => number;
   getGstPaise: () => number;
   getCartGrandTotalPaise: () => number;
+  outletTaxConfig: Partial<
+    Pick<PublicOutletConfig, 'gstRegime' | 'gstMode' | 'defaultGstRateBps' | 'gstin' | 'fssaiNumber'>
+  >;
+  setOutletTaxConfig: (
+    cfg: Partial<
+      Pick<PublicOutletConfig, 'gstRegime' | 'gstMode' | 'defaultGstRateBps' | 'gstin' | 'fssaiNumber'>
+    >,
+  ) => void;
   getItemCartQty: (itemId: string) => number;
   isInWishlist: (itemId: string) => boolean;
 
@@ -171,7 +247,18 @@ export interface OrderState {
   incrementCartLine: (cartLineId: string) => void;
   decrementCartLine: (cartLineId: string) => void;
   assignCartLineTable: (cartLineId: string, tableNumber: string, tableId?: string) => void;
+  assignComboComponentTable: (
+    cartLineId: string,
+    componentItemId: string,
+    tableNumber: string,
+    tableId?: string,
+  ) => void;
+  updateComboSelectionsInCart: (
+    cartLineId: string,
+    nextSelections: ComboCartComponentSelection[],
+  ) => void;
   addCartLine: (line: CartLineItem) => void;
+  updateCartLine: (cartLineId: string, updatedLine: CartLineItem) => void;
   removeCartLine: (cartLineId: string) => void;
   clearCart: () => void;
   setAppliedCoupon: (couponCode: string | null) => void;
@@ -183,6 +270,9 @@ export interface OrderState {
     tableId?: string;
     orgId?: string;
     outletId?: string;
+    activeTables?: Array<{ tableId: string; tableNumber: string; sessionId: string; floorState?: string }>;
+    dinerLabel?: string | null;
+    joinCode?: string | null;
   }) => void;
 
   openModal: (modal: ActiveModalType) => void;
@@ -201,6 +291,8 @@ export interface OrderState {
   setIsPaymentModalOpen: (open: boolean) => void;
   isBookingModalOpen: boolean;
   setIsBookingModalOpen: (open: boolean) => void;
+  bookingModalTab: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
+  openBookingModal: (tab?: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY') => void;
 
   // ── Payment & Settlement State ──
   selectedPaymentMethod: 'UPI' | 'CASH';
@@ -214,6 +306,10 @@ export interface OrderState {
     qrCodeUrl: string;
     upiString: string;
     redirectUrl?: string;
+    merchantOrderId?: string;
+    amountPaise?: number;
+    expiresAt?: string;
+    sandboxMode?: boolean;
   } | null;
   setPaymentQrData: (data: {
     paymentId: string;
@@ -222,6 +318,10 @@ export interface OrderState {
     qrCodeUrl: string;
     upiString: string;
     redirectUrl?: string;
+    merchantOrderId?: string;
+    amountPaise?: number;
+    expiresAt?: string;
+    sandboxMode?: boolean;
   } | null) => void;
   paymentSuccessData: {
     paymentId: string;
@@ -231,10 +331,12 @@ export interface OrderState {
     paymentId: string;
     totalPaise: number;
   } | null) => void;
+  liveServerQuote: LiveServerQuoteSnapshot | null;
+  setLiveServerQuote: (quote: LiveServerQuoteSnapshot | null) => void;
   resetCheckoutState: () => void;
 
   toggleWishlist: (itemId: string) => void;
-  hydrateFromStorage: () => void;
+  hydrateFromStorage: (outletIdOverride?: string) => void;
 }
 
 // ============================================================================
@@ -253,6 +355,11 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   tablePax: 2,
   activeTableId: '',
   activeSessionId: '',
+  activeTables: [],
+  setActiveTables: (tables) => set({ activeTables: tables }),
+  dinerLabel: null,
+  setDinerLabel: (label) => set({ dinerLabel: label }),
+  tableJoinCode: null,
   activeOrgId: '',
   activeOutletId: '',
   isTableVerified: false,
@@ -275,10 +382,12 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   isOrdersHistoryOpen: false,
   isPaymentModalOpen: false,
   isBookingModalOpen: false,
+  bookingModalTab: 'DINE_IN',
   selectedPaymentMethod: 'UPI',
   paymentLoading: false,
   paymentQrData: null,
   paymentSuccessData: null,
+  liveServerQuote: null,
 
   activeProfileId: null,
   activeProfileName: null,
@@ -355,6 +464,9 @@ export const useOrderStore = create<OrderState>((set, get) => ({
 
   getCartSubtotalPaise: () => {
     return get().cartLines.reduce((acc, c) => {
+      if (c.comboSelections && typeof c.computedTotalPricePaise === 'number') {
+        return acc + c.computedTotalPricePaise;
+      }
       if (c.comboSelections && typeof c.computedUnitPricePaise === 'number') {
         return acc + c.computedUnitPricePaise * c.quantity;
       }
@@ -385,14 +497,32 @@ export const useOrderStore = create<OrderState>((set, get) => ({
 
   getGstPaise: () => {
     const net = get().getNetSubtotalPaise();
-    return Math.round(net * 0.05); // 5% GST on dine-in services
+    return computeCustomerGstBreakdown(net, get().outletTaxConfig).taxPaise;
   },
 
   getCartGrandTotalPaise: () => {
     const net = get().getNetSubtotalPaise();
-    const gst = get().getGstPaise();
-    return net + gst;
+    return computeCustomerGstBreakdown(net, get().outletTaxConfig).totalPaise;
   },
+
+  outletTaxConfig: {
+    gstRegime: 'REGULAR',
+    gstMode: 'EXCLUSIVE',
+    defaultGstRateBps: 500,
+    gstin: null,
+    fssaiNumber: null,
+  },
+
+  setOutletTaxConfig: (cfg) =>
+    set({
+      outletTaxConfig: {
+        gstRegime: cfg.gstRegime || 'REGULAR',
+        gstMode: cfg.gstMode || 'EXCLUSIVE',
+        defaultGstRateBps: cfg.defaultGstRateBps ?? 500,
+        gstin: cfg.gstin ?? null,
+        fssaiNumber: cfg.fssaiNumber ?? null,
+      },
+    }),
 
   getItemCartQty: (itemId: string) => {
     return get()
@@ -409,7 +539,7 @@ export const useOrderStore = create<OrderState>((set, get) => ({
     set((state) => {
       const nextLines = typeof updater === 'function' ? updater(state.cartLines) : updater;
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
@@ -455,7 +585,7 @@ export const useOrderStore = create<OrderState>((set, get) => ({
         ];
       }
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
@@ -470,21 +600,21 @@ export const useOrderStore = create<OrderState>((set, get) => ({
         nextLines = prev.filter((_, i) => i !== idx);
       } else {
         const copy = [...prev];
-        copy[idx] = { ...target, quantity: target.quantity - 1 };
+        copy[idx] = scaleCartLineQuantity(target, target.quantity - 1);
         nextLines = copy;
       }
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
   incrementCartLine: (cartLineId) => {
     set((state) => {
       const nextLines = state.cartLines.map((c) =>
-        c.cartLineId === cartLineId ? { ...c, quantity: c.quantity + 1 } : c,
+        c.cartLineId === cartLineId ? scaleCartLineQuantity(c, c.quantity + 1) : c,
       );
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
@@ -497,11 +627,11 @@ export const useOrderStore = create<OrderState>((set, get) => ({
         nextLines = state.cartLines.filter((c) => c.cartLineId !== cartLineId);
       } else {
         nextLines = state.cartLines.map((c) =>
-          c.cartLineId === cartLineId ? { ...c, quantity: c.quantity - 1 } : c,
+          c.cartLineId === cartLineId ? scaleCartLineQuantity(c, c.quantity - 1) : c,
         );
       }
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
@@ -535,11 +665,80 @@ export const useOrderStore = create<OrderState>((set, get) => ({
     });
   },
 
+  assignComboComponentTable: (cartLineId, componentItemId, tableNumber, tableId) => {
+    set((state) => {
+      const next = state.cartLines.map((line) => {
+        if (line.cartLineId !== cartLineId || !line.comboSelections) return line;
+        return {
+          ...line,
+          comboSelections: line.comboSelections.map((sel) => {
+            if (sel.componentItemId !== componentItemId) return sel;
+            return {
+              ...sel,
+              targetTableId: tableId ?? null,
+              targetTableNumber: tableNumber,
+              plates: sel.plates.map((p) => ({
+                ...p,
+                targetTableId: tableId ?? null,
+                targetTableNumber: tableNumber,
+              })),
+            };
+          }),
+        };
+      });
+      persistCartToStorage(next);
+      return { cartLines: next };
+    });
+  },
+
+  updateComboSelectionsInCart: (cartLineId, nextSelections) => {
+    set((state) => {
+      const next = state.cartLines.map((line) => {
+        if (line.cartLineId !== cartLineId) return line;
+        const components = line.item.comboComponents || [];
+        if (components.length > 0) {
+          try {
+            const comboMods = (line.selectedModifiers || []).reduce((s, m) => s + m.pricePaise, 0);
+            const breakdown = computeComboBoxTotalPricePaise({
+              baseComboPricePaise: line.item.pricePaise,
+              comboDiscountBps: line.item.comboDiscountBps ?? 1000,
+              components,
+              selections: nextSelections,
+              comboQuantity: line.quantity,
+              comboModifiersPaise: comboMods,
+            });
+            return {
+              ...line,
+              comboSelections: nextSelections,
+              computedUnitPricePaise: breakdown.unitPricePaise,
+              computedTotalPricePaise: breakdown.totalPricePaise,
+            };
+          } catch {
+            return line;
+          }
+        }
+        return { ...line, comboSelections: nextSelections };
+      });
+      persistCartToStorage(next);
+      return { cartLines: next };
+    });
+  },
+
   addCartLine: (line) => {
     set((state) => {
       const nextLines = [...state.cartLines, line];
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
+    });
+  },
+
+  updateCartLine: (cartLineId, updatedLine) => {
+    set((state) => {
+      const nextLines = state.cartLines.map((c) =>
+        c.cartLineId === cartLineId ? { ...updatedLine, cartLineId } : c,
+      );
+      persistCartToStorage(nextLines);
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
@@ -547,13 +746,13 @@ export const useOrderStore = create<OrderState>((set, get) => ({
     set((state) => {
       const nextLines = state.cartLines.filter((c) => c.cartLineId !== cartLineId);
       persistCartToStorage(nextLines);
-      return { cartLines: nextLines };
+      return { cartLines: nextLines, liveServerQuote: null };
     });
   },
 
   clearCart: () => {
-    persistCartToStorage([]);
-    set({ cartLines: [], appliedCoupon: null });
+    persistCartToStorage([], get().activeOutletId);
+    set({ cartLines: [], appliedCoupon: null, liveServerQuote: null });
   },
 
   setAppliedCoupon: (code) => {
@@ -593,12 +792,19 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   },
 
   setSessionDetails: (details) => {
-    set((state) => ({
-      activeSessionId: details.sessionId ?? state.activeSessionId,
-      activeTableId: details.tableId ?? state.activeTableId,
-      activeOrgId: details.orgId ?? state.activeOrgId,
-      activeOutletId: details.outletId ?? state.activeOutletId,
-    }));
+    set((state) => {
+      const nextOutlet = details.outletId ?? state.activeOutletId;
+      if (nextOutlet) currentScopedOutletId = nextOutlet;
+      return {
+        activeSessionId: details.sessionId ?? state.activeSessionId,
+        activeTableId: details.tableId ?? state.activeTableId,
+        activeOrgId: details.orgId ?? state.activeOrgId,
+        activeOutletId: nextOutlet,
+        ...(details.activeTables !== undefined ? { activeTables: details.activeTables } : {}),
+        ...(details.dinerLabel !== undefined ? { dinerLabel: details.dinerLabel } : {}),
+        ...(details.joinCode !== undefined ? { tableJoinCode: details.joinCode } : {}),
+      };
+    });
   },
 
   openModal: (modal) => {
@@ -662,10 +868,20 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   },
 
   setIsBookingModalOpen: (open) => {
-    set({
+    set((state) => ({
       isBookingModalOpen: open,
       activeModal: open ? 'booking' : null,
-    });
+      bookingModalTab: open ? state.orderType ?? 'DINE_IN' : state.bookingModalTab,
+    }));
+  },
+
+  openBookingModal: (tab) => {
+    set((state) => ({
+      isBookingModalOpen: true,
+      isTableModalOpen: false,
+      activeModal: 'booking',
+      bookingModalTab: tab ?? state.orderType ?? 'DINE_IN',
+    }));
   },
 
   setCustomizingItem: (item) => {
@@ -679,6 +895,7 @@ export const useOrderStore = create<OrderState>((set, get) => ({
   setPaymentLoading: (loading) => set({ paymentLoading: loading }),
   setPaymentQrData: (data) => set({ paymentQrData: data }),
   setPaymentSuccessData: (data) => set({ paymentSuccessData: data }),
+  setLiveServerQuote: (quote) => set({ liveServerQuote: quote }),
   resetCheckoutState: () =>
     set({
       paymentLoading: false,
@@ -794,10 +1011,47 @@ export const useOrderStore = create<OrderState>((set, get) => ({
     });
   },
 
-  hydrateFromStorage: () => {
+  hydrateFromStorage: (outletIdOverride) => {
     if (typeof window === 'undefined') return;
+    let resolvedOutlet = outletIdOverride?.trim() || currentScopedOutletId || '';
     try {
-      const saved = localStorage.getItem(STORAGE_CART_KEY);
+      const scopedSessKey = resolvedOutlet ? `${'dineflow_guest_session_v2'}:${resolvedOutlet}` : null;
+      const rawSession =
+        (scopedSessKey ? localStorage.getItem(scopedSessKey) : null) ??
+        localStorage.getItem('dineflow_guest_session_v2') ??
+        (typeof sessionStorage !== 'undefined'
+          ? sessionStorage.getItem('dineflow_guest_session_v2') ??
+            sessionStorage.getItem('dineflow_guest_session_v1')
+          : null);
+      if (rawSession) {
+        const sess = JSON.parse(rawSession);
+        if (sess?.sessionId && (!resolvedOutlet || !sess.outletId || sess.outletId === resolvedOutlet)) {
+          if (sess.outletId) {
+            resolvedOutlet = sess.outletId;
+            currentScopedOutletId = sess.outletId;
+          }
+          set({
+            activeSessionId: sess.sessionId,
+            activeTableId: sess.tableId || '',
+            activeOrgId: sess.orgId || '',
+            activeOutletId: sess.outletId || '',
+            selectedTable: sess.tableNumber || get().selectedTable,
+            activeTables: Array.isArray(sess.activeTables) ? sess.activeTables : [],
+            dinerLabel: sess.dinerLabel ?? null,
+            tableJoinCode: sess.joinCode ?? null,
+            isTableVerified: true,
+          });
+        }
+      }
+    } catch {
+      // Ignore session read failure
+    }
+    if (resolvedOutlet) {
+      currentScopedOutletId = resolvedOutlet;
+    }
+    try {
+      const scopedCartKey = scopedStorageKey(STORAGE_CART_KEY, resolvedOutlet);
+      const saved = (scopedCartKey ? localStorage.getItem(scopedCartKey) : null) ?? localStorage.getItem(STORAGE_CART_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
@@ -808,25 +1062,11 @@ export const useOrderStore = create<OrderState>((set, get) => ({
       // Ignore parse failure
     }
     try {
-      const rawSession = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('dineflow_guest_session_v1') : null;
-      if (rawSession) {
-        const sess = JSON.parse(rawSession);
-        if (sess?.sessionId) {
-          set({
-            activeSessionId: sess.sessionId,
-            activeTableId: sess.tableId || '',
-            activeOrgId: sess.orgId || '',
-            activeOutletId: sess.outletId || '',
-            selectedTable: sess.tableNumber || get().selectedTable,
-            isTableVerified: true,
-          });
-        }
-      }
-    } catch {
-      // Ignore session read failure
-    }
-    try {
-      const rawBooking = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(STORAGE_BOOKING_KEY) : null;
+      const scopedBookingKey = scopedStorageKey(STORAGE_BOOKING_KEY, resolvedOutlet);
+      const rawBooking =
+        (scopedBookingKey ? localStorage.getItem(scopedBookingKey) : null) ??
+        localStorage.getItem(STORAGE_BOOKING_KEY) ??
+        (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(STORAGE_BOOKING_KEY) : null);
       if (rawBooking) {
         const b = JSON.parse(rawBooking);
         if (b && typeof b === 'object') {

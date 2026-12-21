@@ -62,6 +62,7 @@ export interface MenuItem {
   rating: number;
   ordersCount: number;
   prepTimeMinutes: number;
+  defaultServeTiming?: 'IMMEDIATE' | 'SERVE_LATER';
   imageUrl: string;
   isCombo?: boolean;
   comboDiscountBps?: number;
@@ -88,12 +89,14 @@ export interface DinerProfile {
 
 export interface LastOrderComboSelection {
   component_item_id: string;
+  name?: string;
   quantity: number;
   portion?: 'FULL' | 'HALF';
   modifier_ids?: string[];
   plates?: Array<{
     portion?: 'FULL' | 'HALF';
     modifier_ids?: string[];
+    modifiers?: Array<{ modifier_id?: string; name: string; price_paise: number }>;
     notes?: string | null;
     diner_profile_id?: string | null;
     diner_label?: string | null;
@@ -164,6 +167,8 @@ export interface ComboSelectionPlateSummary {
   notes?: string;
   dinerProfileId?: string | null;
   dinerLabel?: string | null;
+  targetTableId?: string | null;
+  targetTableNumber?: string | null;
   autoFillTier?: 'HISTORY' | 'PROFILE' | 'DEFAULT' | 'NONE';
   autoFillBadge?: string | null;
 }
@@ -176,6 +181,8 @@ export interface ComboCartComponentSelection {
   isRemovable: boolean;
   allowExtraQuantity: boolean;
   allowSizeChange: boolean;
+  targetTableId?: string | null;
+  targetTableNumber?: string | null;
   plates: ComboSelectionPlateSummary[];
 }
 
@@ -187,14 +194,17 @@ export interface CartLineItem {
   quantity: number;
   spiceLevel?: 'MILD' | 'MEDIUM' | 'HOT' | 'NONE';
   notes?: string;
+  chefNotes?: string;
   selectedModifiers: ModifierOption[];
   targetTableId?: string;
   targetTableNumber?: string;
   dinerProfileId?: string | null;
   dinerProfileName?: string | null;
   savePreferencesToProfile?: boolean;
+  serveTiming?: 'IMMEDIATE' | 'SERVE_LATER';
   comboSelections?: ComboCartComponentSelection[];
   computedUnitPricePaise?: number;
+  computedTotalPricePaise?: number;
 }
 
 export interface AvailableCoupon {
@@ -256,6 +266,10 @@ export interface TableOrderItemRecord {
   hold_status?: 'ACTIVE' | 'SCHEDULED_WAIT' | 'SERVE_LATER_HOLD' | 'RELEASED';
   is_combo_item?: boolean;
   combo_name?: string | null;
+  combo_group_id?: string | null;
+  parent_combo_item_id?: string | null;
+  combo_component_item_id?: string | null;
+  portion?: 'FULL' | 'HALF';
   diner_profile_id?: string | null;
   combo_selections?: LastOrderComboSelection[] | null;
   modifiers?: TableOrderItemModifier[];
@@ -269,6 +283,8 @@ export interface TableOrderItemRecord {
 
 export interface TableOrderRecord {
   id: string;
+  session_id?: string | null;
+  org_id?: string | null;
   displayId?: string;
   display_id?: string;
   dinerId?: string | null;
@@ -276,12 +292,23 @@ export interface TableOrderRecord {
   dinerLabel?: string | null;
   diner_label?: string | null;
   table_number: string;
-  status: 'PENDING' | 'PREPARING' | 'CONFIRMED' | 'READY' | 'SERVED' | 'BILLED' | 'CANCELLED';
+  status:
+    | 'AWAITING_PAYMENT'
+    | 'PENDING'
+    | 'PREPARING'
+    | 'CONFIRMED'
+    | 'READY'
+    | 'SERVED'
+    | 'BILLED'
+    | 'CANCELLED'
+    | 'PAYMENT_FAILED'
+    | 'PAYMENT_CANCELLED'
+    | 'PAYMENT_EXPIRED';
   subtotal_paise: number;
   tax_paise: number;
   total_paise: number;
   created_at: string;
-  payment_status?: 'PAID' | 'PENDING' | 'FAILED' | 'AUTHORIZED' | 'REFUNDED' | null;
+  payment_status?: 'PAID' | 'PENDING' | 'POSTPAID_OPEN' | 'FAILED' | 'AUTHORIZED' | 'REFUNDED' | null;
   payment_method?: string | null;
   payment_settled_at?: string | null;
   order_type?: 'DINE_IN' | 'PRE_BOOK_DINE_IN' | 'TAKEAWAY';
@@ -330,6 +357,10 @@ export interface FlattenedPlateItem {
   isScheduledWait?: boolean;
   isComboItem?: boolean;
   comboName?: string | null;
+  comboGroupId?: string | null;
+  parentComboItemId?: string | null;
+  comboComponentItemId?: string | null;
+  isLegacyPackedCombo?: boolean;
   dinerProfileId?: string | null;
   comboSelections?: Array<{
     componentItemId: string;

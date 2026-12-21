@@ -1,7 +1,11 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { useOrderStore } from '../../store/useOrderStore.ts';
-import { formatOrderTrackerSubtitle, formatProfileInitials } from './layout-utils.ts';
+import {
+  formatOrderTrackerSubtitle,
+  formatProfileInitials,
+  shouldShowConciergeBell,
+} from './layout-utils.ts';
 
 describe('TopNavBar & OrderTrackerBanner Layout (layout.test.ts)', () => {
   beforeEach(() => {
@@ -84,6 +88,65 @@ describe('TopNavBar & OrderTrackerBanner Layout (layout.test.ts)', () => {
       useOrderStore.getState().setIsTableModalOpen(true);
       assert.equal(useOrderStore.getState().isTableModalOpen, true);
       assert.equal(useOrderStore.getState().activeModal, 'table');
+    });
+  });
+
+  describe('shouldShowConciergeBell', () => {
+    it('returns true ONLY when mounted and seated in Dine-In with an active verified table session', () => {
+      assert.equal(
+        shouldShowConciergeBell({
+          isMounted: true,
+          orderType: 'DINE_IN',
+          isTableVerified: true,
+          activeSessionId: 'sess-123',
+          selectedTable: 'T01',
+        }),
+        true,
+      );
+
+      assert.equal(
+        shouldShowConciergeBell({
+          isMounted: false,
+          orderType: 'DINE_IN',
+          isTableVerified: true,
+          activeSessionId: 'sess-123',
+          selectedTable: 'T01',
+        }),
+        false,
+      );
+
+      assert.equal(
+        shouldShowConciergeBell({
+          isMounted: true,
+          orderType: 'TAKEAWAY',
+          isTableVerified: true,
+          activeSessionId: 'sess-123',
+          selectedTable: 'T01',
+        }),
+        false,
+      );
+
+      assert.equal(
+        shouldShowConciergeBell({
+          isMounted: true,
+          orderType: 'DINE_IN',
+          isTableVerified: false,
+          activeSessionId: 'sess-123',
+          selectedTable: 'T01',
+        }),
+        false,
+      );
+
+      assert.equal(
+        shouldShowConciergeBell({
+          isMounted: true,
+          orderType: 'DINE_IN',
+          isTableVerified: true,
+          activeSessionId: '',
+          selectedTable: '--',
+        }),
+        false,
+      );
     });
   });
 });

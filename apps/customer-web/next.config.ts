@@ -20,7 +20,7 @@ const connectSources = [
 
 export default function nextConfig(phase: string): NextConfig {
   return {
-    distDir: phase === PHASE_DEVELOPMENT_SERVER ? '.next-dev' : '.next',
+    distDir: process.env['NEXT_DIST_DIR'] || (phase === PHASE_DEVELOPMENT_SERVER ? '.next-dev' : '.next'),
     poweredByHeader: false,
     async rewrites() {
       return [
@@ -43,7 +43,7 @@ export default function nextConfig(phase: string): NextConfig {
             },
             {
               key: 'Permissions-Policy',
-              value: 'camera=(), microphone=(), geolocation=()',
+              value: 'camera=(self), microphone=(), geolocation=()',
             },
             ...(isProd
               ? [{ key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' }]

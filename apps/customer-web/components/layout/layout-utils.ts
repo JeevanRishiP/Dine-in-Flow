@@ -26,3 +26,22 @@ export function formatProfileInitials(displayName?: string | null): string {
   }
   return 'ME';
 }
+
+/**
+ * Concierge Bell header button is shown ONLY when seated in Dine-In with an active table session.
+ */
+export function shouldShowConciergeBell(params: {
+  isMounted: boolean;
+  orderType?: string | null;
+  isTableVerified?: boolean;
+  activeSessionId?: string | null;
+  selectedTable?: string | null;
+}): boolean {
+  if (!params.isMounted) return false;
+  if (params.orderType && params.orderType !== 'DINE_IN') return false;
+  if (!params.isTableVerified) return false;
+  if (!params.activeSessionId || !params.activeSessionId.trim()) return false;
+  const cleanTable = params.selectedTable?.trim();
+  if (!cleanTable || cleanTable === '--') return false;
+  return true;
+}

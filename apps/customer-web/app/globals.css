@@ -2079,6 +2079,15 @@ input, textarea, select {
 .accordion-add-action-btn:hover {
   box-shadow: 0 6px 20px rgba(245, 158, 11, 0.5);
 }
+.accordion-add-action-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  box-shadow: none;
+  filter: saturate(0.45);
+}
+.accordion-add-action-btn:disabled:hover {
+  box-shadow: none;
+}
 
 /* ==========================================================================
    Sticky Floating Circular Buttons (Claude Spec: Bottom-right Menu & Bottom-left Chatbot)
@@ -3454,4 +3463,91 @@ input, textarea, select {
   animation: none;
   transform: translateY(100%);
   opacity: 0;
+}
+
+.waiter-message-textarea::placeholder {
+  color: #cbd5e1;
+  opacity: 0.72;
+}
+
+/* Header Concierge Bell & Unified Table Service Sheet */
+.nav-concierge-bell-btn {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.nav-concierge-bell-btn.active {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.concierge-breathing-dot {
+  position: absolute;
+  bottom: 2px;
+  left: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.9);
+  animation: conciergeAmberPulse 1.8s infinite ease-in-out;
+}
+
+@keyframes conciergeAmberPulse {
+  0%, 100% {
+    transform: scale(0.9);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65);
+  }
+  50% {
+    transform: scale(1.1);
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+  }
+}
+
+.concierge-count-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  color: #000;
+  font-size: 0.68rem;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #0a0d14;
+}
+
+.table-service-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 10, 18, 0.72);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  z-index: 1300;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  animation: fadeIn 0.18s ease;
+}
+
+.table-service-panel {
+  width: 100%;
+  max-width: 560px;
+  max-height: 84vh;
+  background: linear-gradient(180deg, #131b2e 0%, #0b1120 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  border-top-left-radius: 22px;
+  border-top-right-radius: 22px;
+  padding: 18px 20px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 -20px 50px rgba(0, 0, 0, 0.75);
+  animation: slideUpBottomSheet 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }

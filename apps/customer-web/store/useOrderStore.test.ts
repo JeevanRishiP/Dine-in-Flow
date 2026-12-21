@@ -424,3 +424,250 @@ test('item without modifierGroups allows direct quickAdd to cart', () => {
   assert.equal(useOrderStore.getState().cartLines.length, 1);
   assert.equal(useOrderStore.getState().cartLines[0]!.item.id, 'dish-plain-roti');
 });
+
+test('openBookingModal opens unified Dine-In / Pre-Book / Takeaway modal preselected to target tab', () => {
+  const store = useOrderStore.getState();
+
+  store.openBookingModal('DINE_IN');
+  assert.equal(useOrderStore.getState().isBookingModalOpen, true);
+  assert.equal(useOrderStore.getState().isTableModalOpen, false);
+  assert.equal(useOrderStore.getState().bookingModalTab, 'DINE_IN');
+
+  store.openBookingModal('PRE_BOOK_DINE_IN');
+  assert.equal(useOrderStore.getState().isBookingModalOpen, true);
+  assert.equal(useOrderStore.getState().bookingModalTab, 'PRE_BOOK_DINE_IN');
+
+  store.openBookingModal('TAKEAWAY');
+  assert.equal(useOrderStore.getState().isBookingModalOpen, true);
+  assert.equal(useOrderStore.getState().bookingModalTab, 'TAKEAWAY');
+
+  store.setIsBookingModalOpen(false);
+  assert.equal(useOrderStore.getState().isBookingModalOpen, false);
+});
+
+test('useOrderStore respects outlet GST regime and mode (INCLUSIVE vs EXCLUSIVE vs COMPOSITION)', () => {
+  const store = useOrderStore.getState();
+  store.clearCart();
+  store.setAppliedCoupon(null);
+  store.quickAdd(mockItem); // ₹250 = 25000 paise
+
+  // INCLUSIVE 5%: embedded tax = round(25000*10000/10500) -> 23810 taxable, 1190 tax, grand total remains 25000
+  store.setOutletTaxConfig({ gstRegime: 'REGULAR', gstMode: 'INCLUSIVE', defaultGstRateBps: 500 });
+  assert.equal(useOrderStore.getState().getGstPaise(), 1190);
+  assert.equal(useOrderStore.getState().getCartGrandTotalPaise(), 25000);
+
+  // COMPOSITION: 0% GST Bill of Supply
+  store.setOutletTaxConfig({ gstRegime: 'COMPOSITION', gstMode: 'EXCLUSIVE', defaultGstRateBps: 1800 });
+  assert.equal(useOrderStore.getState().getGstPaise(), 0);
+  assert.equal(useOrderStore.getState().getCartGrandTotalPaise(), 25000);
+
+  // Restore default REGULAR EXCLUSIVE 5%
+  store.setOutletTaxConfig({ gstRegime: 'REGULAR', gstMode: 'EXCLUSIVE', defaultGstRateBps: 500 });
+});
+
+test('useOrderStore supports per-combo-component table assignment and rule-checked inline updates', () => {
+  const store = useOrderStore.getState();
+  store.clearCart();
+
+  const COMP_MAIN_ID = 'd4d75486-bbc6-449e-8366-f6697cc14301';
+  const COMP_NAAN_ID = '6e932d71-a53b-4fff-9a1a-4ea6ea0bcd88';
+  const comboMenuItem: MenuItem = {
+    ...mockItem,
+    id: 'cb000000-0000-4000-8000-000000000005',
+    name: 'Shahi Combo',
+    pricePaise: 42300,
+    isCombo: true,
+    comboDiscountBps: 1000,
+    comboComponents: [
+      {
+        id: 'mcc-1',
+        comboItemId: 'cb000000-0000-4000-8000-000000000005',
+        componentItemId: COMP_MAIN_ID,
+        defaultQuantity: 1,
+        isRemovable: false,
+        allowExtraQuantity: true,
+        allowSizeChange: true,
+        sortOrder: 0,
+        menuItem: {
+          id: COMP_MAIN_ID,
+          name: 'Butter Chicken',
+          pricePaise: 40000,
+          allowHalfPortion: true,
+          halfPricePaise: 25000,
+          dietaryType: 'NON_VEG',
+          imageUrl: null,
+          isAvailable: true,
+          modifierGroups: [],
+        },
+      },
+      {
+        id: 'mcc-2',
+        comboItemId: 'cb000000-0000-4000-8000-000000000005',
+        componentItemId: COMP_NAAN_ID,
+        defaultQuantity: 1,
+        isRemovable: true,
+        allowExtraQuantity: true,
+        allowSizeChange: false,
+        sortOrder: 1,
+        menuItem: {
+          id: COMP_NAAN_ID,
+          name: 'Butter Naan',
+          pricePaise: 7000,
+          allowHalfPortion: false,
+          halfPricePaise: null,
+          dietaryType: 'VEG',
+          imageUrl: null,
+          isAvailable: true,
+          modifierGroups: [],
+        },
+      },
+    ],
+  };
+
+  store.addCartLine({
+    cartLineId: 'combo-line-1',
+    item: comboMenuItem,
+    quantity: 1,
+    selectedModifiers: [],
+    computedUnitPricePaise: 42300,
+    computedTotalPricePaise: 42300,
+    comboSelections: [
+      {
+        componentItemId: COMP_MAIN_ID,
+        componentName: 'Butter Chicken',
+        defaultQuantity: 1,
+        quantity: 1,
+        isRemovable: false,
+        allowExtraQuantity: true,
+        allowSizeChange: true,
+        plates: [{ portion: 'FULL', modifierIds: [], modifiers: [] }],
+      },
+      {
+        componentItemId: COMP_NAAN_ID,
+        componentName: 'Butter Naan',
+        defaultQuantity: 1,
+        quantity: 1,
+        isRemovable: true,
+        allowExtraQuantity: true,
+        allowSizeChange: false,
+        plates: [{ portion: 'FULL', modifierIds: [], modifiers: [] }],
+      },
+    ],
+  });
+
+  // Assign Butter Naan individually to Table T08 before checkout
+  store.assignComboComponentTable('combo-line-1', COMP_NAAN_ID, 'T08', 'tbl-8');
+  const updated = useOrderStore.getState().cartLines[0]!;
+  assert.equal(updated.comboSelections![0]!.targetTableNumber, undefined);
+  assert.equal(updated.comboSelections![1]!.targetTableNumber, 'T08');
+  assert.equal(updated.comboSelections![1]!.targetTableId, 'tbl-8');
+
+  // Switch Butter Chicken to HALF portion and verify exact paise recalculation:
+  // base 42300 + (H 25000 - F_combo 36000) = 31300
+  const switched = updated.comboSelections!.map((s) =>
+    s.componentItemId === COMP_MAIN_ID
+      ? { ...s, plates: [{ portion: 'HALF' as const, modifierIds: [], modifiers: [] }] }
+      : s,
+  );
+  store.updateComboSelectionsInCart('combo-line-1', switched);
+  const afterSize = useOrderStore.getState().cartLines[0]!;
+  assert.equal(afterSize.computedUnitPricePaise, 31300);
+  assert.equal(afterSize.computedTotalPricePaise, 31300);
+});
+
+test('useOrderStore hydrates outlet-scoped cart, booking details & multi-table guest session from localStorage across tab closes', () => {
+  const OUTLET_UUID = '71ad00a6-d79b-4035-b563-bf9543fcfa86';
+  const lsMap = new Map<string, string>();
+  const ssMap = new Map<string, string>();
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  const origSessionStorage = (globalThis as { sessionStorage?: unknown }).sessionStorage;
+
+  const mockLs = {
+    getItem: (k: string) => lsMap.get(k) ?? null,
+    setItem: (k: string, v: string) => lsMap.set(k, v),
+    removeItem: (k: string) => lsMap.delete(k),
+    key: (i: number) => Array.from(lsMap.keys())[i] ?? null,
+    get length() {
+      return lsMap.size;
+    },
+  };
+  const mockSs = {
+    getItem: (k: string) => ssMap.get(k) ?? null,
+    setItem: (k: string, v: string) => ssMap.set(k, v),
+    removeItem: (k: string) => ssMap.delete(k),
+  };
+
+  Object.assign(globalThis, {
+    window: { localStorage: mockLs, sessionStorage: mockSs },
+    localStorage: mockLs,
+    sessionStorage: mockSs,
+  });
+
+  try {
+    const store = useOrderStore.getState();
+    store.clearCart();
+    store.setSessionDetails({
+      outletId: OUTLET_UUID,
+      orgId: '7762b6af-d052-4e74-b917-39e3c56e7914',
+      sessionId: 'sess-multi-1',
+      tableId: 'tbl-4',
+      activeTables: [
+        { tableId: 'tbl-4', tableNumber: 'T04', sessionId: 'sess-multi-1' },
+        { tableId: 'tbl-5', tableNumber: 'T05', sessionId: 'sess-multi-2' },
+      ],
+      dinerLabel: 'Guest 1',
+    });
+    store.quickAdd(mockItem);
+    store.setBookingDetails({ orderType: 'TAKEAWAY', guestCount: 4 });
+
+    mockLs.setItem(
+      `dineflow_guest_session_v2:${OUTLET_UUID}`,
+      JSON.stringify({
+        sessionId: 'sess-multi-1',
+        orgId: '7762b6af-d052-4e74-b917-39e3c56e7914',
+        outletId: OUTLET_UUID,
+        tableId: 'tbl-4',
+        tableNumber: 'T04',
+        guestSessionToken: 'tok-local-persist',
+        dinerLabel: 'Guest 1',
+        activeTables: [
+          { tableId: 'tbl-4', tableNumber: 'T04', sessionId: 'sess-multi-1' },
+          { tableId: 'tbl-5', tableNumber: 'T05', sessionId: 'sess-multi-2' },
+        ],
+      }),
+    );
+
+    // Wipe sessionStorage & in-memory Zustand fields to simulate closing tab and returning
+    ssMap.clear();
+    useOrderStore.setState({
+      cartLines: [],
+      selectedTable: '--',
+      activeSessionId: '',
+      activeTables: [],
+      dinerLabel: null,
+      orderType: 'DINE_IN',
+      guestCount: 2,
+      isTableVerified: false,
+    });
+
+    useOrderStore.getState().hydrateFromStorage(OUTLET_UUID);
+
+    const restored = useOrderStore.getState();
+    assert.equal(restored.cartLines.length, 1);
+    assert.equal(restored.cartLines[0]!.item.id, mockItem.id);
+    assert.equal(restored.activeSessionId, 'sess-multi-1');
+    assert.equal(restored.selectedTable, 'T04');
+    assert.equal(restored.dinerLabel, 'Guest 1');
+    assert.equal(restored.activeTables.length, 2);
+    assert.equal(restored.orderType, 'TAKEAWAY');
+    assert.equal(restored.guestCount, 4);
+    assert.equal(restored.isTableVerified, true);
+  } finally {
+    Object.assign(globalThis, {
+      window: origWindow,
+      localStorage: origLocalStorage,
+      sessionStorage: origSessionStorage,
+    });
+  }
+});
